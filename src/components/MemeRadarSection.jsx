@@ -155,7 +155,7 @@ export default function MemeRadarSection({
             </span>
           </div>
           <div style={{ fontSize: '12.5px', color: 'var(--info-b)', lineHeight: 1.5, maxWidth: '780px' }}>
-            穿透全市场 5,000+ 标的，量化 14 大字辈门派红盘率、涨停合力、空间盘眼、领涨前排与低位蓄势标的，所有个股均支持原位加入自选与在轨跟踪。
+            情绪观察辅助工具：监控 14 大热门字辈红盘率与情绪温度，辅助识别“孤狼冲高”风险。字辈仅作情绪观察，严禁作为独立买入或后排低吸依据。
           </div>
         </div>
 
@@ -177,6 +177,22 @@ export default function MemeRadarSection({
           {loading ? '🔄 扫描中...' : '⚡ 刷新全市场雷达'}
         </button>
       </div>
+
+      {data && data.snapshotComplete === false && data.snapshotWarning && (
+        <div
+          style={{
+            padding: '10px 14px',
+            borderRadius: '8px',
+            background: '#fffbeb',
+            border: '1px solid #f59e0b',
+            color: '#92400e',
+            fontSize: '12px',
+            fontWeight: 600,
+          }}
+        >
+          ⚠️ 样本完整性提示：{data.snapshotWarning}
+        </div>
+      )}
 
       {/* 个股玄学与共振体检仪搜索框 */}
       <div
@@ -243,16 +259,16 @@ export default function MemeRadarSection({
                   ? 'var(--up-bg)'
                   : diagResult.verdict.type === 'FLAGSHIP_LEADER'
                   ? '#fefce8'
-                  : diagResult.verdict.type === 'AMBUSH_OPPORTUNITY'
-                  ? 'var(--down-bg)'
+                  : diagResult.verdict.type === 'FOLLOWER_OBSERVE' || diagResult.verdict.type === 'AMBUSH_OPPORTUNITY'
+                  ? '#fffbeb'
                   : 'var(--bg)',
               border: `1px solid ${
                 diagResult.verdict.type === 'LONE_WOLF'
                   ? 'var(--up-b)'
                   : diagResult.verdict.type === 'FLAGSHIP_LEADER'
                   ? '#fde047'
-                  : diagResult.verdict.type === 'AMBUSH_OPPORTUNITY'
-                  ? 'var(--down-b)'
+                  : diagResult.verdict.type === 'FOLLOWER_OBSERVE' || diagResult.verdict.type === 'AMBUSH_OPPORTUNITY'
+                  ? '#fcd34d'
                   : 'var(--line)'
               }`,
             }}
@@ -293,8 +309,8 @@ export default function MemeRadarSection({
                         ? 'var(--up)'
                         : diagResult.verdict.type === 'FLAGSHIP_LEADER'
                         ? '#d97706'
-                        : diagResult.verdict.type === 'AMBUSH_OPPORTUNITY'
-                        ? '#16a34a'
+                        : diagResult.verdict.type === 'FOLLOWER_OBSERVE' || diagResult.verdict.type === 'AMBUSH_OPPORTUNITY'
+                        ? '#b45309'
                         : 'var(--sub)',
                     color: '#fff',
                   }}
@@ -824,10 +840,10 @@ export default function MemeRadarSection({
                   }}
                 >
                   <div style={{ fontSize: '13px', fontWeight: 700, color: 'var(--text)' }}>
-                    🎯 同宗低位蓄势小弟（未大幅透支 · 盈亏比优选）
+                    👀 同字辈后排观察（严禁盲目低吸补涨 · 仅供热度监测）
                   </div>
                   <span style={{ fontSize: '11px', color: 'var(--sub)' }}>
-                    涨幅 -3% ~ +5.5% ｜ 适合做T与低吸潜伏
+                    涨幅 -3% ~ +5.5% ｜ 无独立胜率优势，切勿因名字相似低吸
                   </span>
                 </div>
 

@@ -5,7 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
 // 统一路径定义（动态适配服务器与本地）
 const TASKS_DIR = __dirname;
@@ -130,6 +130,89 @@ function runScript(scriptName, args = [], options = {}) {
   };
 }
 
+/**
+ * 异步非阻塞执行 Node.js 脚本（专供常驻调度器使用，避免阻塞事件循环与信号响应）
+ */
+function runScriptAsync(scriptName, args = [], options = {}) {
+  const scriptPath = path.isAbsolute(scriptName) ? scriptName : path.join(ENGINE_DIR, scriptName);
+  if (!fs.existsSync(scriptPath)) {
+    return Promise.reject(new Error(`脚本文件不存在: ${scriptPath}`));
+  }
+
+  const timeoutMs = Number(options.timeout) > 0 ? Number(options.timeout) : 300000;
+  const maxBuf = Number(options.maxBuffer) > 0 ? Number(options.maxBuffer) : 10 * 1024 * 1024;
+  const startMs = Date.now();
+  log(`▶ 开始异步执行: node ${path.basename(scriptPath)} ${args.join(' ')}`);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+    let stdout = '';
+    let stderr = '';
+
+    const child = spawn(process.execPath, [scriptPath, ...args], {
+      cwd: options.cwd || ENGINE_DIR,
+      env: cleanEnv(options.env || {}),
+      windowsHide: true,
+      stdio: options.silent ? 'pipe' : 'inherit',
+    });
+
+    if (options.silent && child.stdout) {
+      child.stdout.on('data', (chunk) => {
+        if (stdout.length < maxBuf) stdout += chunk.toString('utf8');
+      });
+    }
+    if (options.silent && child.stderr) {
+      child.stderr.on('data', (chunk) => {
+        if (stderr.length < maxBuf) stderr += chunk.toString('utf8');
+      });
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      log(`⏱ 执行超时 (${Math.round(timeoutMs / 1000)}s)，正在终止子进程: ${scriptName}`, 'ERROR');
+      try { child.kill('SIGTERM'); } catch (_) {}
+      setTimeout(() => {
+        try { if (!child.killed) child.kill('SIGKILL'); } catch (_) {}
+      }, 3000).unref();
+    }, timeoutMs);
+
+    const finish = (fn) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn();
+    };
+
+    child.on('error', (err) => {
+      const durationSec = ((Date.now() - startMs) / 1000).toFixed(1);
+      log(`❌ 执行异常: ${scriptName} (耗时 ${durationSec}s): ${err.message}`, 'ERROR');
+      finish(() => reject(err));
+    });
+
+    child.on('close', (code, signal) => {
+      const durationSec = ((Date.now() - startMs) / 1000).toFixed(1);
+      if (timedOut) {
+        const err = new Error(`Script ${scriptName} timed out after ${timeoutMs}ms`);
+        err.code = 'ETIMEDOUT';
+        return finish(() => reject(err));
+      }
+      if (code !== 0) {
+        log(`❌ 退出码异常: ${scriptName} 退出码为 ${code ?? signal} (耗时 ${durationSec}s)`, 'ERROR');
+        if (stderr) log(`错误详情: ${stderr.trim()}`, 'ERROR');
+        const err = new Error(`Script ${scriptName} failed with exit code ${code ?? signal}`);
+        err.status = code;
+        err.signal = signal;
+        err.stdout = stdout;
+        err.stderr = stderr;
+        return finish(() => reject(err));
+      }
+      log(`✓ 执行成功: ${scriptName} (耗时 ${durationSec}s)`);
+      finish(() => resolve({ stdout, stderr, durationSec }));
+    });
+  });
+}
+
 module.exports = {
   PROJECT_ROOT,
   TIMING_ROOT,
@@ -149,5 +232,6 @@ module.exports = {
   probeLiveExchangeTradeDay,
   cleanEnv,
   log,
-  runScript
+  runScript,
+  runScriptAsync
 };

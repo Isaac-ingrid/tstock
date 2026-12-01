@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { f2, pct, money, money$, fmtIn, GRID, TIER_LABEL, AUTO_FIELDS, AUTO_FIELD_LABELS, toastOk, toastErr, calcTBreakeven, getTodayTStatus, todayStr } from '../services/utils.js';
+import { f2, pct, money, money$, fmtIn, GRID, TIER_LABEL, AUTO_FIELDS, AUTO_FIELD_LABELS, toastOk, toastErr, calcTBreakeven, getTodayTStatus, todayStr, isValidAShareLot, calculateAShareFees, parseInlineBold } from '../services/utils.js';
 import { isAShareTradeDay, getCNClock, getUpcomingHolidayReminder } from '../services/calendar.js';
 import { calc, posCalc, computeTA, rsCalc, drawRS, computeExperimentalATRGrid, computeExperimentalStockDNA } from '../services/api.js';
 import { getAuctionTier, computeAuctionPattern, computeLimitUpRigidity, computeNextDayExitDecision } from '../services/auction.js';
 import ChartCanvas from './ChartCanvas.jsx';
 import TechAndResearchSection from './TechAndResearchSection.jsx';
-import { evaluateChannelHoldingDiscipline, evaluatePreTradeHolidayGuard } from '../services/risk.js';
+import RiskConfirmCard from './RiskConfirmCard.jsx';
+import { evaluateChannelHoldingDiscipline, evaluatePreTradeHolidayGuard, evaluatePreTradeDisciplineGuard } from '../services/risk.js';
 
 export const MODE_BADGE = {
   BUY: ['buy', '正T'],
@@ -19,6 +20,9 @@ export default function StockCard({
   index,
   isCur = true,
   tradeLogs,
+  tiltState = null,
+  availableCash = null,
+  posRules = null,
   totalAssets = 100000,
   totalMktVal = null,
   allowedCapPct = 80,
@@ -36,12 +40,13 @@ export default function StockCard({
   onToggleFastRefresh,
 }) {
   const [quoteFoldOpen, setQuoteFoldOpen] = useState(false);
-  const [chartFoldOpen, setChartFoldOpen] = useState(!!stock._fo);
+  const [chartFoldOpen, setChartFoldOpen] = useState(stock._fo !== undefined ? !!stock._fo : true);
   const [manualValues, setManualValues] = useState(stock.manual || {});
 
   // 买入/加仓输入状态
   const [buyQtyStr, setBuyQtyStr] = useState('');
   const [buyPxStr, setBuyPxStr] = useState(() => (stock.price ? String(f2(stock.price)) : ''));
+  const [buyRiskGate, setBuyRiskGate] = useState(null);
   // 底仓校准开关与状态（供纠错或对齐券商底仓，不记录买入流水）
   const [isCalibrating, setIsCalibrating] = useState(false);
   const [calibSharesStr, setCalibSharesStr] = useState(() => (stock.shares ? String(stock.shares) : ''));
@@ -233,35 +238,83 @@ export default function StockCard({
     stockName: stock.name || stock.code,
   });
 
-  // 执行买入建仓或加仓（支持加权平均均价重算、双通道禁逆势补仓拦截、节前控仓黄牌二次确认与流水写入）
-  const handleExecuteBuy = () => {
-    if (!isBuyInputValid) {
-      toastErr('请输入有效的买入股数与买入价格');
-      return;
-    }
-    if (oldShares > 0 && channelDisc?.forbidAddPosition) {
-      if (!window.confirm(`${channelDisc.forbidReason}\n\n确定仍要强行逆势补仓（将自动记入复盘违规审计）吗？`)) {
-        return;
-      }
-    } else if (oldShares > 0 && channelDisc?.warn3Red) {
-      if (!window.confirm(`${channelDisc.warn3RedReason}\n\n确定仍要在连红高潮区继续加仓吗？`)) {
-        return;
-      }
-    }
-    if (preBuyHolidayGuard.willExceedCap) {
-      if (!window.confirm(preBuyHolidayGuard.confirmPromptText)) {
-        return;
-      }
-    }
+  const isTiltLocked = Boolean(tiltState?.isLocked);
+
+  const commitBuyWithTags = (overrideTags = []) => {
+    const estBuyAmt = Math.round((inputBuyQty * inputBuyPx) * 100) / 100;
+    const estFee = calculateAShareFees({ side: 'buy', buyAmt: estBuyAmt }).buyFee;
     if (onBuyStock) {
-      onBuyStock({ stock, qty: inputBuyQty, buy: inputBuyPx });
+      const ok = onBuyStock({
+        stock,
+        qty: inputBuyQty,
+        buy: inputBuyPx,
+        overrideConfirmed: true,
+        extraMistakeTags: Array.from(new Set(overrideTags)),
+      });
+      if (ok === false) return;
     } else {
       const newShares = oldShares + inputBuyQty;
-      const newCost = Math.round(((oldShares * oldCost + inputBuyQty * inputBuyPx) / newShares) * 100) / 100;
+      const newCost = Math.round(((oldShares * oldCost + estBuyAmt + estFee) / newShares) * 100) / 100;
       onUpdateStock({ ...stock, shares: newShares, cost: newCost });
       toastOk(`🎯 【${stock.name}】买入成功：${inputBuyQty} 股，最新均价 ¥${f2(newCost)}`);
     }
+    setBuyRiskGate(null);
     setBuyQtyStr('');
+  };
+
+  // 执行买入建仓或加仓（物理规则硬拦截 + 单卡聚审应用内风控确认卡）
+  const handleExecuteBuy = () => {
+    setBuyRiskGate(null);
+    if (isTiltLocked) {
+      toastErr('🔒 防上头熔断保护中：已拦截新开仓/加仓买单（卖出止损与倒T不受影响）');
+      return;
+    }
+    const hardErrors = [];
+    if (!isBuyInputValid) hardErrors.push('请输入有效的买入股数与买入价格');
+    if (isBuyInputValid && !isValidAShareLot(inputBuyQty)) hardErrors.push('买入股数必须为 100 股整数倍（A股整手规则）');
+    const estBuyAmt = isBuyInputValid ? Math.round((inputBuyQty * inputBuyPx) * 100) / 100 : 0;
+    const estFee = isBuyInputValid ? calculateAShareFees({ side: 'buy', buyAmt: estBuyAmt }).buyFee : 0;
+    const estNeed = Math.round((estBuyAmt + estFee) * 100) / 100;
+    if (isBuyInputValid && availableCash !== null && Number.isFinite(Number(availableCash)) && estNeed > Number(availableCash) + 0.01) {
+      hardErrors.push(`可用现金不足：本次含费需 ¥${money(estNeed)}，当前可用现金 ¥${money(availableCash)}，请先校准现金或缩减股数`);
+    }
+    if (hardErrors.length) {
+      setBuyRiskGate({ hardErrors, warnings: [], overrideTags: [] });
+      return;
+    }
+
+    const warnings = [];
+    const overrideTags = [];
+    if (oldShares > 0 && channelDisc?.forbidAddPosition) {
+      warnings.push(channelDisc.forbidReason);
+      overrideTags.push('averaging_down');
+    } else if (oldShares > 0 && channelDisc?.warn3Red) {
+      warnings.push(channelDisc.warn3RedReason);
+      overrideTags.push('hold_past_3red');
+    }
+    if (preBuyHolidayGuard.willExceedCap) {
+      warnings.push(preBuyHolidayGuard.inlineWarnText || preBuyHolidayGuard.confirmPromptText);
+      overrideTags.push('pre_holiday_overcap');
+    }
+    const preDiscGuard = evaluatePreTradeDisciplineGuard({
+      stock,
+      buyAmt: estBuyAmt,
+      totalAssets,
+      currentMktVal: effectiveCurrentMkt,
+      allowedCapPct,
+      posRules,
+      stopPrice: c?.stop || stock?.manual?.stop || 0,
+    });
+    if (preDiscGuard.needsConfirm) {
+      warnings.push(...preDiscGuard.violations);
+      overrideTags.push(...preDiscGuard.violationTags);
+    }
+
+    if (warnings.length) {
+      setBuyRiskGate({ hardErrors: [], warnings, overrideTags });
+      return;
+    }
+    commitBuyWithTags([]);
   };
 
   // 保存直接校准底仓（不生成买入交易流水，仅校准持仓）
@@ -699,6 +752,32 @@ export default function StockCard({
             </div>
           </div>
         )}
+
+        {/* 📈 分时图 / K线 / 实时五档盘口与做T点位主图区（默认置顶展开） */}
+        <details
+          className="chart-fold"
+          open={chartFoldOpen}
+          style={{ marginBottom: '12px', borderRadius: '8px', border: '1px solid var(--line)' }}
+          onToggle={e => {
+            setChartFoldOpen(e.target.open);
+            stock._fo = e.target.open ? 1 : 0;
+          }}
+        >
+          <summary>📈 分时 / K线 / 实时五档盘口与买卖点位（默认展开 · 点击可折叠）</summary>
+          {chartFoldOpen && (
+            <div style={{ padding: '0 10px 10px' }}>
+              <ChartCanvas
+                stock={stock}
+                poolIndex={index}
+                tradeLogs={tradeLogs}
+                onOpenQuickT={onOpenQuickT}
+                onUpdateStock={onUpdateStock}
+                fastRefresh={fastRefresh}
+                onToggleFastRefresh={onToggleFastRefresh}
+              />
+            </div>
+          )}
+        </details>
 
         {/* 🎯 打板/连板次日卖出决策雷达与止盈/转做T指引 */}
         {exitDecision && (
@@ -1324,32 +1403,39 @@ export default function StockCard({
                   </button>
                 )}
 
-                {/* 核心买入/加仓按钮 */}
+                {/* 核心买入/加仓按钮（熔断期前置提示禁用，避免白填表单被清空） */}
                 <button
                   type="button"
                   className="mini primary"
+                  disabled={isTiltLocked}
                   onClick={handleExecuteBuy}
-                  title={hasHoldings ? "确认买入加仓：将自动合并股数并按加权平均重新计算持仓均价" : "确认买入建仓"}
+                  title={isTiltLocked
+                    ? `防上头熔断锁定中：${(tiltState?.reasons || []).join('；')}`
+                    : (hasHoldings ? "确认买入加仓：将自动合并股数并按加权平均重新计算持仓均价" : "确认买入建仓")}
                   style={{
                     padding: '4px 12px',
                     fontSize: '12px',
                     fontWeight: 700,
-                    cursor: 'pointer',
-                    background: '#1677ff',
-                    borderColor: '#1677ff'
+                    cursor: isTiltLocked ? 'not-allowed' : 'pointer',
+                    background: isTiltLocked ? '#94a3b8' : '#1677ff',
+                    borderColor: isTiltLocked ? '#94a3b8' : '#1677ff',
+                    opacity: isTiltLocked ? 0.75 : 1
                   }}
                 >
-                  {hasHoldings ? '📥 买入加仓' : '📥 买入建仓'}
+                  {isTiltLocked ? '🔒 熔断禁买' : (hasHoldings ? '📥 买入加仓' : '📥 买入建仓')}
                 </button>
 
-                {/* 卖出/减仓/清仓按钮 */}
-                {hasHoldings && (
+                {/* 卖出/减仓/清仓按钮：减仓默认带入半仓可用股数，清仓带入全部可用股数 */}
+                {hasHoldings && (() => {
+                  const availSell = todayT.sellableShares > 0 ? todayT.sellableShares : stock.shares;
+                  const halfSell = availSell >= 200 ? Math.floor(availSell / 200) * 100 : availSell;
+                  return (
                   <>
                     <button
                       type="button"
                       className="mini"
-                      onClick={() => onOpenQuickT(stock, '直接卖出', f2(pxNow), stock.shares)}
-                      title={`直接卖出当前持仓：可按股数减仓，或全部清仓（总持仓 ${stock.shares} 股）`}
+                      onClick={() => onOpenQuickT(stock, '直接卖出', f2(pxNow), halfSell)}
+                      title={`减仓卖出：默认带入可用底仓一半 (${halfSell} 股)，可在弹窗自由调整（今日可卖 ${todayT.sellableShares} 股）`}
                       style={{
                         padding: '4px 10px',
                         fontSize: '11.5px',
@@ -1365,8 +1451,8 @@ export default function StockCard({
                     <button
                       type="button"
                       className="mini"
-                      onClick={() => onOpenQuickT(stock, '直接卖出', f2(pxNow), stock.shares)}
-                      title={`一键清仓卖出全部 ${stock.shares} 股`}
+                      onClick={() => onOpenQuickT(stock, '直接卖出', f2(pxNow), availSell)}
+                      title={`一键清仓：带入全部可用可卖股数 (${availSell} 股，总持仓 ${stock.shares} 股)`}
                       style={{
                         padding: '4px 8px',
                         fontSize: '11.5px',
@@ -1379,8 +1465,19 @@ export default function StockCard({
                       🗑️ 清仓
                     </button>
                   </>
-                )}
+                  );
+                })()}
               </div>
+
+              {buyRiskGate && (
+                <RiskConfirmCard
+                  title={`⚠️ 盘前纪律红线确认 · ${stock.name || stock.code}`}
+                  hardErrors={buyRiskGate.hardErrors}
+                  warnings={buyRiskGate.warnings}
+                  onCancel={() => setBuyRiskGate(null)}
+                  onConfirmOverride={() => commitBuyWithTags(buyRiskGate.overrideTags)}
+                />
+              )}
 
               {/* 实时预演说明条 */}
               {isBuyInputValid && (
@@ -1591,10 +1688,11 @@ export default function StockCard({
               </div>
             )}
             {c.detail ? (
-              <div
-                style={{ fontSize: '12px', lineHeight: 1.6, opacity: 0.95 }}
-                dangerouslySetInnerHTML={{ __html: c.detail }}
-              />
+              <div style={{ fontSize: '12px', lineHeight: 1.6, opacity: 0.95 }}>
+                {parseInlineBold(c.detail).map((seg, segIdx) => (
+                  seg.bold ? <strong key={segIdx}>{seg.text}</strong> : <React.Fragment key={segIdx}>{seg.text}</React.Fragment>
+                ))}
+              </div>
             ) : (
               c.desc && <div style={{ fontSize: '12px' }}>{c.desc}</div>
             )}
@@ -2160,33 +2258,15 @@ export default function StockCard({
         </details>
       </div>
 
-      {/* 图表折叠 */}
-      <details
-        className="chart-fold"
-        open={chartFoldOpen}
-        onToggle={e => {
-          setChartFoldOpen(e.target.open);
-          stock._fo = e.target.open ? 1 : 0;
-        }}
-      >
-        <summary>▾ 展开图表与技术细节（K线 / 副图 / 指标卡 / 估值·板块·强弱）</summary>
-        {chartFoldOpen && (
-          <div style={{ padding: '0 14px 14px' }}>
-            <ChartCanvas
-              stock={stock}
-              poolIndex={index}
-              tradeLogs={tradeLogs}
-              onOpenQuickT={onOpenQuickT}
-              onUpdateStock={onUpdateStock}
-              fastRefresh={fastRefresh}
-              onToggleFastRefresh={onToggleFastRefresh}
-            />
-            <TechAndResearchSection
-              stock={stock}
-              poolIndex={index}
-            />
-          </div>
-        )}
+      {/* 底部深度指标与估值研报折叠区 */}
+      <details className="chart-fold">
+        <summary>▾ 展开深度技术指标与估值·板块·强弱详情</summary>
+        <div style={{ padding: '0 14px 14px' }}>
+          <TechAndResearchSection
+            stock={stock}
+            poolIndex={index}
+          />
+        </div>
       </details>
     </div>
   );

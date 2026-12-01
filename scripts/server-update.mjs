@@ -100,9 +100,14 @@ async function main() {
     'data/herd_pool.json',
     'data/strategy_ledger.json',
     'data/ignition_latest.json',
+    'data/auth_users.json',
+    'data/user_vault.json',
     'data/latest.js',
     'data/latest.json',
   ];
+
+  let pausedApiForReset = false;
+  let gitSyncSucceeded = false;
 
   try {
     // 清理已失效的 worktree 引用，防止残留沙箱阻塞切分支
@@ -111,7 +116,16 @@ async function main() {
     // 先完成远端拉取（若 GitHub 网络偶发超时直接退出，绝不提前破坏本地工作区数据）
     runInherit('git', ['fetch', 'origin', 'main']);
 
-    // 拉取完成后再贴身备份线上运行态文件，彻底消除 fetch 期间后台 tstock-api 并发写 herd_pool.json 的竞态窗口
+    // 线上执行 git reset --hard 前先短暂停机 tstock-api，彻底封死「备份→重置→恢复」窗口期并发写盘丢数据竞态
+    if (IS_LINUX) {
+      const activeRes = spawnSync('systemctl', ['is-active', '--quiet', 'tstock-api'], { cwd: ROOT, stdio: 'ignore' });
+      if (activeRes.status === 0) {
+        warn('热更新关键同步窗口：正在短暂停止 tstock-api 以防止金库/账本并发写盘冲突...');
+        runInherit('systemctl', ['stop', 'tstock-api']);
+        pausedApiForReset = true;
+      }
+    }
+
     const backupRuntimeFiles = () => {
       for (const rel of runtimeRelFiles) {
         const src = path.join(ROOT, rel);
@@ -123,9 +137,16 @@ async function main() {
       }
     };
     const restoreProtectedPools = () => {
-      for (const keepRel of ['data/herd_pool.json', 'data/strategy_ledger.json', 'data/ignition_latest.json']) {
+      for (const keepRel of [
+        'data/herd_pool.json',
+        'data/strategy_ledger.json',
+        'data/ignition_latest.json',
+        'data/auth_users.json',
+        'data/user_vault.json',
+      ]) {
         const bakFile = path.join(bakDir, keepRel);
         if (fs.existsSync(bakFile)) {
+          fs.mkdirSync(path.dirname(path.join(ROOT, keepRel)), { recursive: true });
           fs.copyFileSync(bakFile, path.join(ROOT, keepRel));
         }
       }
@@ -183,8 +204,9 @@ async function main() {
       throw gitErr;
     }
 
-    // 恢复线上实时跟踪池与策略账本
+    // 恢复线上实时跟踪池、策略账本与账号金库（原子无并发写窗）
     restoreProtectedPools();
+    gitSyncSucceeded = true;
 
     // 若服务器本地选股契约日期比仓库新，保留服务器版本
     const bakLatestJson = path.join(bakDir, 'data/latest.json');
@@ -203,6 +225,9 @@ async function main() {
     }
   } finally {
     fs.rmSync(bakDir, { recursive: true, force: true });
+    if (IS_LINUX && pausedApiForReset) {
+      spawnSync('systemctl', ['start', 'tstock-api'], { cwd: ROOT, stdio: 'inherit' });
+    }
   }
 
   const newHead = runText('git', ['rev-parse', 'HEAD']);

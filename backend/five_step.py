@@ -9,8 +9,13 @@ from .market_data import _aggregate_daily_bars
 _DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 
-def normalize_bars_for_ignition(days: List[Any], default_turnover: float = 2.5) -> List[dict]:
-    """将 dict 或 list 格式日K统一归一化为 evaluate_ignition_six_dims 所需标准结构。"""
+def normalize_bars_for_ignition(days: List[Any], default_turnover: Optional[float] = None) -> List[dict]:
+    """将 dict 或 list 格式日K统一归一化为 evaluate_ignition_six_dims 所需标准结构。
+
+    注意：历史 K 线若缺少单日换手率，必须保持 turnover=None，由 calc_cyq_chips
+    按 vol/float_lots 精确反推每日历史换手率，绝不能用当日换手率覆盖全部历史行。
+    """
+    _ = default_turnover  # 兼容旧调用签名，不再污染历史日线换手率
     norm: List[dict] = []
     for b in days or []:
         try:
@@ -22,14 +27,16 @@ def normalize_bars_for_ignition(days: List[Any], default_turnover: float = 2.5) 
                 lo = float(b.get("low") or min(o, c))
                 v = float(b.get("vol") or 0.0)
                 amt = float(b.get("amount") or (v * c * 100.0))
-                to_v = float(b.get("turnover") if b.get("turnover") is not None else default_turnover)
+                raw_to = b.get("turnover")
+                to_v = float(raw_to) if (raw_to is not None and float(raw_to) > 0) else None
                 pct = float(b["pctChg"]) if b.get("pctChg") is not None else None
             else:
                 d_str = str(b[0])[:10]
                 o, c, h, lo = float(b[1]), float(b[2]), float(b[3]), float(b[4])
                 v = float(b[5]) if len(b) > 5 else 0.0
-                amt = v * c * 100.0
-                to_v = float(b[6]) if len(b) > 6 and b[6] is not None else default_turnover
+                amt = float(b[6]) if (len(b) > 6 and b[6] is not None and float(b[6]) > 0) else (v * c * 100.0)
+                raw_to = b[7] if len(b) > 7 else None
+                to_v = float(raw_to) if (raw_to is not None and float(raw_to) > 0) else None
                 pct = None
             if c <= 0 or not d_str:
                 continue
@@ -228,7 +235,7 @@ def build_five_step_review(
 
     # Step 3: 择良标（复用 ignition.evaluate_ignition_six_dims 计算五星游龙与涨停回调六维）
     ignition_eval: Optional[dict] = None
-    norm_daily = normalize_bars_for_ignition(days, default_turnover=float(quote_data.get("turnover") or 2.5))
+    norm_daily = normalize_bars_for_ignition(days)
     if len(norm_daily) >= 25:
         try:
             from .ignition import evaluate_ignition_six_dims

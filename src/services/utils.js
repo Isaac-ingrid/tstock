@@ -98,14 +98,19 @@ export function toast(msg, kind = 'info', ms) {
   }
   const el = document.createElement('div');
   el.className = 'toast ' + (kind || '');
-  el.innerHTML = '<span class="ti"></span><span class="tx"></span><button class="tc" title="关闭">×</button>';
-  const ti = el.querySelector('.ti');
-  if (ti) ti.textContent = kind === 'ok' ? '✓' : kind === 'err' ? '!' : kind === 'warn' ? '⚠' : 'i';
-  const tx = el.querySelector('.tx');
-  if (tx) tx.textContent = String(msg);
+  const ti = document.createElement('span');
+  ti.className = 'ti';
+  ti.textContent = kind === 'ok' ? '✓' : kind === 'err' ? '!' : kind === 'warn' ? '⚠' : 'i';
+  const tx = document.createElement('span');
+  tx.className = 'tx';
+  tx.textContent = String(msg);
+  const tc = document.createElement('button');
+  tc.className = 'tc';
+  tc.title = '关闭';
+  tc.textContent = '×';
   const kill = () => el.remove();
-  const tc = el.querySelector('.tc');
-  if (tc) tc.onclick = kill;
+  tc.onclick = kill;
+  el.append(ti, tx, tc);
   host.appendChild(el);
   setTimeout(kill, ms === undefined ? (kind === 'err' ? 7000 : 3600) : ms);
   return el;
@@ -113,6 +118,38 @@ export function toast(msg, kind = 'info', ms) {
 export const toastOk   = m => toast(m, 'ok');
 export const toastErr  = m => toast(m, 'err', 7000);
 export const toastWarn = m => toast(m, 'warn', 5200);
+
+/* 安全 HTML 转义与纯文本内联加粗分段解析（彻底替代 dangerouslySetInnerHTML） */
+export function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function parseInlineBold(text) {
+  const raw = String(text ?? '');
+  if (!raw) return [];
+  const segments = [];
+  const re = /<b>([\s\S]*?)<\/b>/gi;
+  let last = 0;
+  let m;
+  while ((m = re.exec(raw)) !== null) {
+    if (m.index > last) {
+      segments.push({ text: raw.slice(last, m.index), bold: false });
+    }
+    if (m[1]) {
+      segments.push({ text: m[1], bold: true });
+    }
+    last = re.lastIndex;
+  }
+  if (last < raw.length) {
+    segments.push({ text: raw.slice(last), bold: false });
+  }
+  return segments;
+}
 
 /* 音效提示 */
 let audioCtx = null;
@@ -220,6 +257,64 @@ function fallbackCopy(text, okMsg) {
 /**
  * 精确测算做T保本价、规费损耗与所需价差空间
  */
+/**
+ * 统一 A 股真实手续费核算（全站唯一口径，彻底杜绝双倍扣费与各模块口径漂移）
+ * - 买入：佣金（默认万 2.5，最低 ¥5）+ 过户费（十万分之 1）
+ * - 卖出：佣金（默认万 2.5，最低 ¥5）+ 印花税（千分之 0.5，卖出单边）+ 过户费（十万分之 1）
+ * - 往返做T（round）：买入单边费用 + 卖出单边费用
+ */
+export function calculateAShareFees({
+  side = 'round',
+  buyAmt = 0,
+  sellAmt = 0,
+  commRate = 0.00025,
+  minComm = 5,
+  stampRate = 0.0005,
+  transferRate = 0.00001,
+  hasMin5 = true,
+} = {}) {
+  const bAmt = Math.max(0, Number(buyAmt) || 0);
+  const sAmt = Math.max(0, Number(sellAmt) || 0);
+  const calcBuy = (amt) => {
+    if (amt <= 0) return 0;
+    const comm = hasMin5 ? Math.max(minComm, amt * commRate) : amt * commRate;
+    const trans = amt * transferRate;
+    return Math.round((comm + trans) * 100) / 100;
+  };
+  const calcSell = (amt) => {
+    if (amt <= 0) return 0;
+    const comm = hasMin5 ? Math.max(minComm, amt * commRate) : amt * commRate;
+    const stamp = amt * stampRate;
+    const trans = amt * transferRate;
+    return Math.round((comm + stamp + trans) * 100) / 100;
+  };
+  let buyFee = 0;
+  let sellFee = 0;
+  if (side === 'buy') {
+    buyFee = calcBuy(bAmt);
+  } else if (side === 'sell') {
+    sellFee = calcSell(sAmt);
+  } else {
+    buyFee = calcBuy(bAmt);
+    sellFee = calcSell(sAmt);
+  }
+  const totalFee = Math.round((buyFee + sellFee) * 100) / 100;
+  return { buyFee, sellFee, totalFee };
+}
+
+/**
+ * 校验 A 股买卖股数整手规则：
+ * - 买入/做T：必须为 >=100 且 100 股整数倍
+ * - 卖出：通常为 100 股整数倍，或清仓全部可用零股（如拆股/送股产生的碎股）
+ */
+export function isValidAShareLot(qty, { allowOddSell = false, sellableShares = 0 } = {}) {
+  const q = Number(qty);
+  if (!Number.isInteger(q) || q <= 0) return false;
+  if (q >= 100 && q % 100 === 0) return true;
+  if (allowOddSell && sellableShares > 0 && q === sellableShares) return true;
+  return false;
+}
+
 export function calcTBreakeven({
   mode = 'BUY',
   entryPx = 10,

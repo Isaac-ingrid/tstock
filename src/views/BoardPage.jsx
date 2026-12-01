@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { fetchLimitUpPool, postHerdAction } from '../services/api.js';
+import { isAShareLiveWatchNow } from '../services/calendar.js';
 import { f2, money$, todayStr, toastOk, toastWarn, toastErr, copyPlain } from '../services/utils.js';
 import { DEFAULT_MYSTIC_ROOTS, buildDailyReviewBrief, BoardStockActions } from '../components/board/boardShared.jsx';
 import BoardBentoOverview, { BoardBentoSkeleton } from '../components/board/BoardBentoOverview.jsx';
@@ -15,6 +16,7 @@ function formatLocalIsoDate() {
 
 export default function BoardPage({
   pool,
+  isActive = true,
   onAddStock,
   onSelectStock,
   onJumpIgnition,
@@ -90,14 +92,16 @@ export default function BoardPage({
     loadData();
   }, [loadData]);
 
-  // 仅非历史复盘模式下每 30 秒自动轮询刷新
+  // 仅当前页签激活、非历史复盘、页面可见且处于交易/竞价盯盘窗口时每 30 秒自动轮询刷新
   useEffect(() => {
-    if (!autoRefresh || isHistoryReplay) return undefined;
+    if (!isActive || !autoRefresh || isHistoryReplay) return undefined;
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!isAShareLiveWatchNow()) return;
       loadData(true);
     }, 30000);
     return () => clearInterval(timer);
-  }, [autoRefresh, isHistoryReplay, loadData]);
+  }, [isActive, autoRefresh, isHistoryReplay, loadData]);
 
   const allowBoardStock = useCallback((x) => {
     const c = String(x.code || '');

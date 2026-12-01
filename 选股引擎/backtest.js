@@ -501,10 +501,12 @@ async function main() {
                 vwapGap: p.vwapGap, rB: +(rB * 100).toFixed(2), delayedExit: delayed,
               };
               if (h === 1) {
+                // 严格遵守 A 股 T+1：T+1 开盘买入最早仅可在 T+2 卖出，绝不可用同日 ip.high 伪造 T+0 冲高收益
+                const ip2 = s.pos[cal[di + 2]];
                 const rHigh = calcNetReturn(s.bars[i0].close, s.bars[ip].high);
-                const rHighOpen = calcNetReturn(s.bars[ip].open, s.bars[ip].high);
+                const rT2HighFromOpen = ip2 !== undefined ? calcNetReturn(s.bars[ip].open, s.bars[ip2].high) : null;
                 d.rHigh = rHigh !== null ? +(rHigh * 100).toFixed(2) : null;
-                d.rHighOpen = rHighOpen !== null ? +(rHighOpen * 100).toFixed(2) : null;
+                d.rHighOpen = rT2HighFromOpen !== null ? +(rT2HighFromOpen * 100).toFixed(2) : null;
                 d.rNextOpen = +((s.bars[ip].open / s.bars[i0].close - 1) * 100).toFixed(2);
               }
               agg[k].detail.push(d);
@@ -536,13 +538,16 @@ async function main() {
       byHold: {},
     };
     const h1 = agg[k].detail.filter((d) => d.h === 1 && d.rHigh != null);
+    const h1T2 = h1.filter((d) => d.rHighOpen != null);
     o.intraday = {
       n: h1.length,
+      t1Compliant: true,
       次日冲高_收盘买入: h1.length ? +mean(h1.map((d) => d.rHigh)).toFixed(2) : null,
-      次日冲高_开盘买入: h1.length ? +mean(h1.map((d) => d.rHighOpen)).toFixed(2) : null,
+      次日冲高_开盘买入: h1T2.length ? +mean(h1T2.map((d) => d.rHighOpen)).toFixed(2) : null,
       次日开盘跳空: h1.length ? +mean(h1.map((d) => d.rNextOpen)).toFixed(2) : null,
-      冲高胜率: h1.length ? +((h1.filter((d) => d.rHigh > 0).length / h1.length) * 100).toFixed(0) : null,
-      冲高中位数: h1.length ? +med(h1.map((d) => d.rHigh)).toFixed(2) : null,
+      冲高胜率: h1T2.length ? +((h1T2.filter((d) => d.rHighOpen > 0).length / h1T2.length) * 100).toFixed(0) : null,
+      冲高中位数: h1T2.length ? +med(h1T2.map((d) => d.rHighOpen)).toFixed(2) : null,
+      note: 'T+1开盘买入严格按最早T+2盘中最高价测算理论冲高上限（已剔除违背T+1的同日最高价偏差）',
     };
     for (const h of HOLD) {
       const ro = days.map((d) => d.ret?.[`T+${h}`]?.open).filter((v) => v != null);

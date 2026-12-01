@@ -2,8 +2,9 @@
    A股做T执行台 · Canvas 多周期手绘图表引擎 (chart.js)
    ============================================================ */
 
-import { f2, f3, pct, money, fvol, calcTBreakeven, todayStr } from './utils.js';
-import { maArr, bollArr, rsiArr, macdArr, m5Slot, calc, computeExperimentalATRGrid, computeExperimentalStockDNA, buildIntradayObvSeries } from './api.js';
+import { f2, f3, pct, money, fvol, calcTBreakeven, todayStr, GRID, escapeHtml } from './utils.js';
+import { maArr, bollArr, rsiArr, macdArr, m5Slot, calc, computeExperimentalATRGrid, computeExperimentalStockDNA, buildIntradayObvSeries, computeTA } from './api.js';
+import { getCNClock, isAShareTradeDay } from './calendar.js';
 import { pool } from './state.js';
 
 /* ===================== 图表引擎（Canvas 手绘，零依赖 · 多周期） =====================
@@ -84,20 +85,105 @@ function _hhmmToPtIdx(pts, hhmm) {
   return bestDiff <= 15 ? bestIdx : -1;
 }
 
+const RT_SIG_LEDGER_KEY = 't-rt-signal-ledger-v1';
+const _rtSignalLedgerMem = {};
+
+function _normalizeSessionDate(rawDate) {
+  const digits = String(rawDate || '').replace(/\D/g, '');
+  if (digits.length >= 8) {
+    return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+  }
+  return '';
+}
+
+function _loadRtSignalLedger(key, sessionDate) {
+  if (_rtSignalLedgerMem[key]) return _rtSignalLedgerMem[key];
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      const all = JSON.parse(sessionStorage.getItem(RT_SIG_LEDGER_KEY) || '{}');
+      if (all && typeof all === 'object' && Array.isArray(all[key])) {
+        _rtSignalLedgerMem[key] = all[key];
+        return all[key];
+      }
+      // 清理非当日旧键防止膨胀
+      if (all && typeof all === 'object' && sessionDate) {
+        let pruned = false;
+        Object.keys(all).forEach((k) => {
+          if (!k.startsWith(`${sessionDate}|`)) {
+            delete all[k];
+            pruned = true;
+          }
+        });
+        if (pruned) sessionStorage.setItem(RT_SIG_LEDGER_KEY, JSON.stringify(all));
+      }
+    } catch (_) {}
+  }
+  return [];
+}
+
+function _saveRtSignalLedger(key, sessionDate, items) {
+  const cloned = items.map((x) => ({ ...x }));
+  _rtSignalLedgerMem[key] = cloned;
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      const all = JSON.parse(sessionStorage.getItem(RT_SIG_LEDGER_KEY) || '{}') || {};
+      if (sessionDate) {
+        Object.keys(all).forEach((k) => {
+          if (!k.startsWith(`${sessionDate}|`)) delete all[k];
+        });
+      }
+      all[key] = cloned;
+      sessionStorage.setItem(RT_SIG_LEDGER_KEY, JSON.stringify(all));
+    } catch (_) {}
+  }
+}
+
+export function clearRtSignalLedger(code = null) {
+  if (!code) {
+    Object.keys(_rtSignalLedgerMem).forEach((k) => delete _rtSignalLedgerMem[k]);
+    if (typeof sessionStorage !== 'undefined') {
+      try { sessionStorage.removeItem(RT_SIG_LEDGER_KEY); } catch (_) {}
+    }
+    return;
+  }
+  const code6 = String(code).replace(/\D/g, '').padStart(6, '0');
+  Object.keys(_rtSignalLedgerMem).forEach((k) => {
+    if (k.includes(`|${code6}|`)) delete _rtSignalLedgerMem[k];
+  });
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      const all = JSON.parse(sessionStorage.getItem(RT_SIG_LEDGER_KEY) || '{}') || {};
+      Object.keys(all).forEach((k) => {
+        if (k.includes(`|${code6}|`)) delete all[k];
+      });
+      sessionStorage.setItem(RT_SIG_LEDGER_KEY, JSON.stringify(all));
+    } catch (_) {}
+  }
+}
+
 /**
- * 综合计算分时图上的三层买卖信号：
- * 1. zones: 规则+ATR 算出的计划买区/卖区/止损红线
- * 2. points: 盘中动态推荐买卖点（结合 ATR 步长、DNA 基因与量价止跌/滞涨，无需黑盒预测模型）
+ * 综合计算分时图上的三层买卖信号（纯因果 + 历史确认点不可变锁定）：
+ * 1. zones: 规则+ATR 算出的当前计划买区/卖区/止损红线（供当前盯盘挂单参考）
+ * 2. points: 盘中买卖点——
+ *    - 仅使用截至第 i 分钟的历史数据 pts[0..i] 与当日盘前静态锚点（昨收/开盘/昨日完成ATR与DNA），
+ *      绝不拿当前最新价的 zones 回扫历史，也不偷看未收盘的下一分钟 pNext；
+ *    - 已收盘分钟一旦确认即写入当日不可变账本（只追加、永不篡改或撤回）；
+ *    - 当前正在跳动的最新 1 分钟仅以「◐ 试探点」呈现，不落账本、不影响历史点。
  * 3. actualMarkers: 台账 tradeLogs 中当日真实已成交买卖点
  */
-export function computeRtTradeOverlays(s, pts, prev, tradeLogs = []) {
-  const safePrev = prev > 0 ? prev : (pts[0]?.price || +s.prevClose || 0);
+export function computeRtTradeOverlays(s, pts, prev, tradeLogs = [], options = {}) {
+  const safePrev = prev > 0 ? prev : (pts?.[0]?.price || +s.prevClose || 0);
   let plan = null;
   let atrGrid = null;
   let dna = null;
   try { plan = calc(s); } catch (_) {}
   try { atrGrid = computeExperimentalATRGrid(s); } catch (_) {}
   try { dna = computeExperimentalStockDNA(s); } catch (_) {}
+
+  const code6 = String(s.code || '').replace(/\D/g, '').padStart(6, '0');
+  const is20cm = code6.startsWith('30') || code6.startsWith('68');
+  const effGrid = atrGrid ? atrGrid.adaptiveGrid : (is20cm ? +(GRID * 1.45).toFixed(2) : GRID);
+  const effStopRatio = Math.max(0.015, Math.min(0.035, (effGrid * 1.15) / 100));
 
   const zones = {
     buyHi: plan && +plan.inA > 0 ? +plan.inA : 0,
@@ -107,119 +193,262 @@ export function computeRtTradeOverlays(s, pts, prev, tradeLogs = []) {
     stopPx: plan && +plan.slA > 0 ? +plan.slA : 0,
     flyPx: plan && +plan.fly > 0 ? +plan.fly : 0,
     mode: plan?.mode || 'WAIT',
-    atrStep: atrGrid ? atrGrid.adaptiveGrid : 1.33,
+    atrStep: effGrid,
   };
 
-  // 个股波动率 + 历史DNA 校准分时偏离触发门槛
+  // 个股波动率 + 历史DNA 校准分时偏离触发门槛（均仅基于截至昨日完成的日K + 今日开盘价，全天稳定）
   const baseBias = atrGrid ? Math.max(1.05, Math.min(2.6, atrGrid.adaptiveGrid * 1.25)) : 1.75;
   const highOpenSmash = !!(dna && dna.gapUpTotal >= 6 && dna.gapUpSmashRate >= 65);
   const weakVRebound = !!(dna && dna.dipTotal >= 6 && dna.dipWinRate <= 35);
   const buyBiasThresh = weakVRebound ? -(baseBias * 1.35) : -baseBias;
   const sellBiasThresh = highOpenSmash ? Math.max(1.25, baseBias * 0.90) : Math.max(1.55, baseBias * 1.12);
 
-  const points = [];
-  if (pts && pts.length >= 8) {
-    let lastSignalIdx = -999;
-    for (let i = 5; i < pts.length; i++) {
-      if (i - lastSignalIdx < 12) continue;
-      const p = pts[i];
-      const pPrev = pts[i - 1];
-      const pNext = pts[i + 1];
-      const b = p.avg > 0 ? ((p.price - p.avg) / p.avg) * 100 : 0;
+  // 当日盘前/开盘静态锚点（绝不依赖当前实时价 s.price 或当前 MKT.gate，从根源杜绝历史重绘）
+  const openPx = pts && pts[0] && pts[0].price > 0 ? +pts[0].price : (+s.open > 0 ? +s.open : safePrev);
+  const staticAnchor = openPx > 0 ? openPx : safePrev;
+  const staticBuyHi = staticAnchor > 0 ? +(staticAnchor * (1 - effGrid / 100)).toFixed(2) : 0;
+  const staticSellLo = staticAnchor > 0 ? +(staticAnchor * (1 + effGrid / 100)).toFixed(2) : 0;
+  const customStopPx = +s.stopPrice > 0 ? +s.stopPrice : 0;
+  const staticStopPx = customStopPx > 0
+    ? customStopPx
+    : (staticBuyHi > 0 ? +(staticBuyHi * (1 - effStopRatio)).toFixed(2) : 0);
+  const ceilPx = +s.ceiling > 0 ? +s.ceiling : 0;
 
-      // 连续单边破均线急跌防飞刀过滤
-      const recentWindow = pts.slice(Math.max(0, i - 6), i + 1);
-      const allBelowAvg = recentWindow.every(x => x.price < x.avg);
-      const droppingFast = p.price < pts[i - 3].price * 0.996;
-      const fallingKnifeGuard = allBelowAvg && droppingFast;
-
-      const hitBuyZone = zones.buyHi > 0 && p.price <= zones.buyHi * 1.002 && p.price >= (zones.stopPx || 0) * 0.995;
-      const hitBuyBias = b <= buyBiasThresh;
-      const stabilizeUp = p.price >= pPrev.price * 0.999 && (!pNext || pNext.price >= p.price);
-
-      if ((hitBuyZone || hitBuyBias) && stabilizeUp && (!fallingKnifeGuard || b <= buyBiasThresh * 1.25)) {
-        const isLastLive = i === pts.length - 1;
-        const parts = [];
-        if (hitBuyZone) parts.push(`踩入买区≤¥${f2(zones.buyHi)}`);
-        if (hitBuyBias) parts.push(`偏离均价${b.toFixed(2)}%`);
-        parts.push(isLastLive ? '试探企稳(待下分钟确认)' : '缩量企稳');
-        points.push({
-          type: 'BUY',
-          confirmed: !isLastLive,
-          idx: i,
-          t: p.t,
-          px: p.price,
-          bias: b,
-          reason: parts.join('·'),
-        });
-        lastSignalIdx = i;
-        continue;
-      }
-
-      const hitSellZone = zones.sellLo > 0 && p.price >= zones.sellLo * 0.998;
-      const hitSellBias = b >= sellBiasThresh;
-      const stallDown = p.price <= pPrev.price * 1.001 && (!pNext || pNext.price <= p.price);
-
-      if ((hitSellZone || hitSellBias) && stallDown) {
-        const isLastLive = i === pts.length - 1;
-        const parts = [];
-        if (hitSellZone) parts.push(`触及卖区≥¥${f2(zones.sellLo)}`);
-        if (hitSellBias) parts.push(`偏离均价+${b.toFixed(2)}%`);
-        if (highOpenSmash) parts.push('高开易回落基因');
-        else parts.push(isLastLive ? '试探滞涨(待下分钟确认)' : '冲高滞涨');
-        points.push({
-          type: 'SELL',
-          confirmed: !isLastLive,
-          idx: i,
-          t: p.t,
-          px: p.price,
-          bias: b,
-          reason: parts.join('·'),
-        });
-        lastSignalIdx = i;
+  // 截至昨日完成的日K空头/破位状态（盘前静态恒定，确保历史扫描不会随盘中现价翻面）
+  let preBear = false;
+  let preBoxBroken = false;
+  const rawKs = Array.isArray(s._ks) ? s._ks : [];
+  if (rawKs.length >= 21) {
+    const tDayStr = todayStr();
+    const histKs = (rawKs[rawKs.length - 1]?.date === tDayStr || rawKs[rawKs.length - 1]?._live)
+      ? rawKs.slice(0, -1)
+      : rawKs;
+    if (histKs.length >= 20) {
+      const hCloses = histKs.map((k) => +k.close || 0);
+      const meanTail = (arr, n) => arr.slice(-n).reduce((a, b) => a + b, 0) / n;
+      const yClose = hCloses[hCloses.length - 1];
+      const yMa5 = meanTail(hCloses, 5);
+      const yMa10 = meanTail(hCloses, 10);
+      const yMa20 = meanTail(hCloses, 20);
+      preBear = yMa5 < yMa10 && yMa10 < yMa20 && yClose < yMa5;
+      if (histKs.length >= 21) {
+        const prev19Low = Math.min(...histKs.slice(-21, -1).map((k) => +k.low || Infinity));
+        preBoxBroken = Number.isFinite(prev19Low) && yClose < prev19Low;
       }
     }
   }
 
-  // 读取当日台账中该股实际买卖记录
-  const code6 = String(s.code || '').padStart(6, '0');
-  const tDay = todayStr();
-  const actualMarkers = [];
-  (tradeLogs || []).forEach((lg) => {
-    if (!lg || lg.date !== tDay) return;
-    const matchCode = lg.code ? String(lg.code).padStart(6, '0') === code6 : String(lg.stock || '').includes(code6);
-    if (!matchCode) return;
-    const timeIdx = _hhmmToPtIdx(pts, lg.time);
-    const matchPtIdx = (px) => (
-      timeIdx >= 0 && pts[timeIdx] && px > 0 && Math.abs(pts[timeIdx].price - px) / px <= 0.018
-        ? timeIdx
-        : -1
+  // 判定当前分时序列是否仍处于盘中实时推进状态（最新 1 根尚未收盘）
+  const cnNow = getCNClock();
+  const tDay = cnNow.dateStr;
+  const sessionDate = _normalizeSessionDate(options.sessionDate || s._k?.rt?.min?.date || '') || tDay;
+  const lastPtRaw = pts && pts.length ? pts[pts.length - 1] : null;
+  const lastSlot = lastPtRaw ? hhmmToSlot241(lastPtRaw.t) : 240;
+  const isTodaySession = sessionDate === tDay;
+  const isLiveSession = options.isLive !== undefined
+    ? Boolean(options.isLive)
+    : Boolean(isTodaySession && isAShareTradeDay() && cnNow.mins >= 570 && cnNow.mins < 900 && lastSlot < 240);
+
+  // 纯因果单根判定：在确认分钟 i，仅读取 pts[0..i] 与当日静态基准，绝不偷看 pts[i+1]
+  const evalCausalAt = (i, isLiveProbe) => {
+    const p = pts[i];
+    const pPrev = pts[i - 1];
+    const pPrev2 = pts[i - 2];
+    if (!p || !pPrev || !pPrev2 || !(p.price > 0) || !(pPrev.price > 0)) return null;
+
+    const bCur = p.avg > 0 ? ((p.price - p.avg) / p.avg) * 100 : 0;
+    const bPrev = pPrev.avg > 0 ? ((pPrev.price - pPrev.avg) / pPrev.avg) * 100 : 0;
+    const minStep = Math.max(0.01, +(pPrev.price * 0.0008).toFixed(3));
+
+    // 截至 i-1 的因果局部均量（最多取前 10 根正成交量，真实量化缩量/放量）
+    const volWin = pts.slice(Math.max(0, i - 10), i).map((x) => +x.vol || 0).filter((v) => v > 0);
+    const avgVolWin = volWin.length ? volWin.reduce((a, b) => a + b, 0) / volWin.length : 0;
+
+    // 连续单边破均线急跌 / 放量恐慌下杀防飞刀过滤（纯因果，仅看 [i-6..i]）
+    const recentWindow = pts.slice(Math.max(0, i - 6), i + 1);
+    const allBelowAvg = recentWindow.every((x) => x.avg > 0 && x.price < x.avg);
+    const refDropPx = pts[Math.max(0, i - 4)]?.price || pPrev2.price;
+    const droppingFast = pPrev.price < refDropPx * 0.994;
+    const panicVol = avgVolWin > 0 && (+pPrev.vol || 0) >= avgVolWin * 2.0 && (+p.vol || 0) >= avgVolWin * 1.6;
+    const fallingKnifeGuard = allBelowAvg && (droppingFast || panicVol);
+
+    // 1) 买点检测：pPrev 踩入静态买区或深度偏离均价，第 i 分钟真实止跌翻红抬升（不再用 0.999 误放微跌/横盘）
+    const aboveStop = !(staticStopPx > 0 && p.price < staticStopPx * 0.995);
+    const hitBuyZone = staticBuyHi > 0 && pPrev.price <= staticBuyHi * 1.002 && pPrev.price >= staticStopPx * 0.995;
+    const hitBuyBias = bPrev <= buyBiasThresh || bCur <= buyBiasThresh;
+    const dipped = pPrev.price <= pPrev2.price;
+    const turnedUp = p.price >= pPrev.price + minStep;
+
+    const isShrinkVol = avgVolWin > 0 && ((+pPrev.vol || 0) <= avgVolWin * 0.85 || (+p.vol || 0) <= (+pPrev.vol || 0) * 0.85);
+    const isReclaimVol = avgVolWin > 0 && (+p.vol || 0) >= avgVolWin * 1.25 && p.price > pPrev.price;
+
+    // 昨日已空头/破位时严格收紧买点，避免在下跌通道中无脑画普通买点
+    const bearBuyPass = !(preBear || preBoxBroken) || (
+      bPrev <= buyBiasThresh * 1.25 && (!avgVolWin || (+p.vol || 0) <= avgVolWin * 1.25)
     );
-    if (+lg.buy > 0) {
-      const bpx = +lg.buy;
-      const matchedIdx = matchPtIdx(bpx);
-      actualMarkers.push({
-        side: 'B',
-        px: bpx,
-        time: matchedIdx >= 0 ? (lg.time || '') : '',
-        idx: matchedIdx,
-        dir: lg.dir || '买入',
-        qty: +lg.qty || 0,
-      });
+    const knifePass = !fallingKnifeGuard || (
+      bPrev <= buyBiasThresh * 1.25 && (!avgVolWin || (+p.vol || 0) <= avgVolWin * 1.15)
+    );
+
+    if (aboveStop && (hitBuyZone || hitBuyBias) && dipped && turnedUp && bearBuyPass && knifePass) {
+      const parts = [];
+      if (hitBuyZone) parts.push(`踩静态买区≤¥${f2(staticBuyHi)}`);
+      if (hitBuyBias) parts.push(`偏离均价${Math.min(bPrev, bCur).toFixed(2)}%`);
+      if (preBear || preBoxBroken) parts.push('弱势超跌反抽');
+      if (isLiveProbe) {
+        parts.push('试探拐头(待本分钟收盘确认)');
+      } else if (isShrinkVol) {
+        parts.push('缩量止跌拐头');
+      } else if (isReclaimVol) {
+        parts.push('放量承接拐头');
+      } else {
+        parts.push('右侧企稳拐头');
+      }
+      return {
+        type: 'BUY',
+        confirmed: !isLiveProbe,
+        locked: !isLiveProbe,
+        idx: i,
+        t: p.t,
+        px: p.price,
+        bias: bCur,
+        reason: parts.join('·'),
+      };
     }
-    if (+lg.sell > 0) {
-      const spx = +lg.sell;
-      const matchedIdx = matchPtIdx(spx);
-      actualMarkers.push({
-        side: 'S',
-        px: spx,
-        time: matchedIdx >= 0 ? (lg.time || '') : '',
-        idx: matchedIdx,
-        dir: lg.dir || '卖出',
-        qty: +lg.qty || 0,
-      });
+
+    // 2) 卖点检测：pPrev 触及静态卖区或高位偏离均价，第 i 分钟真实滞涨回落（贴涨停封板区过滤防卖飞）
+    const nearCeiling = ceilPx > 0 && p.price >= ceilPx * 0.993;
+    const hitSellZone = staticSellLo > 0 && pPrev.price >= staticSellLo * 0.998;
+    const hitSellBias = bPrev >= sellBiasThresh || bCur >= sellBiasThresh;
+    const peaked = pPrev.price >= pPrev2.price;
+    const turnedDown = p.price <= pPrev.price - minStep;
+
+    if (!nearCeiling && (hitSellZone || hitSellBias) && peaked && turnedDown) {
+      const isHeavyStall = avgVolWin > 0 && (+pPrev.vol || 0) >= avgVolWin * 1.5;
+      const isLightPush = avgVolWin > 0 && (+pPrev.vol || 0) <= avgVolWin * 0.85;
+      const parts = [];
+      if (hitSellZone) parts.push(`触静态卖区≥¥${f2(staticSellLo)}`);
+      if (hitSellBias) parts.push(`偏离均价+${Math.max(bPrev, bCur).toFixed(2)}%`);
+      if (highOpenSmash) parts.push('高开易回落基因');
+      if (isLiveProbe) {
+        parts.push('试探滞涨(待本分钟收盘确认)');
+      } else if (isHeavyStall) {
+        parts.push('放量滞涨回落');
+      } else if (isLightPush) {
+        parts.push('缩量冲高回落');
+      } else {
+        parts.push('冲高回落拐头');
+      }
+      return {
+        type: 'SELL',
+        confirmed: !isLiveProbe,
+        locked: !isLiveProbe,
+        idx: i,
+        t: p.t,
+        px: p.price,
+        bias: bCur,
+        reason: parts.join('·'),
+      };
     }
-  });
+
+    return null;
+  };
+
+  const points = [];
+  if (pts && pts.length >= 8) {
+    const lastClosedIdx = isLiveSession ? pts.length - 2 : pts.length - 1;
+    const useLedger = options.useLedger !== false && /^\d{6}$/.test(code6) && safePrev > 0;
+    const lKey = `${sessionDate}|${code6}|${f2(safePrev)}`;
+
+    // 先加载当日已锁定的历史确认买卖点（只追加、绝不回溯改写或删除）
+    const ptIdxByTime = new Map();
+    for (let i = 0; i < pts.length; i++) {
+      if (pts[i]?.t) ptIdxByTime.set(pts[i].t, i);
+    }
+
+    const lockedPoints = [];
+    let lastSignalIdx = -999;
+    let scanStartIdx = 5;
+
+    if (useLedger) {
+      const saved = _loadRtSignalLedger(lKey, sessionDate);
+      for (let k = 0; k < saved.length; k++) {
+        const item = saved[k];
+        if (!item || !item.t) continue;
+        const mappedIdx = ptIdxByTime.has(item.t) ? ptIdxByTime.get(item.t) : -1;
+        if (mappedIdx >= 0 && mappedIdx <= lastClosedIdx) {
+          lockedPoints.push({ ...item, idx: mappedIdx, confirmed: true, locked: true });
+          if (mappedIdx > lastSignalIdx) lastSignalIdx = mappedIdx;
+          if (mappedIdx + 1 > scanStartIdx) scanStartIdx = mappedIdx + 1;
+        }
+      }
+    }
+
+    let ledgerDirty = false;
+    for (let i = scanStartIdx; i <= lastClosedIdx; i++) {
+      if (i - lastSignalIdx < 12) continue;
+      const sig = evalCausalAt(i, false);
+      if (sig) {
+        lockedPoints.push(sig);
+        lastSignalIdx = i;
+        ledgerDirty = true;
+      }
+    }
+
+    if (useLedger && ledgerDirty) {
+      _saveRtSignalLedger(lKey, sessionDate, lockedPoints);
+    }
+
+    points.push(...lockedPoints);
+
+    // 仅对正在跳动的最新 1 分钟计算未确认试探点（不入账本，绝不影响已锁定历史点）
+    if (isLiveSession && pts.length - 1 >= 5 && (pts.length - 1) - lastSignalIdx >= 12) {
+      const liveSig = evalCausalAt(pts.length - 1, true);
+      if (liveSig) {
+        points.push(liveSig);
+      }
+    }
+  }
+
+  // 读取当日台账中该股实际买卖记录（仅在展示当日分时图时叠加，避免昨图叠今单）
+  const actualMarkers = [];
+  if (isTodaySession) {
+    (tradeLogs || []).forEach((lg) => {
+      if (!lg || lg.date !== tDay) return;
+      const matchCode = lg.code ? String(lg.code).padStart(6, '0') === code6 : String(lg.stock || '').includes(code6);
+      if (!matchCode) return;
+      const timeIdx = _hhmmToPtIdx(pts, lg.time);
+      const matchPtIdx = (px) => (
+        timeIdx >= 0 && pts[timeIdx] && px > 0 && Math.abs(pts[timeIdx].price - px) / px <= 0.018
+          ? timeIdx
+          : -1
+      );
+      if (+lg.buy > 0) {
+        const bpx = +lg.buy;
+        const matchedIdx = matchPtIdx(bpx);
+        actualMarkers.push({
+          side: 'B',
+          px: bpx,
+          time: matchedIdx >= 0 ? (lg.time || '') : '',
+          idx: matchedIdx,
+          dir: lg.dir || '买入',
+          qty: +lg.qty || 0,
+        });
+      }
+      if (+lg.sell > 0) {
+        const spx = +lg.sell;
+        const matchedIdx = matchPtIdx(spx);
+        actualMarkers.push({
+          side: 'S',
+          px: spx,
+          time: matchedIdx >= 0 ? (lg.time || '') : '',
+          idx: matchedIdx,
+          dir: lg.dir || '卖出',
+          qty: +lg.qty || 0,
+        });
+      }
+    });
+  }
 
   const lastPt = pts && pts.length ? pts[pts.length - 1] : null;
   const curPx = lastPt ? lastPt.price : (+s.price || safePrev);
@@ -228,6 +457,12 @@ export function computeRtTradeOverlays(s, pts, prev, tradeLogs = []) {
 
   return {
     zones,
+    staticAnchors: {
+      openPx,
+      buyHi: staticBuyHi,
+      sellLo: staticSellLo,
+      stopPx: staticStopPx,
+    },
     points,
     actualMarkers,
     dna,
@@ -236,6 +471,8 @@ export function computeRtTradeOverlays(s, pts, prev, tradeLogs = []) {
     sellBiasThresh: Math.round(sellBiasThresh * 100) / 100,
     distToBuyPct,
     distToSellPct,
+    sessionDate,
+    isLiveSession,
     outOfView: [],
   };
 }
@@ -490,7 +727,7 @@ export function drawChart(cv, s){
         drawChart(cv, s);
         const ci = cv.dataset.ki;
         const metaEl = ci != null ? document.getElementById(`kmeta-${ci}`) : null;
-        if (metaEl) metaEl.innerHTML = chartMeta(s);
+        if (metaEl) metaEl.textContent = chartMeta(s);
         if (typeof cv._onDraw === 'function') cv._onDraw();
       }).catch(() => {
         s._chartLoading = false;
@@ -520,7 +757,7 @@ export function drawChart(cv, s){
   const sv = a => a ? a.slice(i0) : null;
   cv._geo = { kind:'bar', n:N, i0, bw, PL, innerW, view, ind };
 
-  const ta = s._ta;                                  // 日线口径技术面（箱体/支撑压力与所选周期无关）
+  const ta = s._ta || computeTA(s);                  // 日线口径技术面（箱体/支撑压力与所选周期无关）
   const hasBoll = !!(ov.boll && ind.boll && ind.boll.up);
   const vBollU = hasBoll ? sv(ind.boll.up) : null;
   const vBollM = hasBoll ? sv(ind.boll.mid) : null;
@@ -814,7 +1051,39 @@ function drawRt(cv, s, min, ctx, L){
     });
   }
 
-  const rtBundle = computeRtTradeOverlays(s, pts, prev, s._rtTradeLogs || []);
+  const lastPtRef = pts[pts.length - 1];
+  const tradeLogsRef = s._rtTradeLogs || [];
+  const rtCacheKey = [
+    s.code || '',
+    min?.date || '',
+    pts.length,
+    lastPtRef?.t || '',
+    lastPtRef?.price || 0,
+    lastPtRef?.vol || 0,
+    prev,
+    +s.price || 0,
+    +s.avg || 0,
+    +s.stopPrice || 0,
+    +s.shares || 0,
+    (s._ks && s._ks.length) || 0,
+    tradeLogsRef.length,
+    s._vm?.at || 0,
+    s._t || '',
+    benchRaw?.pts?.length || 0,
+  ].join('|');
+
+  let rtBundle;
+  let radar;
+  let cachedObvInfo = null;
+  if (s._rtDrawCache && s._rtDrawCache.key === rtCacheKey) {
+    rtBundle = s._rtDrawCache.rtBundle;
+    radar = s._rtDrawCache.radar;
+    cachedObvInfo = s._rtDrawCache.obvInfo;
+  } else {
+    rtBundle = computeRtTradeOverlays(s, pts, prev, tradeLogsRef, { sessionDate: min?.date || '' });
+    radar = analyzeIntradayDistribution(pts, prev, s);
+    s._rtDrawCache = { key: rtCacheKey, rtBundle, radar, obvInfo: null };
+  }
   const { zones, points: recPoints, actualMarkers } = rtBundle;
 
   let mx = 0.002;
@@ -1149,7 +1418,6 @@ function drawRt(cv, s, min, ctx, L){
   }
 
   const isNarrow = W < 460;
-  const radar = analyzeIntradayDistribution(pts, prev, s);
   s._distRadar = radar;
   let radarBadgeW = 0;
   if (ovRt.radar && !isNarrow) {
@@ -1174,7 +1442,13 @@ function drawRt(cv, s, min, ctx, L){
   const rtSub = s.rtSub || 'obv';
   if (rtSub === 'obv') {
     const is20 = String(s.code || '').startsWith('30') || String(s.code || '').startsWith('68');
-    const obvInfo = buildIntradayObvSeries(pts, prev, +s.avg || prev, is20);
+    let obvInfo = cachedObvInfo;
+    if (!obvInfo) {
+      obvInfo = buildIntradayObvSeries(pts, prev, +s.avg || prev, is20);
+      if (s._rtDrawCache && s._rtDrawCache.key === rtCacheKey) {
+        s._rtDrawCache.obvInfo = obvInfo;
+      }
+    }
     const obvArr = obvInfo.obv;
     const ema10 = obvInfo.ema10;
     const allVals = [...obvArr, ...ema10, 0];
@@ -1345,7 +1619,7 @@ function drawRt(cv, s, min, ctx, L){
       const isBuy = targetSig ? targetSig.type === 'BUY' : nearAct.side === 'B';
       const accentCol = isBuy ? '#dc2626' : '#15803d';
       const line1 = targetSig
-        ? `${targetSig.confirmed ? '● 右侧确认' : '◐ 预备试探'}${isBuy ? '买点' : '卖点'} ¥${f2(targetSig.px)}`
+        ? `${targetSig.confirmed ? '● 锁定确认' : '◐ 实时试探'}${isBuy ? '买点' : '卖点'} ¥${f2(targetSig.px)}`
         : `◆ 实盘已成交${isBuy ? '买入' : '卖出'} ¥${f2(nearAct.px)} (${nearAct.qty || 0}股)`;
       const line2 = targetSig
         ? `${targetSig.reason}${isNarrow ? '' : ' · 点击圆点快捷带单'}`
@@ -1408,10 +1682,11 @@ function drawRt(cv, s, min, ctx, L){
   const row1MaxW = radarBadgeW > 0 ? (W - PR - radarBadgeW - PL - 6) : (W - PL - 4);
   chipText(ctx, row, PL, 12, pctv >= 0 ? CH.up : CH.dn, CH.tagBg, row1MaxW);
 
+  const rtTa = s._ta || computeTA(s);
   const row2Parts = [
     '昨收 ' + f2(prev),
     '量比 ' + nf(+s.vr, 2),
-    '换手 ' + (s._ta && s._ta.turnover ? s._ta.turnover.toFixed(2) + '%' : '—'),
+    '换手 ' + (rtTa && rtTa.turnover ? rtTa.turnover.toFixed(2) + '%' : (+s.to > 0 ? (+s.to).toFixed(2) + '%' : '—')),
     radar.badge,
   ];
   if (latestAlpha != null) {
@@ -1464,11 +1739,11 @@ export function chartMeta(s){
   const n = e.kind === 'line' ? ((e.min && e.min.pts.length) || 0) : ((e.ks && e.ks.length) || 0);
   return (PERIOD_LABEL[p] || p) + ' · ' + n + (e.kind === 'line' ? '/241 分钟' : ' 根') + ' · ' + new Date(e.at).toLocaleTimeString('zh-CN',{hour12:false});
 }
-export function chartLegendHTML(s){
-  const p = s.p || 'day';
-  const ov = s.ov || {};
-  const it = (t, c)=> `<span><i style="background:${c}"></i>${t}</span>`;
-  const it2 = (t, c1, c2)=> `<span><i style="background:linear-gradient(90deg,${c1} 0 50%,${c2} 50% 100%)"></i>${t}</span>`;
+export function getChartLegendItems(s){
+  const p = s?.p || 'day';
+  const ov = s?.ov || {};
+  const it = (label, color) => ({ label: String(label ?? ''), color: String(color ?? '') });
+  const it2 = (label, color, color2) => ({ label: String(label ?? ''), color: String(color ?? ''), color2: String(color2 ?? '') });
   const out = [];
   if (p === 'rt'){
     const bName = s._rtSignals?.benchName || '大盘';
@@ -1477,7 +1752,7 @@ export function chartLegendHTML(s){
     if (+s.cost > 0) out.push(it('持仓成本', CH.cost));
     if (+s.bePrice > 0) out.push(it('做T保本', '#d97706'));
     out.push(it('推荐买区(红带)', 'rgba(220,38,38,0.40)'), it('推荐卖区(绿带)', 'rgba(22,163,74,0.40)'));
-    out.push(it('●确认/◐预备买点(点按带单)', '#dc2626'), it('●确认/◐预备卖点(点按带单)', '#16a34a'));
+    out.push(it('●已锁确认/◐实时试探买点(点按带单)', '#dc2626'), it('●已锁确认/◐实时试探卖点(点按带单)', '#16a34a'));
     out.push(it('◆ 实盘B买', '#b91c1c'), it('◆ 实盘S卖', '#15803d'));
     if (s._distRadar) {
       out.push(it(s._distRadar.badge, s._distRadar.color));
@@ -1490,13 +1765,23 @@ export function chartLegendHTML(s){
   if (ov.box) out.push(it('20日箱体', CH.box));
   if (ov.cost && +s.cost > 0) out.push(it('持仓成本', CH.cost));
   if (ov.sr) out.push(it('压力位', CH.sr), it('支撑位', CH.dn));
-  return `<div class="k-legend">${out.join('')}</div>`;
+  return out;
 }
-export function chartStat(s){
-  const ta = s._ta;
-  const p = s.p || 'day';
-  const e = (s._k || {})[p];
-  const cell = (k, v, cls)=> `<span class="st${cls?' '+cls:''}"><em>${k}</em><b>${v}</b></span>`;
+export function chartLegendHTML(s){
+  const items = getChartLegendItems(s);
+  const html = items.map(item => {
+    const bg = item.color2
+      ? `linear-gradient(90deg,${escapeHtml(item.color)} 0 50%,${escapeHtml(item.color2)} 50% 100%)`
+      : escapeHtml(item.color);
+    return `<span><i style="background:${bg}"></i>${escapeHtml(item.label)}</span>`;
+  }).join('');
+  return `<div class="k-legend">${html}</div>`;
+}
+export function getChartStatItems(s){
+  const ta = s?._ta || computeTA(s);
+  const p = s?.p || 'day';
+  const e = (s?._k || {})[p];
+  const cell = (label, value, cls = '') => ({ label: String(label ?? ''), value: String(value ?? ''), cls });
   const out = [];
   if (p === 'rt'){
     const mn = e && e.min;
@@ -1528,7 +1813,7 @@ export function chartStat(s){
     if (ta.r && ta.r.r6 != null) out.push(cell('RSI6', ta.r.r6.toFixed(1), ta.r.r6 >= 70 ? 'up' : ta.r.r6 <= 30 ? 'dn' : ''));
     if (ta.bwDelta != null) out.push(cell('带宽', ta.bl.bw != null ? ta.bl.bw.toFixed(2) + '%' : '—', ta.bwDelta > 8 ? 'up' : ta.bwDelta < -8 ? 'dn' : ''));
   }
-  if (s._dd && s._dd.dd){
+  if (s?._dd && s._dd.dd){
     const d = s._dd.dd;
     out.push(cell('主力净额', (d.main.net >= 0 ? '+' : '') + money$(d.main.net), d.main.net >= 0 ? 'up' : 'dn'));
     out.push(cell('大单净量', (d.main.netv >= 0 ? '+' : '') + d.main.netv.toFixed(0) + '手', d.main.netv >= 0 ? 'up' : 'dn'));
@@ -1538,6 +1823,13 @@ export function chartStat(s){
     if (s1) out.push(cell('支撑', f2(s1.p) + ' ' + s1.label + '(' + s1.strength + ')', 'dn'));
     if (r1) out.push(cell('压力', f2(r1.p) + ' ' + r1.label + '(' + r1.strength + ')', 'up'));
   }
-  if (!out.length) return '';
-  return `<div class="k-stat">${out.join('')}</div>`;
+  return out;
+}
+export function chartStat(s){
+  const items = getChartStatItems(s);
+  if (!items.length) return '';
+  const html = items.map(item =>
+    `<span class="st${item.cls ? ' ' + escapeHtml(item.cls) : ''}"><em>${escapeHtml(item.label)}</em><b>${escapeHtml(item.value)}</b></span>`
+  ).join('');
+  return `<div class="k-stat">${html}</div>`;
 }

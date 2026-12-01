@@ -279,8 +279,24 @@ const payload = {
   steadyAll,
   auction: timing?.gapStat || null,          // 竞价五档（用于弱参考）
   ledger: { days: ledgerDays, records: retRows },
-  perf: perfSummary,
-  recommendations: recAll,
+  perf: (() => {
+    if (!perfSummary || typeof perfSummary !== 'object') return perfSummary;
+    const { redTracker, ...restPerf } = perfSummary;
+    if (!redTracker || typeof redTracker !== 'object') return restPerf;
+    return {
+      ...restPerf,
+      redTracker: {
+        summary: redTracker.summary || null,
+        activeCount: Array.isArray(redTracker.active) ? redTracker.active.length : 0,
+        archivedCount: Array.isArray(redTracker.archived) ? redTracker.archived.length : 0,
+        archivedIn: 'latest_archive.json',
+      },
+    };
+  })(),
+  /* 运行态契约仅保留最近 20 条推荐摘要，全量历史明细与逐日轨迹拆分至 latest_archive.json */
+  recommendations: Array.isArray(recAll) ? recAll.slice(0, 20) : [],
+  recommendationsTotal: Array.isArray(recAll) ? recAll.length : 0,
+  archiveFile: 'latest_archive.json',
   sources: {
     plan: plan ? `plan-${plan.date}.json` : null,
     candidates: candFile ? `${candFile.date}.json` : null,
@@ -297,16 +313,33 @@ for (const staticDir of ['out', 'dist']) {
     DIRS.push(path.join(__dirname, '..', staticDir, 'data'));
   }
 }
+function atomicWriteUtf8(filePath, content) {
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, content, 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+const archivePayload = {
+  _app: 'dot-system-archive',
+  _v: 1,
+  generatedAt: payload.generatedAt,
+  tradeDate: payload.tradeDate,
+  recommendations: Array.isArray(recAll) ? recAll : [],
+  redTracker: perfSummary?.redTracker || null,
+};
+
+const jsonStr = JSON.stringify(payload);
+const jsStr =
+  '/* 由 选股引擎/publish.js 自动生成，请勿手改 */\nwindow.WB_LATEST = ' +
+  jsonStr + ';\n';
+const archiveStr = JSON.stringify(archivePayload);
+
 for (const dir of DIRS) {
   try {
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'latest.json'), JSON.stringify(payload, null, 1), 'utf8');
-    fs.writeFileSync(
-      path.join(dir, 'latest.js'),
-      '/* 由 选股引擎/publish.js 自动生成，请勿手改 */\nwindow.WB_LATEST = ' +
-        JSON.stringify(payload) + ';\n',
-      'utf8'
-    );
+    atomicWriteUtf8(path.join(dir, 'latest.json'), jsonStr);
+    atomicWriteUtf8(path.join(dir, 'latest.js'), jsStr);
+    atomicWriteUtf8(path.join(dir, 'latest_archive.json'), archiveStr);
   } catch (err) {
     console.warn("[publish] 写入 " + dir + " 失败:", err.message);
   }
@@ -318,4 +351,4 @@ console.log(`  短线候选 ${shortList.length} 只（可做 ${payload.counts.ca
 console.log(`  稳健底仓 ${steadyList.length} 只｜竞价分档 ${payload.auction ? payload.auction.length + ' 档' : '无'}`);
 console.log(`  尾盘黑马 ${payload.tail.length} 只` + (payload.tailMeta ? `（${payload.tailMeta.date} ${payload.tailMeta.scanTime} 扫描）` : '（今日未跑 tail.js）'));
 console.log(`  台账 ${ledgerDays} 个交易日 / ${retRows} 条持有期记录`);
-console.log(`  → data/latest.json  data/latest.js`);
+console.log(`  → data/latest.json (${(Buffer.byteLength(jsonStr, 'utf8') / 1024).toFixed(1)} KB)  data/latest.js  data/latest_archive.json (${(Buffer.byteLength(archiveStr, 'utf8') / 1024).toFixed(1)} KB)`);

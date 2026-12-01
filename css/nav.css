@@ -758,9 +758,9 @@ html[data-theme="light"] .tb-btn-refresh {
     background: var(--card);
     border-top: 1px solid var(--line2);
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px));
-    gap: 2px;
+    gap: 4px;
   }
   .mbd-item {
     display: flex;
@@ -785,6 +785,13 @@ html[data-theme="light"] .tb-btn-refresh {
   }
   html[data-theme="light"] .mbd-item.active {
     color: var(--info);
+  }
+}
+
+@media (max-width: 520px) {
+  .tb-acc-pill input,
+  .tb-acc-pill .dmi-wrap {
+    pointer-events: none;
   }
 }
 

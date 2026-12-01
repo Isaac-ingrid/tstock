@@ -873,23 +873,52 @@ export function computeDailyTiltState({
   const closedDirs = new Set(['正T', '倒T', '做T', '直接卖出', '清仓卖出', '尾盘平仓']);
   const openOnlyDirs = new Set(['买入建仓', '底仓建仓', '买入加仓', '直接买入', '尾盘买入']);
 
-  const todayLogs = (tradeLogs || []).filter((r) => r && String(r.date || '') === today);
-  const todayClosed = todayLogs.filter((r) => {
+  const isClosedTrade = (r) => {
+    if (!r) return false;
     const dir = String(r.dir || '');
     if (openOnlyDirs.has(dir)) return false;
     return closedDirs.has(dir) || (+r.buy > 0 && +r.sell > 0);
-  });
+  };
 
-  // tradeLogs 最新在前：从 index 0 向后统计当前连续亏损链条（净额 < -1 元视为实质亏损）
-  let consecLosses = 0;
+  const todayLogs = (tradeLogs || []).filter((r) => r && String(r.date || '') === today);
+  const todayClosed = todayLogs.filter(isClosedTrade);
+
+  // 1) 当日连续亏损链条（tradeLogs 最新在前，净额 < -1 元视为实质亏损）
+  let todayConsecLosses = 0;
   for (let i = 0; i < todayClosed.length; i++) {
     const net = Number(todayClosed[i].net) || 0;
     if (net < -1) {
-      consecLosses += 1;
+      todayConsecLosses += 1;
     } else if (net > 1) {
       break;
     }
   }
+
+  // 2) 跨日连续亏损链条（近 5 个交易日内闭环交易，彻底封堵 A 股 T+1 每日一买一割绕过当日连亏熔断的漏洞）
+  let minWindowDate = today;
+  for (let d = 0; d < 5; d++) {
+    minWindowDate = prevAShareTradeDate(minWindowDate);
+  }
+  const recentClosed = (tradeLogs || [])
+    .filter((r) => isClosedTrade(r) && String(r.date || '') >= minWindowDate)
+    .sort((a, b) => {
+      const da = `${a.date || ''} ${a.time || ''}`;
+      const db = `${b.date || ''} ${b.time || ''}`;
+      if (db !== da) return db.localeCompare(da);
+      return (Number(b.id) || 0) - (Number(a.id) || 0);
+    });
+
+  let crossDayConsecLosses = 0;
+  for (let i = 0; i < recentClosed.length; i++) {
+    const net = Number(recentClosed[i].net) || 0;
+    if (net < -1) {
+      crossDayConsecLosses += 1;
+    } else if (net > 1) {
+      break;
+    }
+  }
+
+  const consecLosses = Math.max(todayConsecLosses, crossDayConsecLosses);
 
   let todayLossCount = 0;
   let todayWinCount = 0;
@@ -941,7 +970,11 @@ export function computeDailyTiltState({
 
   const reasons = [];
   if (hitConsec) {
-    reasons.push(`单日连续止损/亏损 ${consecLosses} 笔（达 ${rules.maxConsecLosses} 笔红线）`);
+    if (crossDayConsecLosses > todayConsecLosses) {
+      reasons.push(`近5交易日跨日连续止损/亏损 ${crossDayConsecLosses} 笔（达 ${rules.maxConsecLosses} 笔红线，防 T+1 连续踩坑上头）`);
+    } else {
+      reasons.push(`单日连续止损/亏损 ${consecLosses} 笔（达 ${rules.maxConsecLosses} 笔红线）`);
+    }
   }
   if (hitDrawdown) {
     reasons.push(
@@ -982,6 +1015,8 @@ export function computeDailyTiltState({
     rawTriggered,
     reasons,
     consecLosses,
+    todayConsecLosses,
+    crossDayConsecLosses,
     todayLossCount,
     todayWinCount,
     todayClosedCount: todayClosed.length,
@@ -1006,6 +1041,66 @@ export function computeDailyTiltState({
  *   3) 连红 >= 3 天触发高潮止盈预警（主动减仓 50%+ 防第4天闷杀跌停）
  *   4) 连红 >= 2 天后出现首阴触发收盘无条件清仓令
  */
+/**
+ * 分层盘前纪律红线检验（总仓上限 / 单票30%集中度 / 硬止损缺位）
+ * - 属于“可确认覆盖 + 自动留痕审计”层：触发时弹窗明示超限幅度，若用户坚持执行则记录违规标签进入复盘扣分。
+ */
+export function evaluatePreTradeDisciplineGuard({
+  stock = null,
+  buyAmt = 0,
+  totalAssets = 100000,
+  currentMktVal = 0,
+  allowedCapPct = 80,
+  posRules = DEFAULT_POS_RULES,
+  stopPrice = 0,
+} = {}) {
+  const rules = { ...DEFAULT_POS_RULES, ...(posRules || {}) };
+  const assets = Math.max(1, Number(totalAssets) || 100000);
+  const addAmt = Math.max(0, Number(buyAmt) || 0);
+  const curMkt = Math.max(0, Number(currentMktVal) || 0);
+  const capPct = Math.max(0, Math.min(100, Number(allowedCapPct) || rules.greenMaxPct));
+  const singleCapPct = Math.max(5, Math.min(100, Number(rules.singleMaxPct) || 30));
+
+  const existingStockVal = stock
+    ? Math.max(0, (Number(stock.shares) || 0) * (Number(stock.price) || Number(stock.cost) || 0))
+    : 0;
+  const postTotalPct = +(((curMkt + addAmt) / assets) * 100).toFixed(1);
+  const postSinglePct = +(((existingStockVal + addAmt) / assets) * 100).toFixed(1);
+
+  const violations = [];
+  const violationTags = [];
+
+  if (addAmt > 0 && postTotalPct > capPct + 0.5) {
+    violations.push(`总仓位将达 ${postTotalPct}%，超出当前环境上限 ${capPct}%`);
+    violationTags.push('overcap');
+  }
+  if (addAmt > 0 && postSinglePct > singleCapPct + 0.5) {
+    violations.push(`单票仓位将达 ${postSinglePct}%，超出单票红线 ${singleCapPct}%`);
+    violationTags.push('single_overcap');
+  }
+  const hasStop = Number(stopPrice) > 0 || Number(stock?.manual?.stop) > 0 || Number(stock?.stop) > 0;
+  if (addAmt > 0 && !hasStop) {
+    violations.push('未设置明确硬止损价（入场前应先明确防守底线）');
+    violationTags.push('no_stop_plan');
+  }
+
+  const label = stock ? `【${stock.name || stock.code}】` : '';
+  const confirmText = violations.length
+    ? `⚠️ 盘前纪律红线预警 ${label}：\n${violations.map((v, i) => `${i + 1}. ${v}`).join('\n')}\n\n确定仍要强行覆盖纪律执行本次买入（将自动写入交易台账违规审计）吗？`
+    : '';
+
+  return {
+    needsConfirm: violations.length > 0,
+    violations,
+    violationTags,
+    postTotalPct,
+    postSinglePct,
+    effectiveCapPct: capPct,
+    singleMaxPct: singleCapPct,
+    confirmText,
+  };
+}
+
 export function evaluateChannelHoldingDiscipline(
   stock,
   { tradeLogs = [], sentiment = null, wbEnv = null, mktLevel = '' } = {}

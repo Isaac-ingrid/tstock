@@ -217,6 +217,7 @@ export default function LedgerSection({
   todayArchived = false,
   onExport,
   onImportClick,
+  onOpenBrokerImport,
   onSelectStock,
   onJumpDiagnosis,
 }) {
@@ -968,8 +969,18 @@ export default function LedgerSection({
                 💾 落盘备份
               </button>
             )}
+            {onOpenBrokerImport && (
+              <button
+                type="button"
+                onClick={() => onOpenBrokerImport('trades')}
+                title="粘贴或导入同花顺/东方财富/通达信交割单 CSV，自动去重并配对正T/倒T"
+                style={{ fontWeight: 700 }}
+              >
+                📑 券商交割单导入
+              </button>
+            )}
             <button type="button" onClick={onExport}>⬇ 导出</button>
-            <button type="button" onClick={onImportClick}>⬆ 导入</button>
+            <button type="button" onClick={onImportClick}>⬆ 恢复备份</button>
           </div>
         </div>
 

@@ -39,12 +39,20 @@ for a in "$@"; do
   fi
 done
 
-# ---------- 目标服务器配置 ----------
-HOST="115.29.164.8"
+# ---------- 目标服务器配置（支持本地 .env.deploy 注入，严禁硬编码公网 IP 入库） ----------
+if [ -f "$ROOT/.env.deploy" ]; then
+  # shellcheck disable=SC1091
+  source "$ROOT/.env.deploy"
+fi
+HOST="${DEPLOY_HOST:-}"
 USER_NAME="${DEPLOY_USER:-root}"
 # REMOTE_DIR 留空则自动探测。显式设置时直接使用。
 REMOTE_DIR="${DEPLOY_DIR:-}"
 SSH_KEY="$HOME/.ssh/id_ed25519_tstock"
+if [ -z "$HOST" ]; then
+  echo "❌ 未配置目标主机：请设置环境变量 DEPLOY_HOST 或在本地创建 .env.deploy（已忽略入库）写入 DEPLOY_HOST=你的服务器IP" >&2
+  exit 1
+fi
 SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -i "$SSH_KEY")
 
 DRY_RUN=0

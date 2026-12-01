@@ -176,16 +176,26 @@ class TestFiveStepAndAttribution(unittest.TestCase):
                 "horizons": {"t1": -1.2, "t3": -2.6},
             },
         ]
-        attr = strategy_ledger._build_factor_attribution(evaluated)
-        self.assertEqual(attr["totalTacticalSignals"], 4)
-        self.assertEqual(attr["settledTacticalSignals"], 4)
-        self.assertEqual(len(attr["factors"]), 4)
-        by_id = {f["id"]: f for f in attr["factors"]}
-        self.assertEqual(by_id["macro_timing"]["status"], "verified")
-        self.assertGreater(by_id["macro_timing"]["meanSpread"], 5.0)
-        self.assertEqual(by_id["main_theme"]["posGroup"]["latest"]["winRate"], 100.0)
-        self.assertEqual(by_id["dragon_quality"]["posGroup"]["latest"]["count"], 2)
-        self.assertEqual(by_id["right_confirm"]["negGroup"]["latest"]["winRate"], 0.0)
+        # 1) 小样本（正负组各 2 笔 < 20）必须诚实标记为 accumulating，绝不误判 verified
+        attr_small = strategy_ledger._build_factor_attribution(evaluated)
+        self.assertEqual(attr_small["totalTacticalSignals"], 4)
+        self.assertEqual(attr_small["settledTacticalSignals"], 4)
+        self.assertEqual(attr_small["minGroupSamples"], 20)
+        self.assertEqual(len(attr_small["factors"]), 4)
+        by_id_small = {f["id"]: f for f in attr_small["factors"]}
+        self.assertEqual(by_id_small["macro_timing"]["status"], "accumulating")
+        self.assertGreater(by_id_small["macro_timing"]["meanSpread"], 5.0)
+        self.assertEqual(by_id_small["main_theme"]["posGroup"]["latest"]["winRate"], 100.0)
+        self.assertEqual(by_id_small["dragon_quality"]["posGroup"]["latest"]["count"], 2)
+        self.assertEqual(by_id_small["right_confirm"]["negGroup"]["latest"]["winRate"], 0.0)
+
+        # 2) 当正负组均达到 >= 20 笔门槛后，因子验证才给出 verified 结论
+        large_eval = [dict(row, id=f"{row['id']}_{k}") for k in range(10) for row in evaluated]
+        attr_large = strategy_ledger._build_factor_attribution(large_eval)
+        by_id_large = {f["id"]: f for f in attr_large["factors"]}
+        self.assertEqual(by_id_large["macro_timing"]["status"], "verified")
+        self.assertEqual(by_id_large["main_theme"]["status"], "verified")
+        self.assertGreater(by_id_large["macro_timing"]["meanSpread"], 5.0)
 
 
 if __name__ == "__main__":

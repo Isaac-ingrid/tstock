@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { fetchLimitUpPool } from '../services/api.js';
+import { isAShareLiveWatchNow } from '../services/calendar.js';
 
 /**
  * 全市场超短情绪温度计 & 炸板率风控总阀（Phase 3 紧凑 Bento 指标卡版）
@@ -36,7 +37,11 @@ export default function MarketSentimentBar({
       return;
     }
     loadSentiment(true);
-    const timer = setInterval(() => loadSentiment(true), 60000);
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!isAShareLiveWatchNow()) return;
+      loadSentiment(true);
+    }, 60000);
     return () => clearInterval(timer);
   }, [externalSentiment, loadSentiment, onSentimentChange]);
 

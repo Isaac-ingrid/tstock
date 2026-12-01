@@ -50,10 +50,10 @@ class TestAuthAndMultiVault(unittest.TestCase):
             )
             self.assertTrue(legacy_save["ok"])
 
-            # 2. 初始状态应提示 needsSetup=True 且默认 allowOpenRegister=True
+            # 2. 初始状态应提示 needsSetup=True 且默认安全关闭开放注册（allowOpenRegister=False）
             st0 = get_auth_status(token=None, data_dir=tmpdir)
             self.assertTrue(st0["needsSetup"])
-            self.assertTrue(st0["allowOpenRegister"])
+            self.assertFalse(st0["allowOpenRegister"])
             self.assertTrue(st0["hasLegacyVault"])
 
             # 3. 初始化主理人账号 isaac，自动接管旧金库
@@ -66,10 +66,12 @@ class TestAuthAndMultiVault(unittest.TestCase):
                 data_dir=tmpdir,
             )
             self.assertTrue(setup_res["ok"])
-            self.assertTrue(setup_res["allowOpenRegister"])
+            self.assertFalse(setup_res["allowOpenRegister"])
             invite_code = setup_res["defaultInviteCode"]
 
-            # 4. 默认开启「免邀请码开放注册」时，朋友 bob 不填邀请码即可直接注册独立金库
+            # 4. 主理人显式开启「免邀请码开放注册」后，朋友 bob 不填邀请码可直接注册独立金库
+            update_auth_settings(allow_open_register=True, data_dir=tmpdir)
+            self.assertTrue(get_auth_status(token=None, data_dir=tmpdir)["allowOpenRegister"])
             salt_bob, _, sk_bob = derive_scram_credentials("bob", "BobDirectPass77")
             reg_bob = register_with_invite(
                 username="bob",

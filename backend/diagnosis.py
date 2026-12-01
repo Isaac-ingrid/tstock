@@ -824,7 +824,7 @@ def build_comprehensive_decision(
         )
         risk_rating = "中低风险" if risk_valve == "GREEN" else "中等风险"
         risk_color = "green"
-        suggested_position = "30% ~ 50% (分批介入，严守止损)" if risk_valve == "GREEN" else "20% ~ 30% (轻仓试错)"
+        suggested_position = "20% ~ 30% (分批介入，严守单票≤30%红线与止损)" if risk_valve == "GREEN" else "15% ~ 25% (轻仓试错)"
     elif total_score >= 60:
         if dip_tot >= 6 and dip_win_rate <= 35:
             can_buy_level = "WAIT"

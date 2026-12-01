@@ -83,4 +83,5 @@ data/board_list_cache.json
 data/herd_pool.json
 data/ignition_latest.json
 data/strategy_ledger.json
-
+.env.deploy
+data/latest_archive.json

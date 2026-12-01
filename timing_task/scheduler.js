@@ -28,7 +28,7 @@ const {
   nextTradeDay,
   probeLiveExchangeTradeDay,
   log,
-  runScript,
+  runScriptAsync,
 } = require('./tasks/common');
 
 const PID_FILE = path.join(TIMING_ROOT, 'scheduler.pid');
@@ -115,9 +115,15 @@ function showStatus() {
 
 const MAX_AUTO_RETRIES = 3;
 const BACKOFF_MINUTES = [5, 15, 30];
+const IN_FLIGHT_TASKS = new Set();
 
-// 执行具体单个任务
-function executeTask(task, force = false) {
+// 异步非阻塞执行单个任务（带任务级并发互斥锁，防止重入或阻塞事件循环）
+async function executeTask(task, force = false) {
+  if (IN_FLIGHT_TASKS.has(task.id)) {
+    log(`⏳ [${task.id}] 上一次任务尚未结束，自动跳过本次重入触发`, 'WARN');
+    return false;
+  }
+  IN_FLIGHT_TASKS.add(task.id);
   const today = todayStr();
   const state = loadState();
 
@@ -126,7 +132,7 @@ function executeTask(task, force = false) {
 
   const args = force ? ['--force'] : [];
   try {
-    runScript(scriptPath, args, { cwd: path.join(TIMING_ROOT, '..', '选股引擎') });
+    await runScriptAsync(scriptPath, args, { cwd: path.join(TIMING_ROOT, '..', '选股引擎') });
     state.lastRun = state.lastRun || {};
     state.lastStatus = state.lastStatus || {};
     state.lastRunTime = state.lastRunTime || {};
@@ -168,6 +174,8 @@ function executeTask(task, force = false) {
     }
     saveState(state);
     return false;
+  } finally {
+    IN_FLIGHT_TASKS.delete(task.id);
   }
 }
 
@@ -263,7 +271,7 @@ function startSchedulerLoop() {
 
       for (const { task, todayAttempts } of dueTasks) {
         log(`命中调度触发窗口 (计划: ${task.time}, 当前: ${curTime}, 今日尝试: ${todayAttempts + 1}/${MAX_AUTO_RETRIES})，开始执行 ${task.name}...`);
-        executeTask(task, false);
+        await executeTask(task, false);
       }
     } finally {
       tickBusy = false;
@@ -303,8 +311,13 @@ if (runIndex !== -1 && args[runIndex + 1]) {
     process.exit(1);
   }
   log(`手动单次运行任务: ${task.name} (${task.id})...`);
-  const ok = executeTask(task, true);
-  process.exit(ok ? 0 : 1);
+  executeTask(task, true)
+    .then((ok) => process.exit(ok ? 0 : 1))
+    .catch((err) => {
+      log(`❌ 手动任务执行异常: ${err.message}`, 'ERROR');
+      process.exit(1);
+    });
+  return;
 }
 
 // 启动常驻主程序

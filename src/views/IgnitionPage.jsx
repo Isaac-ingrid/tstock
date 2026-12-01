@@ -64,14 +64,27 @@ function riskBadge(riskLevel) {
   return { text: '排雷安全', bg: 'var(--down-bg)', color: 'var(--down-d)', border: 'var(--down-b)' };
 }
 
+const VALID_IGNITION_TABS = new Set(['breakout', 'dip', 'tracking', 'meme']);
+
 export default function IgnitionPage({
   pool = [],
   initialCode = '',
+  initialTab = '',
   onAddStock,
   onSelectStock,
   onJumpDiagnosis,
 }) {
-  const [subTab, setSubTab] = useState('breakout'); // 'breakout' | 'dip' | 'tracking' | 'meme'
+  const [subTab, setSubTab] = useState(() =>
+    VALID_IGNITION_TABS.has(String(initialTab || '')) ? String(initialTab) : 'breakout'
+  ); // 'breakout' | 'dip' | 'tracking' | 'meme'
+  const lastConsumedInitTabRef = useRef('');
+  useEffect(() => {
+    const t = String(initialTab || '').trim();
+    if (t && VALID_IGNITION_TABS.has(t) && t !== lastConsumedInitTabRef.current) {
+      lastConsumedInitTabRef.current = t;
+      setSubTab(t);
+    }
+  }, [initialTab]);
   const [diagQuery, setDiagQuery] = useState('');
   const [diagLoading, setDiagLoading] = useState(false);
   const [diagResult, setDiagResult] = useState(null);
@@ -464,9 +477,13 @@ export default function IgnitionPage({
     copyPlain(text, `✓ 已复制 ${item.name} 的操盘SOP方案`);
   };
 
+  const diagQueryRef = useRef(diagQuery);
+  diagQueryRef.current = diagQuery;
+  const lastConsumedInitCodeRef = useRef('');
+
   const handleRunDiag = useCallback(
     async (customQ = null) => {
-      const target = String(customQ || diagQuery).trim();
+      const target = String(customQ !== null && customQ !== undefined ? customQ : diagQueryRef.current).trim();
       if (!target) {
         toastErr('请输入要体检的股票代码或名称（如 000417 或 合百集团）');
         return;
@@ -491,13 +508,14 @@ export default function IgnitionPage({
         setDiagLoading(false);
       }
     },
-    [diagQuery]
+    []
   );
 
-  // 跨板块联动：当其他页面通过 /ignition?code=XXXXXX 跳转进来时，自动切换到起爆页并执行六维体检
+  // 跨板块联动：仅当 initialCode 实际变化时消费一次，彻底消除输入检索框被旧 initialCode 锁死覆盖的死循环
   useEffect(() => {
     const c = String(initialCode || '').trim();
-    if (c) {
+    if (c && c !== lastConsumedInitCodeRef.current) {
+      lastConsumedInitCodeRef.current = c;
       setSubTab('breakout');
       handleRunDiag(c);
     }

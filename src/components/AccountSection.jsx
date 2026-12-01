@@ -27,6 +27,7 @@ export default function AccountSection({
   onSelectStock,
   onJumpDiagnosis,
   onTabChange,
+  onOpenBrokerImport,
 }) {
   const [hoverIdx, setHoverIdx] = useState(null);
   const [calTick, setCalTick] = useState(0);
@@ -782,16 +783,29 @@ export default function AccountSection({
         <div style={{ marginBottom: '18px' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
             <h4 style={{ fontSize: '13.5px', margin: 0 }}>🎯 个股做T降本与真实成本核算</h4>
-            {onTabChange && (
-              <button
-                type="button"
-                className="mini"
-                style={{ marginLeft: 0, fontSize: '11.5px' }}
-                onClick={() => onTabChange('/trade')}
-              >
-                去今日作战台管理持仓 →
-              </button>
-            )}
+            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+              {onOpenBrokerImport && (
+                <button
+                  type="button"
+                  className="mini primary"
+                  style={{ marginLeft: 0, fontSize: '11.5px', fontWeight: 700 }}
+                  onClick={() => onOpenBrokerImport('positions')}
+                  title="粘贴券商持仓表或上传同花顺/东财/通达信 CSV，一键对齐底仓股数与成本"
+                >
+                  📋 券商持仓一键对齐
+                </button>
+              )}
+              {onTabChange && (
+                <button
+                  type="button"
+                  className="mini"
+                  style={{ marginLeft: 0, fontSize: '11.5px' }}
+                  onClick={() => onTabChange('/trade')}
+                >
+                  去今日作战台管理持仓 →
+                </button>
+              )}
+            </div>
           </div>
 
           {holdingCostRows.length > 0 ? (

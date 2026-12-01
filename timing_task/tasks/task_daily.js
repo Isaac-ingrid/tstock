@@ -113,19 +113,36 @@ async function main() {
     log(`[9/9] 发布统一数据契约至 data/ 与 public/data/ (publish.js)...`);
     runScript('publish.js');
 
-    // 9b. 同步通知策略战绩账本建档（若本地后端已启动）
-    try {
-      const apiBase = process.env.STOCK_API_BASE || 'http://127.0.0.1:18765';
-      const snapRes = await fetch(`${apiBase}/api/stock/strategy_snapshot`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(30000),
-      });
-      if (snapRes.ok) {
-        const sj = await snapRes.json();
-        log(`✓ 策略收益账本建档已同步 (共 ${sj.totalSignals || 0} 条，本日新增引擎 ${sj.engineAdded || 0} / 打板 ${sj.boardAdded || 0})`);
+    // 9b. 同步通知策略战绩账本建档（优先环境变量，其次探测线上 8000 / 本地 18765）
+    {
+      const candidates = process.env.STOCK_API_BASE
+        ? [process.env.STOCK_API_BASE.replace(/\/$/, '')]
+        : ['http://127.0.0.1:8000', 'http://127.0.0.1:18765'];
+      const cronToken = (process.env.TSTOCK_INTERNAL_CRON_TOKEN || '').trim();
+      const reqHeaders = cronToken ? { 'X-Internal-Cron-Token': cronToken } : {};
+      let synced = false;
+      let lastErr = '';
+      for (const apiBase of candidates) {
+        try {
+          const snapRes = await fetch(`${apiBase}/api/stock/strategy_snapshot`, {
+            method: 'POST',
+            headers: reqHeaders,
+            signal: AbortSignal.timeout(30000),
+          });
+          if (snapRes.ok) {
+            const sj = await snapRes.json();
+            log(`✓ 策略收益账本建档已同步 [${apiBase}] (共 ${sj.totalSignals || 0} 条，本日新增引擎 ${sj.engineAdded || 0} / 打板 ${sj.boardAdded || 0})`);
+            synced = true;
+            break;
+          }
+          lastErr = `${apiBase} HTTP ${snapRes.status}`;
+        } catch (err) {
+          lastErr = `${apiBase} ${err?.message || err}`;
+        }
       }
-    } catch (_) {
-      log(`ℹ️ 策略战绩后端未响应，将在下次访问 /perf 时自动从 out/ 补齐建档。`);
+      if (!synced) {
+        log(`⚠️ 策略战绩后端回调失败 (${lastErr || '未响应'})，请核对 STOCK_API_BASE 与 TSTOCK_INTERNAL_CRON_TOKEN。`);
+      }
     }
 
     // 10. 可选的云端同步部署（若在本地运行并需向远程服务器部署）

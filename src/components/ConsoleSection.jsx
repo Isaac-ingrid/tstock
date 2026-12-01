@@ -418,10 +418,33 @@ export default function ConsoleSection({
               {expandAll ? '收起详情' : '全部展开'}
             </button>
           )}
-          <button type="button" className="mini" style={{ marginLeft: 0 }} onClick={onAddBlank}>＋ 新增标的</button>
+          <button type="button" className="mini" style={{ marginLeft: 0 }} onClick={onAddBlank} title="定位到上方搜索框检索并添加真实 A 股标的">＋ 搜索加股</button>
           <button type="button" className="mini" style={{ marginLeft: 0 }} onClick={onSaveLocal}>保存参数</button>
-          <button type="button" className="mini" style={{ marginLeft: 0 }} onClick={onResetDefault}>恢复默认</button>
           <button type="button" className="mini primary" style={{ marginLeft: 0 }} onClick={() => onRefresh(false)}>↻ 重算</button>
+          <details style={{ display: 'inline-block', position: 'relative' }}>
+            <summary className="mini" style={{ listStyle: 'none', cursor: 'pointer', marginLeft: 0, color: 'var(--mute)' }} title="高风险维护操作">⋯ 更多</summary>
+            <div style={{
+              position: 'absolute',
+              right: 0,
+              top: 'calc(100% + 4px)',
+              zIndex: 40,
+              minWidth: '132px',
+              padding: '6px',
+              borderRadius: '8px',
+              background: 'var(--card)',
+              border: '1px solid var(--line)',
+              boxShadow: '0 6px 18px rgba(0,0,0,0.12)',
+            }}>
+              <button
+                type="button"
+                className="mini"
+                style={{ width: '100%', marginLeft: 0, color: '#dc2626', borderColor: '#fecaca', background: '#fef2f2' }}
+                onClick={onResetDefault}
+              >
+                ⚠️ 恢复默认示例池
+              </button>
+            </div>
+          </details>
         </div>
       </div>
 
@@ -611,6 +634,9 @@ export default function ConsoleSection({
               index={pool.indexOf(expandedStock)}
               isCur={true}
               tradeLogs={tradeLogs}
+              tiltState={tiltState}
+              availableCash={cash}
+              posRules={posRules}
               totalAssets={totalAssetsNum}
               totalMktVal={totalMktVal}
               allowedCapPct={allowedCapPct}
@@ -641,6 +667,9 @@ export default function ConsoleSection({
               index={pool.indexOf(s)}
               isCur={true}
               tradeLogs={tradeLogs}
+              tiltState={tiltState}
+              availableCash={cash}
+              posRules={posRules}
               totalAssets={totalAssetsNum}
               totalMktVal={totalMktVal}
               allowedCapPct={allowedCapPct}

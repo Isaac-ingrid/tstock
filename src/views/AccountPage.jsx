@@ -25,6 +25,7 @@ export default function AccountPage({
   onSelectStock,
   onJumpDiagnosis,
   onTabChange,
+  onOpenBrokerImport,
 }) {
   return (
     <div className="page-account">
@@ -49,6 +50,7 @@ export default function AccountPage({
         onSelectStock={onSelectStock}
         onJumpDiagnosis={onJumpDiagnosis}
         onTabChange={onTabChange}
+        onOpenBrokerImport={onOpenBrokerImport}
       />
     </div>
   );

@@ -74,8 +74,8 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
     const posPct = p.verdict === '可做' ? 30 : p.verdict === '小做' ? 15 : 0;
     const pos = envLevel === 'WARN' ? Math.round(posPct / 2) : envLevel === 'BAD' ? 0 : posPct;
 
-    // 综合放行判定（结合大盘上升/下跌通道切换执行口令）
-    let action = envLevel === 'OK' ? '按计划挂单（顺均线格局）' : '按计划挂单（次日收绿必砍）';
+    // 综合放行判定（结合大盘上升/下跌通道切换执行口令；明确区分有底仓做T与无底仓T+1隔夜开仓）
+    let action = envLevel === 'OK' ? '按计划挂单（顺均线格局·无底仓T+1次日方可卖）' : '按计划挂单（弱势轻仓·T+1次日收绿必砍）';
     if (envLevel === 'BAD') action = '暂停（环境否决正T）';
     else if (g2.c === 'bad') action = '只做倒T';
     else if (g1.c === 'wait') action = '放弃（振幅不足）';
@@ -83,7 +83,7 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
 
     const stockChg1d = prev.close > 0 ? ((pc - prev.close) / prev.close) * 100 : 0;
     const macroMetrics = computeStockMacroMetrics(bars, pc, stockChg1d, liveGate);
-    const isMainTheme = p.isMainTheme ?? (p.sectorTier === 'A' || p.sectorTier === 'B');
+    const isMainTheme = p.isMainTheme ?? ['HOT', 'ACTIVE', 'A', 'B'].includes(String(p.sectorTier || '').toUpperCase());
 
     rows.push({
       code: p.code, name: p.name, score: p.score, verdict: p.verdict,
@@ -106,6 +106,7 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
       limitUpCount30d: p.limitUpCount30d ?? null,
       pullback: p.pullback ?? null,
       expOpen: +expOpen.toFixed(2), sell1: +sell1.toFixed(2), sell2: +sell2.toFixed(2), stop: +stop.toFixed(2),
+      t1Note: '无底仓新开仓受A股T+1约束，买入当日不可卖出/止损，卖点与止损自次日开盘生效',
       pos, action, g1, g2, g3,
     });
   }
@@ -115,11 +116,29 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
   // 总仓位归一：严格遵循环境总仓上限（OK 80% / WARN 50% / BAD 0%），单票上限 30%，杜绝多只标的合计超 100%
   const maxTotalPos = envLevel === 'OK' ? 80 : envLevel === 'WARN' ? 50 : 0;
   const activeRows = rows.filter((r) => r.pos > 0 && r.action.startsWith('按计划挂单'));
+  activeRows.forEach((r) => {
+    r.pos = Math.min(30, Math.max(0, Math.floor(r.pos / 5) * 5));
+  });
   const rawTotalPos = activeRows.reduce((acc, r) => acc + r.pos, 0);
   if (rawTotalPos > maxTotalPos && maxTotalPos > 0) {
     const scale = maxTotalPos / rawTotalPos;
     activeRows.forEach((r) => {
-      r.pos = Math.min(30, Math.max(5, Math.floor((r.pos * scale) / 5) * 5));
+      r.pos = Math.min(30, Math.floor((r.pos * scale) / 5) * 5);
+    });
+    // 若因向下取整后仍超出上限（或数量过多），按得分倒序从尾部削减至总仓位严格 <= maxTotalPos
+    let sumPos = activeRows.reduce((acc, r) => acc + r.pos, 0);
+    for (let i = activeRows.length - 1; i >= 0 && sumPos > maxTotalPos; i--) {
+      const cut = Math.min(activeRows[i].pos, sumPos - maxTotalPos);
+      const cutRounded = Math.ceil(cut / 5) * 5;
+      const actualCut = Math.min(activeRows[i].pos, cutRounded);
+      activeRows[i].pos -= actualCut;
+      sumPos -= actualCut;
+    }
+    activeRows.forEach((r) => {
+      if (r.pos <= 0) {
+        r.pos = 0;
+        r.action = '观察，不挂单（总仓位已满）';
+      }
     });
   }
   const active = rows.filter((r) => r.pos > 0 && r.action.startsWith('按计划挂单'));

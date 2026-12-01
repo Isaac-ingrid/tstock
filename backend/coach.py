@@ -8,9 +8,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import socket
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from .trade_calendar import get_market_calendar_snapshot
 
@@ -110,6 +113,88 @@ def get_coach_config() -> Dict[str, Any]:
     }
 
 
+def _is_forbidden_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _validate_coach_api_url(url: str) -> str:
+    """严格校验大模型网关 URL：仅允许公网 HTTPS，封禁环回/内网/链路本地/云元数据地址（防 SSRF）"""
+    clean = (url or "").strip()
+    parsed = urlsplit(clean)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("大模型接口地址必须为合法的 HTTPS URL")
+    if parsed.username or parsed.password:
+        raise ValueError("大模型接口地址不允许包含鉴权凭据片段")
+    if parsed.port not in (None, 443, 8443):
+        raise ValueError("大模型接口仅允许标准 HTTPS 端口（443 / 8443）")
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if host in ("localhost", "ip6-localhost", "metadata.google.internal") or host.endswith((".local", ".internal", ".localhost")):
+        raise ValueError("禁止连接本地或内网保留域名")
+
+    # 若 host 本身是 IP 字面量则直接校检；若为域名则走下方 DNS 解析校检
+    try:
+        ipaddress.ip_address(host)
+        is_ip_literal = True
+    except ValueError:
+        is_ip_literal = False
+
+    if is_ip_literal:
+        if _is_forbidden_ip(host):
+            raise ValueError("禁止连接环回、私网或保留 IP 地址")
+        return clean
+
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"无法解析大模型接口域名 ({host})") from exc
+
+    resolved_ips = {info[4][0] for info in infos if info and info[4]}
+    if not resolved_ips or any(_is_forbidden_ip(ip) for ip in resolved_ips):
+        raise ValueError("目标域名解析到内网或保留 IP，已拦截（SSRF 防护）")
+    return clean
+
+
+def _resolve_coach_endpoint_and_key(
+    api_key: Optional[str],
+    api_url: Optional[str],
+    cfg: Dict[str, Any],
+    require_url_check: bool = True,
+) -> Tuple[str, str]:
+    """解析目标网关与密钥：一旦客户端覆盖自定义 apiUrl，严禁回退注入服务端环境变量密钥"""
+    default_url = str(cfg.get("apiUrl") or "").strip()
+    req_url = (api_url or "").strip()
+    is_custom_url = bool(req_url) and req_url.rstrip("/") != default_url.rstrip("/")
+    user_key = _clean_api_key((api_key or "").strip())
+
+    if is_custom_url:
+        # 自定义网关必须严格 SSRF 校验，且绝不允许借用服务端主密钥
+        final_url = _validate_coach_api_url(req_url)
+        return final_url, user_key
+
+    raw_key = (
+        user_key
+        or os.getenv("AI_COACH_API_KEY", "").strip()
+        or os.getenv("TIANYI_API_KEY", "").strip()
+        or os.getenv("OPENAI_API_KEY", "").strip()
+    )
+    final_key = _clean_api_key(raw_key)
+    # 仅在将发起真实外网请求时才校验默认网关，离线量化规则模式无需依赖外网 DNS
+    final_url = _validate_coach_api_url(default_url) if (require_url_check or final_key) else default_url
+    return final_url, final_key
+
+
 async def test_coach_connection(
     api_key: Optional[str] = None,
     api_url: Optional[str] = None,
@@ -117,14 +202,7 @@ async def test_coach_connection(
 ) -> Dict[str, Any]:
     """测试天翼云 / OpenAI 兼容接口的连通性与模型响应延迟"""
     cfg = get_coach_config()
-    raw_key = (
-        (api_key or "").strip()
-        or os.getenv("AI_COACH_API_KEY", "").strip()
-        or os.getenv("TIANYI_API_KEY", "").strip()
-        or os.getenv("OPENAI_API_KEY", "").strip()
-    )
-    final_key = _clean_api_key(raw_key)
-    final_url = (api_url or "").strip() or cfg["apiUrl"]
+    final_url, final_key = _resolve_coach_endpoint_and_key(api_key, api_url, cfg)
     final_model = (model or "").strip() or cfg["model"]
 
     if not final_key:
@@ -145,24 +223,18 @@ async def test_coach_connection(
     }
 
     t0 = time.monotonic()
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0), trust_env=False) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0), trust_env=False, follow_redirects=False) as client:
         try:
             resp = await client.post(final_url, json=payload, headers=headers)
         except httpx.ConnectError as exc:
-            raise ConnectionError(f"无法连接到大模型接口 ({final_url})，请检查网络或 URL: {exc}") from exc
+            raise ConnectionError("无法连接到大模型接口，请检查目标地址与网络连通性") from exc
         except httpx.TimeoutException as exc:
             raise TimeoutError("大模型 API 请求超时 (20s)，请检查网络状况或稍候重试") from exc
 
     latency_ms = int((time.monotonic() - t0) * 1000)
 
     if resp.status_code != 200:
-        err_msg = resp.text
-        try:
-            err_json = resp.json()
-            err_msg = err_json.get("error", {}).get("message") or err_json.get("message") or resp.text
-        except Exception:
-            pass
-        raise RuntimeError(f"大模型 API 返回错误 HTTP {resp.status_code}: {err_msg}")
+        raise RuntimeError(f"大模型接口返回异常状态 HTTP {resp.status_code}，请检查密钥、模型名或服务额度")
 
     data = resp.json()
     reply = ""
@@ -610,15 +682,11 @@ async def generate_coach_review(
         raise ValueError("复盘流水记录为空，请至少录入一笔交易记录后再呼叫复盘教练。")
 
     cfg = get_coach_config()
-    raw_key = (
-        (api_key or "").strip()
-        or os.getenv("AI_COACH_API_KEY", "").strip()
-        or os.getenv("TIANYI_API_KEY", "").strip()
-        or os.getenv("OPENAI_API_KEY", "").strip()
-    )
-    final_key = _clean_api_key(raw_key)
-    final_url = (api_url or "").strip() or cfg["apiUrl"]
     final_model = (model or "").strip() or cfg["model"]
+    if mode == "rule":
+        final_url, final_key = str(cfg.get("apiUrl") or ""), ""
+    else:
+        final_url, final_key = _resolve_coach_endpoint_and_key(api_key, api_url, cfg, require_url_check=False)
 
     # 先运行确定性量化规则引擎（毫秒级产出客观评分与偏离度基准）
     quant_res = build_quant_rule_review(
@@ -757,18 +825,12 @@ async def generate_coach_review(
 
     t0 = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(75.0), trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(75.0), trust_env=False, follow_redirects=False) as client:
             resp = await client.post(final_url, json=payload, headers=headers)
         latency_ms = int((time.monotonic() - t0) * 1000)
 
         if resp.status_code != 200:
-            err_msg = resp.text
-            try:
-                err_json = resp.json()
-                err_msg = err_json.get("error", {}).get("message") or err_json.get("message") or resp.text
-            except Exception:
-                pass
-            raise RuntimeError(f"HTTP {resp.status_code}: {err_msg}")
+            raise RuntimeError(f"大模型接口返回异常状态 HTTP {resp.status_code}")
 
         data = resp.json()
         choices = data.get("choices", [])

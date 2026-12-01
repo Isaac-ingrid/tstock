@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import hmac
 import json
 import os
 import time
@@ -22,12 +24,14 @@ from backend.auth import (
     create_login_challenge,
     get_auth_settings,
     get_auth_status,
+    is_setup_needed,
     list_invites,
     list_users_with_vault_stats,
     login_with_challenge,
     mutate_invite,
     owner_mutate_user,
     register_with_invite,
+    revoke_user_sessions,
     setup_initial_owner,
     update_auth_settings,
     verify_session_token,
@@ -69,11 +73,57 @@ class CacheEntry:
 
 _cache: dict[str, CacheEntry] = {}
 _cache_lock = asyncio.Lock()
+_PROXY_MAX_ENTRIES = 1000
+_PROXY_MAX_TOTAL_BYTES = 24 * 1024 * 1024  # 24MB 代理响应缓存总字节上限
+_PROXY_RATE_LIMIT_MAX = 240  # 单 IP 每 60 秒最多 240 次代理请求
+_PROXY_RATE_WINDOW = 60.0
+_proxy_rate_hits: dict[str, deque[float]] = {}
 
 
-def _cors_origins() -> list[str]:
-    raw = os.getenv("STOCK_API_CORS_ORIGINS", "*")
-    return [item.strip() for item in raw.split(",") if item.strip()]
+def _evict_proxy_cache_unlocked(now: float) -> None:
+    expired = [k for k, v in _cache.items() if v.expires_at <= now]
+    for k in expired:
+        _cache.pop(k, None)
+    total_bytes = sum(len(v.content) for v in _cache.values())
+    while _cache and (len(_cache) > _PROXY_MAX_ENTRIES or total_bytes > _PROXY_MAX_TOTAL_BYTES):
+        oldest_k = min(_cache.keys(), key=lambda k: _cache[k].expires_at)
+        removed = _cache.pop(oldest_k, None)
+        if removed:
+            total_bytes -= len(removed.content)
+
+
+def _check_proxy_rate_limit(client_ip: str) -> None:
+    now = time.monotonic()
+    q = _proxy_rate_hits.setdefault(client_ip, deque())
+    while q and now - q[0] > _PROXY_RATE_WINDOW:
+        q.popleft()
+    if len(q) >= _PROXY_RATE_LIMIT_MAX:
+        raise HTTPException(status_code=429, detail="行情代理请求过于频繁，请稍候重试")
+    q.append(now)
+    if len(_proxy_rate_hits) > 2048:
+        stale_ips = [ip for ip, dq in _proxy_rate_hits.items() if not dq or now - dq[-1] > _PROXY_RATE_WINDOW]
+        for ip in stale_ips:
+            _proxy_rate_hits.pop(ip, None)
+
+
+def _cors_config() -> tuple[list[str], Optional[str]]:
+    if (os.getenv("TSTOCK_ALLOW_ANY_CORS") or "").strip() == "1":
+        return ["*"], None
+    raw = (os.getenv("TSTOCK_CORS_ORIGINS") or os.getenv("STOCK_API_CORS_ORIGINS") or "").strip()
+    if raw:
+        origins = [item.strip() for item in raw.split(",") if item.strip()]
+        if "*" in origins:
+            return ["*"], None
+        return origins, None
+    return (
+        [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        ],
+        r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    )
 
 
 def _validate_upstream(url: str) -> str:
@@ -133,14 +183,24 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="TStock Data API", version="1.1.0", lifespan=lifespan)
-origins = _cors_origins()
+origins, origin_regex = _cors_config()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
+    allow_origin_regex=origin_regex,
     allow_credentials=False,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    return response
 
 
 def _extract_token(request: Request) -> Optional[str]:
@@ -165,21 +225,36 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
-def _require_user(request: Request) -> dict[str, Any]:
-    user = verify_session_token(_extract_token(request))
+def _is_https_request(request: Optional[Request]) -> bool:
+    if (os.getenv("TSTOCK_SECURE_COOKIE") or "").strip() == "1":
+        return True
+    if request is None:
+        return False
+    xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if xf_proto == "https":
+        return True
+    return request.url.scheme == "https"
+
+
+async def _require_user(request: Request) -> dict[str, Any]:
+    user = await asyncio.to_thread(verify_session_token, _extract_token(request))
     if not user:
         raise HTTPException(status_code=401, detail="登录状态已失效或尚未登录，请先登录账号")
     return user
 
 
-def _require_owner(request: Request) -> dict[str, Any]:
-    user = _require_user(request)
+async def _require_owner(request: Request) -> dict[str, Any]:
+    user = await _require_user(request)
     if user.get("role") != "owner":
         raise HTTPException(status_code=403, detail="仅主理人主账号可执行该管理操作")
     return user
 
 
-def _json_with_session_cookie(payload: dict[str, Any], token: str) -> JSONResponse:
+def _json_with_session_cookie(
+    payload: dict[str, Any],
+    token: str,
+    request: Optional[Request] = None,
+) -> JSONResponse:
     resp = JSONResponse(content=payload)
     resp.set_cookie(
         key=COOKIE_NAME,
@@ -187,6 +262,7 @@ def _json_with_session_cookie(payload: dict[str, Any], token: str) -> JSONRespon
         max_age=SESSION_TTL_SECONDS,
         path="/",
         httponly=True,
+        secure=_is_https_request(request),
         samesite="lax",
     )
     return resp
@@ -248,30 +324,31 @@ class AuthUserMutateReq(BaseModel):
 @app.get("/api/auth/status")
 async def auth_status_api(request: Request) -> dict[str, Any]:
     """查询当前会话登录态、是否处于首次主账号初始化阶段及脱敏旧版金库摘要"""
-    return get_auth_status(token=_extract_token(request))
+    return await asyncio.to_thread(get_auth_status, token=_extract_token(request))
 
 
 @app.get("/api/auth/challenge")
 async def auth_challenge_api(username: str = Query(..., min_length=2, max_length=24)) -> dict[str, Any]:
     """获取单次 90 秒有效的随机登录挑战 Nonce 与账号盐值（HTTP 防嗅探重放）"""
     try:
-        return create_login_challenge(username=username)
+        return await asyncio.to_thread(create_login_challenge, username=username)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/auth/setup_owner")
-async def auth_setup_owner_api(req: AuthSetupOwnerReq) -> JSONResponse:
+async def auth_setup_owner_api(request: Request, req: AuthSetupOwnerReq) -> JSONResponse:
     """首次初始化主理人主账号，并自动将原有 data/user_vault.json 绑定迁移至该主账号"""
     try:
-        res = setup_initial_owner(
+        res = await asyncio.to_thread(
+            setup_initial_owner,
             username=req.username,
             display_name=req.displayName,
             salt=req.salt,
             stored_key=req.storedKey,
             password=req.password,
         )
-        return _json_with_session_cookie(res, res["token"])
+        return _json_with_session_cookie(res, res["token"], request)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -280,7 +357,8 @@ async def auth_setup_owner_api(req: AuthSetupOwnerReq) -> JSONResponse:
 async def auth_register_api(request: Request, req: AuthRegisterReq) -> JSONResponse:
     """凭有效邀请码注册独立子账号，并自动创建干净物理隔离的专属金库"""
     try:
-        res = register_with_invite(
+        res = await asyncio.to_thread(
+            register_with_invite,
             username=req.username,
             invite_code=req.inviteCode,
             display_name=req.displayName,
@@ -289,7 +367,7 @@ async def auth_register_api(request: Request, req: AuthRegisterReq) -> JSONRespo
             password=req.password,
             client_ip=_client_ip(request),
         )
-        return _json_with_session_cookie(res, res["token"])
+        return _json_with_session_cookie(res, res["token"], request)
     except PermissionError as exc:
         msg = str(exc)
         code = 429 if "频繁" in msg else 403
@@ -302,13 +380,14 @@ async def auth_register_api(request: Request, req: AuthRegisterReq) -> JSONRespo
 async def auth_login_api(request: Request, req: AuthLoginReq) -> JSONResponse:
     """校验挑战证明并签发 30 天长效会话"""
     try:
-        res = login_with_challenge(
+        res = await asyncio.to_thread(
+            login_with_challenge,
             username=req.username,
             nonce=req.nonce,
             client_proof=req.clientProof,
             client_ip=_client_ip(request),
         )
-        return _json_with_session_cookie(res, res["token"])
+        return _json_with_session_cookie(res, res["token"], request)
     except PermissionError as exc:
         msg = str(exc)
         code = 429 if "频繁" in msg else 401
@@ -318,19 +397,34 @@ async def auth_login_api(request: Request, req: AuthLoginReq) -> JSONResponse:
 
 
 @app.post("/api/auth/logout")
-async def auth_logout_api() -> JSONResponse:
-    """退出当前会话并清除 Cookie"""
+async def auth_logout_api(request: Request) -> JSONResponse:
+    """退出当前会话：服务端吊销该账号全部旧令牌并清除 Cookie"""
+    tok = _extract_token(request)
+    if tok:
+        try:
+            user = await asyncio.to_thread(verify_session_token, tok)
+            if user and user.get("username"):
+                await asyncio.to_thread(revoke_user_sessions, str(user["username"]))
+        except Exception:
+            pass
     resp = JSONResponse(content={"ok": True})
-    resp.delete_cookie(key=COOKIE_NAME, path="/")
+    resp.delete_cookie(
+        key=COOKIE_NAME,
+        path="/",
+        httponly=True,
+        secure=_is_https_request(request),
+        samesite="lax",
+    )
     return resp
 
 
 @app.post("/api/auth/change_password")
 async def auth_change_password_api(request: Request, req: AuthChangePwdReq) -> JSONResponse:
     """修改当前登录账号的密码并立即吊销该账号旧会话"""
-    user = _require_user(request)
+    user = await _require_user(request)
     try:
-        res = change_user_password(
+        res = await asyncio.to_thread(
+            change_user_password,
             username=user["username"],
             nonce=req.nonce,
             current_proof=req.currentProof,
@@ -338,7 +432,7 @@ async def auth_change_password_api(request: Request, req: AuthChangePwdReq) -> J
             new_stored_key=req.newStoredKey,
             new_password=req.newPassword,
         )
-        return _json_with_session_cookie(res, res["token"])
+        return _json_with_session_cookie(res, res["token"], request)
     except PermissionError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except ValueError as exc:
@@ -348,23 +442,28 @@ async def auth_change_password_api(request: Request, req: AuthChangePwdReq) -> J
 @app.get("/api/auth/invites")
 async def auth_list_invites_api(request: Request) -> dict[str, Any]:
     """主理人查看全部邀请码与当前开放注册设置"""
-    _require_owner(request)
-    return {"ok": True, "invites": list_invites(), "settings": get_auth_settings()}
+    await _require_owner(request)
+    invites, settings = await asyncio.gather(
+        asyncio.to_thread(list_invites),
+        asyncio.to_thread(get_auth_settings),
+    )
+    return {"ok": True, "invites": invites, "settings": settings}
 
 
 @app.post("/api/auth/settings")
 async def auth_update_settings_api(request: Request, req: AuthSettingsReq) -> dict[str, Any]:
     """主理人一键开启或关闭免邀请码开放注册"""
-    _require_owner(request)
-    return update_auth_settings(allow_open_register=req.allowOpenRegister)
+    await _require_owner(request)
+    return await asyncio.to_thread(update_auth_settings, allow_open_register=req.allowOpenRegister)
 
 
 @app.post("/api/auth/invites")
 async def auth_mutate_invite_api(request: Request, req: AuthInviteMutateReq) -> dict[str, Any]:
     """主理人生成新邀请码、作废或删除邀请码"""
-    _require_owner(request)
+    await _require_owner(request)
     try:
-        return mutate_invite(
+        return await asyncio.to_thread(
+            mutate_invite,
             action=req.action,
             code=req.code,
             note=req.note,
@@ -377,16 +476,18 @@ async def auth_mutate_invite_api(request: Request, req: AuthInviteMutateReq) -> 
 @app.get("/api/auth/users")
 async def auth_list_users_api(request: Request) -> dict[str, Any]:
     """主理人查看全部注册账号及各自金库持仓/流水概览（不含他人私密明细）"""
-    _require_owner(request)
-    return {"ok": True, "users": list_users_with_vault_stats()}
+    await _require_owner(request)
+    users = await asyncio.to_thread(list_users_with_vault_stats)
+    return {"ok": True, "users": users}
 
 
 @app.post("/api/auth/users")
 async def auth_mutate_users_api(request: Request, req: AuthUserMutateReq) -> dict[str, Any]:
     """主理人重置成员密码或移除成员账号"""
-    owner = _require_owner(request)
+    owner = await _require_owner(request)
     try:
-        res = owner_mutate_user(
+        res = await asyncio.to_thread(
+            owner_mutate_user,
             owner_username=owner["username"],
             action=req.action,
             target_username=req.username,
@@ -394,7 +495,8 @@ async def auth_mutate_users_api(request: Request, req: AuthUserMutateReq) -> dic
             new_stored_key=req.newStoredKey,
             new_password=req.newPassword,
         )
-        return {**res, "users": list_users_with_vault_stats()}
+        users = await asyncio.to_thread(list_users_with_vault_stats)
+        return {**res, "users": users}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -541,7 +643,7 @@ async def stock_limitup_pool(
 @app.post("/api/stock/herd_action")
 async def stock_herd_action(request: Request, payload: HerdActionReq) -> dict[str, object]:
     """抱团自动跟踪池的手动干预接口（需登录权限）"""
-    _require_user(request)
+    await _require_user(request)
     try:
         res = await mutate_herd_pool(
             action=payload.action,
@@ -574,10 +676,12 @@ async def stock_strategy_perf(
 
 @app.post("/api/stock/strategy_snapshot")
 async def stock_strategy_snapshot(request: Request) -> dict[str, object]:
-    """触发一次全策略建档快照并更新 data/strategy_ledger.json（本机定时任务免鉴权，外部需登录）"""
-    client_host = (request.client.host if request.client else "") or ""
-    if client_host not in ("127.0.0.1", "::1", "localhost"):
-        _require_user(request)
+    """触发一次全策略建档快照并更新 data/strategy_ledger.json（仅允许携带内部密钥头的定时任务或已登录用户）"""
+    internal_secret = os.getenv("TSTOCK_INTERNAL_CRON_TOKEN", "").strip()
+    provided_secret = (request.headers.get("X-Internal-Cron-Token") or "").strip()
+    is_valid_cron = bool(internal_secret) and bool(provided_secret) and hmac.compare_digest(internal_secret, provided_secret)
+    if not is_valid_cron:
+        await _require_user(request)
     try:
         http_client = getattr(request.app.state, "http", None)
         return await snapshot_strategies(http_client=http_client)
@@ -663,7 +767,7 @@ async def stock_ignition_tracking(request: Request) -> dict[str, object]:
 @app.post("/api/stock/ignition_tracking_action")
 async def stock_ignition_tracking_action(request: Request, payload: IgnitionTrackActionReq) -> dict[str, object]:
     """手动加入或移出在轨生命周期跟踪池（需登录权限）"""
-    _require_user(request)
+    await _require_user(request)
     try:
         return await mutate_ignition_tracking(
             action=payload.action,
@@ -695,7 +799,7 @@ async def stock_ignition_diagnose(request: Request, query: str = Query(..., min_
 async def stock_meme_radar() -> dict[str, Any]:
     """获取全市场玄学字辈共振全景榜单"""
     try:
-        return get_meme_radar_overview()
+        return await asyncio.to_thread(get_meme_radar_overview)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"玄学字辈雷达统计失败: {exc}") from exc
 
@@ -704,7 +808,7 @@ async def stock_meme_radar() -> dict[str, Any]:
 async def stock_meme_diagnose(query: str = Query(..., min_length=1, max_length=50)) -> dict[str, Any]:
     """诊断任意单只个股的玄学字辈血统、共振强度与是否属于孤狼自嗨"""
     try:
-        return diagnose_stock_meme(query=query)
+        return await asyncio.to_thread(diagnose_stock_meme, query=query)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"个股玄学共振诊断失败: {exc}") from exc
 
@@ -715,7 +819,7 @@ _tail_scan_lock = asyncio.Lock()
 @app.post("/api/stock/run_tail_scan")
 async def run_tail_scan_api(request: Request, force: bool = Query(default=True)) -> dict[str, object]:
     """一键触发全市场尾盘黑马实时选股扫描并更新契约（需登录权限）"""
-    _require_user(request)
+    await _require_user(request)
     if _tail_scan_lock.locked():
         return {
             "ok": False,
@@ -731,6 +835,7 @@ async def run_tail_scan_api(request: Request, force: bool = Query(default=True))
         if force:
             cmd.append("--force")
 
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -779,8 +884,16 @@ async def run_tail_scan_api(request: Request, force: bool = Query(default=True))
                 "tail": tail_data,
                 "logs": [line.strip() for line in out_str.strip().splitlines() if line.strip()][-12:],
             }
-        except asyncio.TimeoutError:
-            raise HTTPException(status_code=504, detail="尾盘黑马全市场扫描超时 (60s)")
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                    await proc.wait()
+                except Exception:
+                    pass
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise HTTPException(status_code=504, detail="尾盘黑马全市场扫描超时 (60s)，已终止后台扫描进程")
         except HTTPException:
             raise
         except Exception as exc:
@@ -813,28 +926,33 @@ class UserVaultSaveReq(BaseModel):
     posRules: dict[str, Any] = Field(default_factory=dict)
     initialCapital: float = 100000.0
     availableCash: float = 0.0
+    expectedRevision: Optional[int] = None
     force: bool = False
 
 
 @app.get("/api/user/vault")
 async def get_user_vault_api(request: Request) -> dict[str, Any]:
     """读取当前登录账号的独立持久化金库（不同账号物理隔离）"""
-    user = _require_user(request)
-    res = load_user_vault(username=user["username"])
+    user = await _require_user(request)
+    res = await asyncio.to_thread(load_user_vault, username=user["username"])
     return {**res, "user": user}
 
 
 @app.post("/api/user/vault")
 async def save_user_vault_api(request: Request, req: UserVaultSaveReq) -> dict[str, Any]:
     """原子双写当前登录账号的专属金库至磁盘，并自动生成按账号隔离的每日备份"""
-    user = _require_user(request)
+    user = await _require_user(request)
     try:
-        res = save_user_vault(
+        res = await asyncio.to_thread(
+            save_user_vault,
             payload=req.model_dump(),
             force=bool(req.force),
             username=user["username"],
+            expected_revision=req.expectedRevision,
         )
         return {**res, "user": user}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"云端金库写入失败: {exc}") from exc
 
@@ -842,14 +960,14 @@ async def save_user_vault_api(request: Request, req: UserVaultSaveReq) -> dict[s
 @app.get("/api/coach/config")
 async def coach_config_api(request: Request) -> dict[str, Any]:
     """获取天翼云大模型配置状态与可用参数（需登录权限）"""
-    _require_user(request)
-    return get_coach_config()
+    await _require_user(request)
+    return await asyncio.to_thread(get_coach_config)
 
 
 @app.post("/api/coach/test")
 async def coach_test_api(request: Request, req: CoachTestReq) -> dict[str, Any]:
     """测试天翼云 / OpenAI 兼容接口连接性与模型延迟（需登录权限）"""
-    _require_user(request)
+    await _require_user(request)
     try:
         return await test_coach_connection(
             api_key=req.apiKey,
@@ -863,7 +981,7 @@ async def coach_test_api(request: Request, req: CoachTestReq) -> dict[str, Any]:
 @app.post("/api/coach/review")
 async def coach_review_api(request: Request, req: CoachReviewReq) -> dict[str, Any]:
     """调用大模型或内置量化规则教练执行今日操盘与做T实战复盘诊断（需登录权限）"""
-    _require_user(request)
+    await _require_user(request)
     try:
         return await generate_coach_review(
             trades=req.trades,
@@ -881,6 +999,9 @@ async def coach_review_api(request: Request, req: CoachReviewReq) -> dict[str, A
 
 @app.get("/api/proxy")
 async def proxy(request: Request, url: str = Query(min_length=12)) -> Response:
+    if not await asyncio.to_thread(is_setup_needed):
+        await _require_user(request)
+    _check_proxy_rate_limit(_client_ip(request))
     upstream = _validate_upstream(url)
     now = time.monotonic()
 
@@ -907,11 +1028,13 @@ async def proxy(request: Request, url: str = Query(min_length=12)) -> Response:
             result = await request.app.state.http.get(
                 qq_proxy_url,
                 headers={"Referer": "https://gu.qq.com/"},
+                follow_redirects=False,
             )
         else:
             result = await request.app.state.http.get(
                 upstream,
                 headers={"Referer": "https://gu.qq.com/" if "ifzq.gtimg.cn" in host else f"https://{host}/"},
+                follow_redirects=False,
             )
             if result.status_code == 501 and host in ("ifzq.gtimg.cn", "web.ifzq.gtimg.cn"):
                 alt_host = "web.ifzq.gtimg.cn" if host == "ifzq.gtimg.cn" else "ifzq.gtimg.cn"
@@ -922,6 +1045,7 @@ async def proxy(request: Request, url: str = Query(min_length=12)) -> Response:
                     alt_res = await request.app.state.http.get(
                         cand_url,
                         headers={"Referer": "https://gu.qq.com/"},
+                        follow_redirects=False,
                     )
                     if 200 <= alt_res.status_code < 300:
                         result = alt_res
@@ -969,6 +1093,7 @@ async def proxy(request: Request, url: str = Query(min_length=12)) -> Response:
         )
         async with _cache_lock:
             _cache[upstream] = entry
+            _evict_proxy_cache_unlocked(now)
         return Response(
             content=synthesized_bytes,
             status_code=200,
@@ -987,13 +1112,8 @@ async def proxy(request: Request, url: str = Query(min_length=12)) -> Response:
             content_type=content_type,
         )
         async with _cache_lock:
-            if len(_cache) > 1000:
-                expired = [key for key, value in _cache.items() if value.expires_at <= now]
-                for key in expired:
-                    _cache.pop(key, None)
-                if len(_cache) > 1000:
-                    _cache.pop(next(iter(_cache)))
             _cache[upstream] = entry
+            _evict_proxy_cache_unlocked(now)
 
     return Response(
         content=result.content,

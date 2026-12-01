@@ -2,20 +2,28 @@
    A股做T执行台 · 执行台账、人机对决审计与四维纪律评分引擎 (ledger.js)
    ============================================================ */
 
-import { f2, f3, pct, money, money2, todayStr, toast, toastOk, toastWarn, toastErr, copyPlain, soundChime, FEE, LCOLS, LS_KEYS } from './utils.js';
+import { f2, f3, pct, money, money2, todayStr, toast, toastOk, toastWarn, toastErr, copyPlain, soundChime, FEE, LCOLS, LS_KEYS, calculateAShareFees } from './utils.js';
 import { pool, savePool, LOG, saveLog } from './state.js';
 import { calc, MKT } from './api.js';
 import { evaluateChannelHoldingDiscipline, auditPreHolidayBuyDiscipline } from './risk.js';
 
 export function logNet(r){
+  if (r && r.net !== undefined && r.net !== null && r.net !== '' && Number.isFinite(Number(r.net))) {
+    return Math.round(Number(r.net) * 100) / 100;
+  }
   const b=+r.buy||0, s=+r.sell||0, q=+r.qty||0;
   if(!b||!s||!q) return null;
-  return (s-b)*q - (s+b)*q*FEE;
+  const { totalFee } = calculateAShareFees({ side: 'round', buyAmt: b * q, sellAmt: s * q });
+  return Math.round(((s - b) * q - totalFee) * 100) / 100;
 }
 
 export function logRatio(r){
-  const b=+r.buy||0, s=+r.sell||0;
+  const b=+r.buy||0, s=+r.sell||0, q=+r.qty||0;
   if(!b||!s) return null;
+  if (q > 0) {
+    const net = logNet(r);
+    if (net !== null) return (net / (b * q)) * 100;
+  }
   return (s-b)/b*100 - FEE*100;
 }
 
@@ -156,7 +164,7 @@ export function resolveSystemBenchmark({
 
   if (!(sysBuy > 0) || !(sysSell1 > 0)) return { benchmark: null, calcSnap, hitPool };
 
-  const sysFee = qNum > 0 ? (sysBuy * qNum + sysSell1 * qNum) * 0.00055 : 0;
+  const sysFee = qNum > 0 ? calculateAShareFees({ side: 'round', buyAmt: sysBuy * qNum, sellAmt: sysSell1 * qNum }).totalFee : 0;
   const sysNet = qNum > 0 ? Math.round(((sysSell1 - sysBuy) * qNum - sysFee) * 100) / 100 : null;
 
   return {
@@ -192,6 +200,7 @@ export function auditTradeExecution({
   plan = '',
   basis = '',
   mistakeTags = [],
+  extraMistakeTags = [],
   prevLogs = [],
   wbLatest = null,
   poolList = [],
@@ -353,10 +362,13 @@ export function auditTradeExecution({
   if (preHolidayAudit.triggered) {
     tagSet.add('pre_holiday_overcap');
   }
+  (Array.isArray(extraMistakeTags) ? extraMistakeTags : []).forEach((t) => {
+    if (t) tagSet.add(String(t));
+  });
 
   const finalTags = Array.from(tagSet);
 
-  // 自动校准计划内/外：若出现追高、逆市、节前长假超限建仓、浮亏死补、三连阳追买、报复性交易或窄幅乱T且用户未强行指定，归为计划外
+  // 自动校准计划内/外：若出现追高、逆市、超仓、节前长假超限建仓、浮亏死补、三连阳追买、报复性交易或窄幅乱T且用户未强行指定，归为计划外
   const severeAutoTags = [
     'fomo_chase',
     'against_trend',
@@ -366,6 +378,8 @@ export function auditTradeExecution({
     'hold_past_3red',
     'backrow_laggard',
     'pre_holiday_overcap',
+    'overcap',
+    'single_overcap',
   ];
   const resolvedPlan =
     plan === '计划外' || (!plan && finalTags.some((t) => severeAutoTags.includes(t)))
@@ -392,6 +406,9 @@ export function auditTradeExecution({
   if (tagSet.has('pre_holiday_overcap')) {
     score -= preHolidayAudit.scorePenalty > 0 ? preHolidayAudit.scorePenalty : 18;
   }
+  if (tagSet.has('overcap')) score -= 16;
+  if (tagSet.has('single_overcap')) score -= 14;
+  if (tagSet.has('no_stop_plan')) score -= 10;
   if (tagSet.has('early_exit')) score -= (mktLevel === 'OK' ? 12 : 5);
   if (buyDevPct !== null && dir !== '倒T' && buyDevPct > 0.8 && !tagSet.has('fomo_chase')) {
     score -= Math.min(12, Math.round((buyDevPct - 0.5) * 6));

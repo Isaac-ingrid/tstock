@@ -91,6 +91,8 @@ export function buildPreHolidayReductionTargets({
       brokenLock: Boolean(h.brokenLock),
       tier: h.tier || 'short',
       shares: Math.max(0, Math.round(+h.shares || 0)),
+      sellableShares: h.sellableShares != null ? Math.max(0, Math.round(+h.sellableShares || 0)) : Math.max(0, Math.round(+h.shares || 0)),
+      t1LockedShares: Math.max(0, Math.round(+h.t1LockedShares || 0)),
       price: +h.price || +h.cost || 0,
       mktVal: +h.mktVal || (+h.shares || 0) * (+h.price || +h.cost || 0),
       refAnchor: +h.outA || +h.tp1 || +h.price || 0,
@@ -124,7 +126,11 @@ export function buildPreHolidayReductionTargets({
       isTail: c.isTail,
       brokenLock: c.brokenLock,
       shares: c.shares,
+      sellableShares: c.isTail ? c.shares : (c.sellableShares ?? c.shares),
+      t1LockedShares: c.isTail ? 0 : (c.t1LockedShares ?? 0),
       trimShares,
+      todaySellableTrimShares: Math.min(trimShares, c.isTail ? c.shares : (c.sellableShares ?? c.shares)),
+      tomorrowUnlockTrimShares: Math.max(0, trimShares - Math.min(trimShares, c.isTail ? c.shares : (c.sellableShares ?? c.shares))),
       remainShares,
       price: c.price,
       trimAmt,
@@ -166,15 +172,38 @@ export function inspectPostMarketPositions({
     let plan = null;
     try {
       if (pc > 0 || px > 0) {
-        // 以今日收盘价作为下一交易日锚定昨收的近似推演
+        // 优先使用近 14 日真实 ATR 波动幅推演明日网格，避免写死 ±2% 伪振幅失真
+        let halfBand = 0.02;
+        const ks = Array.isArray(s._ks) ? s._ks : [];
+        if (ks.length >= 6) {
+          const tailBars = ks.slice(-15);
+          let trPctSum = 0;
+          let trCnt = 0;
+          for (let i = 1; i < tailBars.length; i++) {
+            const cur = tailBars[i];
+            const prevC = +tailBars[i - 1]?.close || +cur?.open || 0;
+            const hi = +cur?.high || 0;
+            const lo = +cur?.low || 0;
+            if (prevC > 0 && hi > 0 && lo > 0) {
+              const tr = Math.max(hi - lo, Math.abs(hi - prevC), Math.abs(lo - prevC));
+              trPctSum += tr / prevC;
+              trCnt += 1;
+            }
+          }
+          if (trCnt > 0) {
+            const atrPct = trPctSum / trCnt;
+            halfBand = Math.max(0.01, Math.min(0.05, atrPct * 0.5));
+          }
+        }
+        const anchorPx = px > 0 ? px : pc;
         const tomorrowSeed = {
           ...s,
-          prevClose: px > 0 ? px : pc,
-          open: px > 0 ? px : pc,
-          high: px > 0 ? px * 1.02 : pc,
-          low: px > 0 ? px * 0.98 : pc,
-          price: px > 0 ? px : pc,
-          avg: px > 0 ? px : pc,
+          prevClose: anchorPx,
+          open: anchorPx,
+          high: +(anchorPx * (1 + halfBand)).toFixed(2),
+          low: +(anchorPx * (1 - halfBand)).toFixed(2),
+          price: anchorPx,
+          avg: anchorPx,
         };
         plan = calc(tomorrowSeed);
       }
@@ -209,6 +238,8 @@ export function inspectPostMarketPositions({
       name: s.name || code6,
       tier: s.tier === 'short' || s.tier === 'long' ? s.tier : s.poolTag === '稳健' ? 'long' : 'short',
       shares,
+      sellableShares: tStat.sellableShares,
+      t1LockedShares: tStat.t1LockedShares,
       cost,
       price: px,
       dayChgPct: Math.round(dayChgPct * 100) / 100,
@@ -520,17 +551,18 @@ export function evaluateLeadingResonanceReview({
 
     if (trigPx > 0 && closePx > 0) {
       closeMovePct = +(((closePx - trigPx) / trigPx) * 100).toFixed(2);
+      const ROUND_FRICTION_PCT = 0.15;
       if (dir === 'bull') {
         peakGainPct = +(((maxAfterPx - trigPx) / trigPx) * 100).toFixed(2);
-        favorablePct = Math.max(peakGainPct, closeMovePct);
-        hit = peakGainPct >= 0.8 || closeMovePct >= 0.45;
+        favorablePct = +(Math.max(peakGainPct, closeMovePct) - ROUND_FRICTION_PCT).toFixed(2);
+        hit = (peakGainPct - ROUND_FRICTION_PCT) >= 0.8 || (closeMovePct - ROUND_FRICTION_PCT) >= 0.45;
         outcomeNote = hasPostMinuteTrack
           ? `信号后最高 ¥${f2(maxAfterPx)}(${peakGainPct >= 0 ? '+' : ''}${peakGainPct.toFixed(2)}%) · 收 ¥${f2(closePx)}(${closeMovePct >= 0 ? '+' : ''}${closeMovePct.toFixed(2)}%)`
           : `收盘 ¥${f2(closePx)}(较触发 ${closeMovePct >= 0 ? '+' : ''}${closeMovePct.toFixed(2)}%)`;
       } else {
         troughDropPct = +(((minAfterPx - trigPx) / trigPx) * 100).toFixed(2);
-        favorablePct = +Math.max(-troughDropPct, -closeMovePct).toFixed(2);
-        hit = troughDropPct <= -0.8 || closeMovePct <= -0.45;
+        favorablePct = +(Math.max(-troughDropPct, -closeMovePct) - ROUND_FRICTION_PCT).toFixed(2);
+        hit = (-troughDropPct - ROUND_FRICTION_PCT) >= 0.8 || (-closeMovePct - ROUND_FRICTION_PCT) >= 0.45;
         outcomeNote = hasPostMinuteTrack
           ? `信号后最低 ¥${f2(minAfterPx)}(${troughDropPct >= 0 ? '+' : ''}${troughDropPct.toFixed(2)}%) · 收 ¥${f2(closePx)}(${closeMovePct >= 0 ? '+' : ''}${closeMovePct.toFixed(2)}%)`
           : `收盘 ¥${f2(closePx)}(较触发 ${closeMovePct >= 0 ? '+' : ''}${closeMovePct.toFixed(2)}%)`;

@@ -2,7 +2,7 @@
    A股做T执行台 · 尾盘10%仓位黑马与次日T+0隔夜战法模块 (tail.js)
    ============================================================ */
 
-import { f2, f3, pct, money, money2, todayStr, toast, toastOk, toastWarn, toastErr, soundChime } from './utils.js';
+import { f2, f3, pct, money, money2, todayStr, toast, toastOk, toastWarn, toastErr, soundChime, calculateAShareFees } from './utils.js';
 import { pool, savePool, LOG, saveLog, TAIL_ACTIVES, saveTailActive, getAccountTotalAssets } from './state.js';
 import { animRadarGlow } from './anim.js';
 import { getCNClock, isAShareTradeDay } from './calendar.js';
@@ -408,7 +408,9 @@ export function execTailExit(tid, sellPx, isSilent) {
   if (!item) return;
 
   const sellAmt = +(sellPx * item.shares).toFixed(2);
-  const fee = +(sellAmt * 0.0011).toFixed(2);
+  const buyFee = item.buyFee != null ? +item.buyFee : calculateAShareFees({ side: 'buy', buyAmt: item.costAmt }).buyFee;
+  const { sellFee } = calculateAShareFees({ side: 'sell', sellAmt });
+  const fee = +(buyFee + sellFee).toFixed(2);
   const grossProfit = +(sellAmt - item.costAmt).toFixed(2);
   const netProfit = +(grossProfit - fee).toFixed(2);
   const retRatio = item.costAmt > 0 ? +((netProfit / item.costAmt) * 100).toFixed(2) : 0;

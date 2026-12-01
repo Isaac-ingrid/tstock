@@ -23,12 +23,13 @@ from .market_data import (
     is_em_api_open,
 )
 from .patterns import analyze_kline_patterns
+from .storage import atomic_write_json, get_async_file_lock
 from .trade_calendar import count_trade_days_between, latest_or_current_trade_day, recent_trade_dates, shift_trade_days
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 HERD_POOL_FILE = DATA_DIR / "herd_pool.json"
 ZT_HISTORY_CACHE_FILE = DATA_DIR / "zt_pool_history_cache.json"
-_HERD_FILE_LOCK = asyncio.Lock()
+_HERD_FILE_LOCK = get_async_file_lock(HERD_POOL_FILE)
 
 # 带容量上限的进程内短周期缓存，避免频繁请求上游行情与内存泄漏
 HIST_ZT_TTL = 3600.0
@@ -472,11 +473,7 @@ def _load_herd_state_sync() -> dict:
 
 
 def _save_herd_state_sync(state: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_path = HERD_POOL_FILE.with_suffix(".json.tmp")
-    with tmp_path.open("w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, HERD_POOL_FILE)
+    atomic_write_json(HERD_POOL_FILE, state, indent=2)
 
 
 def _load_shared_zt_hist_day(date_str: str) -> Optional[List[dict]]:

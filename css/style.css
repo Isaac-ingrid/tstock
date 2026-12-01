@@ -15,7 +15,10 @@
     /* ① A股方向色（涨红跌绿，仅用于价格 / 涨跌幅 / 盈亏 / K线） */
     --up: #f04438;     --up-d: #f87171;   --up-b: rgba(240, 68, 56, 0.32);  --up-bg: rgba(240, 68, 56, 0.12);
     --down: #12b76a;   --down-d: #34d399; --down-b: rgba(18, 183, 106, 0.32); --down-bg: rgba(18, 183, 106, 0.12);
-    /* ② 系统判定与风控警示（琥珀色，与涨红保持清晰色相间距） */
+    /* ② 系统判定与风控警示（与行情涨跌色语义隔离：risk/safe/warn） */
+    --risk: #ef4444;   --risk-d: #fca5a5; --risk-b: rgba(239, 68, 68, 0.35);  --risk-bg: rgba(239, 68, 68, 0.13);
+    --safe: #10b981;   --safe-d: #6ee7b7; --safe-b: rgba(16, 185, 129, 0.32); --safe-bg: rgba(16, 185, 129, 0.12);
+    --ok: #34d399;
     --warn: #f59e0b;   --warn-d: #fbbf24; --warn-b: rgba(245, 158, 11, 0.35); --warn-bg: rgba(245, 158, 11, 0.12);
     /* ③ 唯一视图交互主色（冷青蓝：焦点 / 选中态 / 进度 / 链接） */
     --info: #3b82f6;   --info-d: #60a5fa; --info-b: rgba(59, 130, 246, 0.35); --info-bg: rgba(59, 130, 246, 0.13);
@@ -54,6 +57,9 @@
     --ink-inverse: #ffffff;
     --up: #d32f2f;     --up-d: #991b1b;   --up-b: #f7c8c4;   --up-bg: #fff5f5;
     --down: #0a7f42;   --down-d: #065f46; --down-b: #b4e4c9; --down-bg: #f0fbf5;
+    --risk: #dc2626;   --risk-d: #991b1b; --risk-b: #fecaca; --risk-bg: #fef2f2;
+    --safe: #15803d;   --safe-d: #166534; --safe-b: #bbf7d0; --safe-bg: #f0fdf4;
+    --ok: #15803d;
     --warn: #9a6700;   --warn-d: #7a5100; --warn-b: #f5d99a; --warn-bg: #fffaf0;
     --info: #2563eb;   --info-d: #1d4ed8; --info-b: #bfdbfe; --info-bg: #eff6ff;
     --accent: #0284c7; --accent-d: #0369a1; --accent-b: #bae6fd; --accent-bg: #f0f9ff;
@@ -2271,7 +2277,7 @@
 }
 
 .ob5-panel {
-  width: 204px;
+  width: 218px;
   flex-shrink: 0;
   border-left: 1px solid var(--line, var(--line));
   background: var(--card);
@@ -2295,6 +2301,35 @@
   font-size: 11.5px;
   font-weight: 800;
   color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.ob5-time {
+  font-size: 9.5px;
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  color: var(--mute);
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--surface);
+}
+.ob5-time.is-stale {
+  color: var(--warn-d, #b45309);
+  background: var(--warn-bg, #fffbeb);
+}
+.ob5-auction-banner {
+  padding: 3px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  margin-bottom: 5px;
+  text-align: center;
+  line-height: 1.35;
+  background: var(--warn-bg, #fffbeb);
+  border: 1px solid var(--warn-b, #fcd34d);
+  color: var(--warn-d, #b45309);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 
 .ob5-subhint {
@@ -2343,6 +2378,9 @@
   border-radius: 99px;
   overflow: hidden;
   background: #10b981;
+}
+.ob5-weibi-bar.is-empty {
+  background: var(--line, #cbd5e1);
 }
 
 .ob5-weibi-bid {
@@ -2450,6 +2488,30 @@
   background: var(--up-bg);
   color: var(--up-d);
 }
+.ob5-delta {
+  font-size: 9.5px;
+  font-weight: 700;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  line-height: 1.1;
+}
+.ob5-delta.up {
+  color: var(--up, #dc2626);
+}
+.ob5-delta.dn {
+  color: var(--down, #0a7f42);
+}
+.ob5-spread-warn {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--warn-bg, #fffbeb);
+  color: var(--warn-d, #b45309);
+  border: 1px solid var(--warn-b, #fde68a);
+}
+.ob5-row.is-auction-unmatch {
+  cursor: default;
+}
 
 .ob5-mid-divider {
   margin: 4px 0;
@@ -2478,10 +2540,19 @@
   .ob5-book-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 10px;
+    gap: 6px 10px;
   }
   .ob5-mid-divider {
-    margin: 4px 0 6px;
+    grid-column: 1 / -1;
+    order: -1;
+    margin: 2px 0 4px;
+  }
+  .ob5-rows-bids {
+    order: 1;
+  }
+  .ob5-rows-asks {
+    order: 2;
+    flex-direction: column-reverse;
   }
 }
 

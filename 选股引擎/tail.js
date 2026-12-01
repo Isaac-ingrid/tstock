@@ -122,17 +122,19 @@ const emHost = () => `${EM_HOSTS[Math.floor(Math.random() * EM_HOSTS.length)]}.p
 const EM_QS =
   'po=1&np=1&fltt=2&invt=2&fid=f3&pz=100' +
   '&fs=m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23' +
-  '&fields=f2,f3,f6,f8,f10,f12,f14,f15,f16,f18,f20';
+  '&fields=f2,f3,f6,f8,f10,f12,f14,f15,f16,f18,f20,f100';
 
 const CACHE = path.join(OUT_DIR, `tail-snapshot-${TODAY}-${HHMM}.json`);
 
 function mapRow(d) {
   const p = d.f12.startsWith('6') ? 'sh' : d.f12.startsWith('9') || d.f12.startsWith('4') ? 'bj' : 'sz';
+  const sec = d.f100 && d.f100 !== '-' ? String(d.f100).trim() : '';
   return {
     code: p + d.f12, raw: d.f12, name: d.f14,
     price: d.f2, chgPct: d.f3, amount: d.f6, turnover: d.f8,
     volRatio: d.f10, totalCap: d.f20 / 1e8,
     high: d.f15, low: d.f16, prevClose: d.f18,
+    sector: sec, hybk: sec,
   };
 }
 

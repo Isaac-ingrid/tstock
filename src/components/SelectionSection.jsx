@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { AUCTION_TIERS, getAuctionStatusInfo, getAuctionTier, computeAuctionPattern, computeLimitUpRigidity } from '../services/auction.js';
 import { fetchQuotes } from '../services/api.js';
 import { f2 } from '../services/utils.js';
-import { getCNClock } from '../services/calendar.js';
+import { getCNClock, isAShareLiveWatchNow } from '../services/calendar.js';
 
 export default function SelectionSection({
   wbLatest,
@@ -77,9 +77,14 @@ export default function SelectionSection({
 
   useEffect(() => {
     refreshCandQuotes();
-    const timer = setInterval(refreshCandQuotes, 30000); // 30秒盘中轮询同步竞价与行情
+    const timer = setInterval(() => {
+      if (!autoRefresh) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (!isAShareLiveWatchNow()) return;
+      refreshCandQuotes();
+    }, 30000); // 仅交易/竞价盯盘时段每 30 秒轮询同步
     return () => clearInterval(timer);
-  }, [refreshCandQuotes]);
+  }, [refreshCandQuotes, autoRefresh]);
 
   // 计算单只候选股票的真实竞价与行情数据
   const getCandData = useCallback((r) => {
@@ -182,8 +187,8 @@ export default function SelectionSection({
   };
 
   const renderManualAddBlock = () => {
-    const isObjStatus = dbStatus && typeof dbStatus === 'object' && dbStatus.html;
-    const hasStatus = Boolean(isObjStatus ? dbStatus.html : dbStatus);
+    const isStructuredStatus = dbStatus && typeof dbStatus === 'object' && Array.isArray(dbStatus.items);
+    const hasStatus = Boolean(isStructuredStatus ? (dbStatus.items.length || dbStatus.summaryLines?.length) : dbStatus);
     return (
       <>
         <div className="sel-sep">手动添加 / 刷新行情</div>
@@ -221,11 +226,25 @@ export default function SelectionSection({
 
         <div
           id="dbStatus"
-          className={isObjStatus && dbStatus.isErr ? 'db-status err' : 'db-status'}
-          style={{ display: hasStatus ? 'block' : 'none', marginTop: '6px' }}
-          {...(isObjStatus ? { dangerouslySetInnerHTML: { __html: dbStatus.html } } : {})}
+          className={isStructuredStatus && dbStatus.isErr ? 'db-status err' : 'db-status'}
+          style={{ display: hasStatus ? 'block' : 'none', marginTop: '6px', whiteSpace: isStructuredStatus ? 'normal' : 'pre-line' }}
         >
-          {!isObjStatus ? (dbStatus || '') : null}
+          {isStructuredStatus ? (
+            <>
+              {dbStatus.items.map((row, idx) => (
+                <div key={idx}>
+                  {row.ok ? '✅' : '❌'} {row.label}{'　'}{row.ok ? '正常' : '失败'}{'　'}{row.ms}ms{row.err ? `　${row.err}` : ''}
+                </div>
+              ))}
+              {(dbStatus.summaryLines || []).map((line, idx) => (
+                <div key={`sum-${idx}`} style={{ marginTop: idx === 0 ? '4px' : '2px', fontWeight: idx === 0 ? 600 : 400 }}>
+                  {line}
+                </div>
+              ))}
+            </>
+          ) : (
+            dbStatus || ''
+          )}
         </div>
 
         <div id="dbCands" style={{ display: searchCandidates.length > 0 ? 'flex' : 'none', gap: '6px', flexWrap: 'wrap', marginTop: '8px' }}>

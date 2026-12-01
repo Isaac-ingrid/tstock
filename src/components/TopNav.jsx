@@ -1,12 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { money } from '../services/utils.js';
 import { NAV_ROUTES } from '../data/site.js';
-import { syncRemoteTradeCalendar } from '../services/calendar.js';
+import { syncRemoteTradeCalendar, getCNClock, isAShareTradeDay } from '../services/calendar.js';
 import { evaluateTopNavClockBadge } from '../services/risk.js';
 import DirectMoneyInput from './DirectMoneyInput.jsx';
 import Icon from './Icons.jsx';
 
-const MOBILE_PRIMARY_TABS = ['/trade', '/board', '/ignition', '/diagnosis', '/ledger'];
+const MOBILE_PRIMARY_TABS = ['/trade', '/board', '/diagnosis', '/ledger'];
+const MOBILE_TAIL_WINDOW_TABS = ['/trade', '/board', '/tail', '/ledger'];
 
 export default function TopNav({
   activeTab,
@@ -42,6 +43,8 @@ export default function TopNav({
   onOpenAccountModal = null,
   theme = 'dark',
   onToggleTheme = null,
+  onOpenQuickSearch = null,
+  onOpenBrokerImport = null,
 }) {
   const moreRef = useRef(null);
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
@@ -97,7 +100,10 @@ export default function TopNav({
     ? 'is-eod-due'
     : '';
 
-  const mobileTabs = MOBILE_PRIMARY_TABS.map((p) => NAV_ROUTES.find((r) => r.path === p)).filter(Boolean);
+  const nowCn = getCNClock(new Date());
+  const isMobileTailWindow = isAShareTradeDay(new Date()) && nowCn.mins >= 860 && nowCn.mins <= 905;
+  const activeMobilePaths = isMobileTailWindow ? MOBILE_TAIL_WINDOW_TABS : MOBILE_PRIMARY_TABS;
+  const mobileTabs = activeMobilePaths.map((p) => NAV_ROUTES.find((r) => r.path === p)).filter(Boolean);
 
   return (
     <>
@@ -210,6 +216,17 @@ export default function TopNav({
           </button>
 
           <div className="tb-actions">
+            {onOpenQuickSearch && (
+              <button
+                type="button"
+                className="tb-icon-btn"
+                onClick={onOpenQuickSearch}
+                title="全局键盘精灵搜股与快捷跳转 (Ctrl+K)"
+                aria-label="快捷搜股"
+              >
+                <span style={{ fontSize: '12px', fontWeight: 700 }}>🔎 Ctrl+K</span>
+              </button>
+            )}
             {onToggleTheme && (
               <button
                 type="button"
@@ -336,6 +353,19 @@ export default function TopNav({
                   <Icon name="copy" size={14} />
                   <span>复制今日作战计划</span>
                 </button>
+                {onOpenBrokerImport && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      closeMore();
+                      onOpenBrokerImport('positions');
+                    }}
+                  >
+                    <Icon name="upload" size={14} />
+                    <span>券商持仓/交割单导入</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"

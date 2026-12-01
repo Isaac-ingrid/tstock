@@ -118,25 +118,46 @@ for item in CLAN_REGISTRY:
     item["_regex"] = re.compile(item["pattern"])
 
 
-def _load_latest_market_snapshot() -> List[Dict[str, Any]]:
-    """寻找并加载全市场最新快照行情（优先 选股引擎/out/tail-snapshot-*.json，降级 data/latest.json）"""
+_MIN_FULL_SNAPSHOT_ROWS = 4000
+
+
+def _load_latest_market_snapshot_meta() -> Dict[str, Any]:
+    """寻找并加载全市场最新完整快照（要求 >=4000 只；若缺失仅作为残缺样本透明标注）。"""
     snapshot_files = sorted(
         [f for f in os.listdir(OUT_DIR) if f.startswith("tail-snapshot-") and f.endswith(".json")],
         reverse=True,
     ) if OUT_DIR.exists() else []
 
-    if snapshot_files:
-        latest_file = OUT_DIR / snapshot_files[0]
+    partial_fallback: Optional[Dict[str, Any]] = None
+    for fname in snapshot_files:
+        fpath = OUT_DIR / fname
         try:
-            with open(latest_file, "r", encoding="utf-8") as f:
+            with open(fpath, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                rows = data.get("rows", [])
-                if rows:
-                    return rows
+            rows = data.get("rows", [])
+            if not isinstance(rows, list) or not rows:
+                continue
+            if len(rows) >= _MIN_FULL_SNAPSHOT_ROWS:
+                return {
+                    "rows": rows,
+                    "snapshotComplete": True,
+                    "snapshotSource": fname,
+                    "snapshotWarning": "",
+                }
+            if partial_fallback is None or len(rows) > len(partial_fallback["rows"]):
+                partial_fallback = {
+                    "rows": rows,
+                    "snapshotComplete": False,
+                    "snapshotSource": fname,
+                    "snapshotWarning": f"当前快照仅含 {len(rows)} 只标的（不足全市场 {_MIN_FULL_SNAPSHOT_ROWS} 只），红盘率与同字辈统计存在样本偏差，仅供参考",
+                }
         except Exception:
-            pass
+            continue
 
-    # 降级从 data/latest.json 提取 candidates, tail 等
+    if partial_fallback is not None:
+        return partial_fallback
+
+    # 降级从 data/latest.json 提取 candidates, tail 等（明确标记为非全市场残缺样本）
     latest_json_path = DATA_DIR / "latest.json"
     if latest_json_path.exists():
         try:
@@ -157,16 +178,33 @@ def _load_latest_market_snapshot() -> List[Dict[str, Any]]:
                                 "amount": float(item.get("amount") or 0),
                                 "volRatio": float(item.get("volRatio") or 1.0),
                             }
-                return list(merged.values())
+                rows = list(merged.values())
+                return {
+                    "rows": rows,
+                    "snapshotComplete": len(rows) >= _MIN_FULL_SNAPSHOT_ROWS,
+                    "snapshotSource": "data/latest.json",
+                    "snapshotWarning": f"未检测到全市场完整快照，当前仅基于精选池 {len(rows)} 只标的降级统计，不代表全市场字辈共振",
+                }
         except Exception:
             pass
 
-    return []
+    return {
+        "rows": [],
+        "snapshotComplete": False,
+        "snapshotSource": "",
+        "snapshotWarning": "未找到市场快照数据",
+    }
+
+
+def _load_latest_market_snapshot() -> List[Dict[str, Any]]:
+    """兼容旧调用：返回最新市场快照行列表。"""
+    return _load_latest_market_snapshot_meta()["rows"]
 
 
 def get_meme_radar_overview() -> Dict[str, Any]:
-    """生成全市场玄学字辈共振全景榜单"""
-    rows = _load_latest_market_snapshot()
+    """生成全市场情绪模因与字辈热度观察榜单（仅供情绪监控，不构成后排低吸建议）"""
+    meta = _load_latest_market_snapshot_meta()
+    rows = meta["rows"]
     total_market_stocks = len(rows)
 
     clan_stats: List[Dict[str, Any]] = []
@@ -230,9 +268,9 @@ def get_meme_radar_overview() -> Dict[str, Any]:
             status_tag = "LONE_LEADER"
             status_desc = f"带头大哥强势，但族内小弟跟风一般（红盘率仅{up_ratio}%），谨防小弟跟不上导致龙头分歧！"
         elif avg_chg > -1.0 and up_ratio >= 30.0:
-            status = "🌱 蓄势待发"
+            status = "👀 情绪温和观察"
             status_tag = "WARM"
-            status_desc = f"族内红盘率稳定在 {up_ratio}%，平均跌幅收窄，具备底部补涨轮动潜力。"
+            status_desc = f"族内红盘率 {up_ratio}%，均值波动收窄（仅供市场情绪温度观察，非低吸买入信号）。"
         else:
             status = "❄️ 冰点分歧"
             status_tag = "COLD"
@@ -283,6 +321,9 @@ def get_meme_radar_overview() -> Dict[str, Any]:
     return {
         "ok": True,
         "marketTotalStocks": total_market_stocks,
+        "snapshotComplete": meta["snapshotComplete"],
+        "snapshotSource": meta["snapshotSource"],
+        "snapshotWarning": meta["snapshotWarning"],
         "clansCount": len(clan_stats),
         "clans": clan_stats,
         "topClan": clan_stats[0] if clan_stats else None,
@@ -362,12 +403,12 @@ def diagnose_stock_meme(query: str) -> Dict[str, Any]:
             verdict_sop = f"【{target_name}】今日大幅脉冲，但同宗【{primary_clan['clanName']}】无其他兄弟跟风（仅{primary_clan['risingBrothers']}只红盘），属于典型的七哥所说的‘孤狼共振’！主力单兵突进自拉自唱，次日冲高回落熄火概率极高，切忌追高，持有者宜见好就收分批冲高做T减仓！"
         elif primary_clan["isLeader"] and target_chg >= 9.8:
             verdict_type = "FLAGSHIP_LEADER"
-            verdict_title = f"👑 宗族空间盘眼 / {primary_clan['clanName']}带头大哥"
-            verdict_sop = f"【{target_name}】今日强势封板，成功扛起【{primary_clan['clanName']}】领头大旗！只要该股明日不出现无量跌停或大幅开板，整个【{primary_clan['clanName']}】的低位蓄势小弟都将拥有溢价轮动补涨预期。"
+            verdict_title = f"👑 情绪高标观察 / {primary_clan['clanName']}领涨样本"
+            verdict_sop = f"【{target_name}】今日强势封板，成为【{primary_clan['clanName']}】的情绪风向标。仅建议将其作为短线情绪强弱锚点观察，切勿据此盲目低吸无基本面/非主线逻辑的同字辈后排跟风股。"
         elif primary_clan["limitUpBrothers"] >= 1 and target_chg < 5.0 and target_chg >= -2.0:
-            verdict_type = "AMBUSH_OPPORTUNITY"
-            verdict_title = f"🌱 宗族共振支撑 · 低位补涨蓄势标的"
-            verdict_sop = f"【{target_name}】所属的【{primary_clan['clanName']}】已有大哥【{primary_clan['leader']['name']}】涨停打开空间，而该股目前涨幅仅 {target_chg:+.2f}%，处在安全防守区，兼具宗族共振溢价与盈亏比安全垫，适合依托五日线低吸潜伏或日内做T！"
+            verdict_type = "FOLLOWER_OBSERVE"
+            verdict_title = f"👀 同字辈后排观察（严禁盲目低吸补涨）"
+            verdict_sop = f"【{target_name}】虽与涨停股【{primary_clan['leader']['name']}】同属【{primary_clan['clanName']}】，但仅凭名称字辈相似买入后排缺乏统计胜率优势且极易在龙头分歧时率先补跌。请严格回到主线行业逻辑、量价结构与止损纪律，切勿以字辈名义低吸潜伏。"
         else:
             verdict_type = "NORMAL_CLAN"
             verdict_title = f"🏷️ 归属【{primary_clan['clanName']}】宗族体系"

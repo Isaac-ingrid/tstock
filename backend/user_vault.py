@@ -18,6 +18,7 @@ import re
 import shutil
 import threading
 import time
+from .storage import atomic_write_json as _storage_atomic_write_json, resolve_data_dir
 from typing import Any, Dict, List, Optional
 
 _VAULT_LOCK = threading.Lock()
@@ -29,9 +30,7 @@ DEFAULT_DEMO_CODES = {"605128", "002050", "002384", "300308"}
 
 
 def _default_data_dir() -> str:
-    backend_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(backend_dir)
-    return os.path.join(project_root, "data")
+    return resolve_data_dir()
 
 
 def _normalize_username(username: Optional[str]) -> Optional[str]:
@@ -111,11 +110,7 @@ def _compute_vault_summary(vault: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp_path = f"{path}.{os.getpid()}.{int(time.time() * 1000)}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
+    _storage_atomic_write_json(path, payload, indent=2)
 
 
 def _prune_old_backups(backup_dir: str, keep: int = MAX_DAILY_BACKUPS) -> List[str]:
@@ -310,23 +305,41 @@ def load_user_vault(
         }
 
 
+MAX_VAULT_POOL = 300
+MAX_VAULT_LOGS = 5000
+MAX_VAULT_SNAPSHOTS = 1500
+MAX_VAULT_BYTES = 2 * 1024 * 1024  # 2MB 单次金库保存体积上限
+
+
 def save_user_vault(
     payload: Dict[str, Any],
     force: bool = False,
     data_dir: Optional[str] = None,
     username: Optional[str] = None,
+    expected_revision: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """原子双写指定账号（或单机默认）的用户金库至磁盘，并自动生成按日归档备份"""
+    """原子双写指定账号（或单机默认）的用户金库至磁盘，支持 revision 乐观锁与当日首份不可覆写备份"""
     u = _normalize_username(username)
     vault_file, backup_dir = _vault_paths(data_dir=data_dir, username=u)
 
     raw_pool = payload.get("pool") if isinstance(payload.get("pool"), list) else []
+    if len(raw_pool) > MAX_VAULT_POOL:
+        raise ValueError(f"自选/持仓标的数超过上限 ({MAX_VAULT_POOL})")
     slim_pool = [item for item in (_slim_stock_item(x) for x in raw_pool) if item is not None]
     logs = payload.get("logs") if isinstance(payload.get("logs"), list) else []
+    if len(logs) > MAX_VAULT_LOGS:
+        raise ValueError(f"交易台账条数超过上限 ({MAX_VAULT_LOGS})")
     tail_actives = payload.get("tailActives") if isinstance(payload.get("tailActives"), list) else []
     snapshots = payload.get("snapshots") if isinstance(payload.get("snapshots"), list) else []
+    if len(snapshots) > MAX_VAULT_SNAPSHOTS:
+        raise ValueError(f"净值快照条数超过上限 ({MAX_VAULT_SNAPSHOTS})")
     eod_archives = payload.get("eodArchives") if isinstance(payload.get("eodArchives"), list) else []
     pos_rules = payload.get("posRules") if isinstance(payload.get("posRules"), dict) else {}
+    if expected_revision is None and payload.get("expectedRevision") is not None:
+        try:
+            expected_revision = int(payload.get("expectedRevision"))
+        except (TypeError, ValueError):
+            expected_revision = None
 
     initial_capital = max(0.0, round(float(payload.get("initialCapital") or 100000.0), 2))
     available_cash = max(0.0, round(float(payload.get("availableCash") or 0.0), 2))
@@ -351,30 +364,56 @@ def save_user_vault(
     }
     next_summary = _compute_vault_summary(next_vault)
 
+    serialized_size = len(json.dumps(next_vault, ensure_ascii=False).encode("utf-8"))
+    if serialized_size > MAX_VAULT_BYTES:
+        raise ValueError("金库数据体积超过 2MB 上限，请清理冗余历史归档后重试")
+
     with _VAULT_LOCK:
-        if os.path.isfile(vault_file) and not force:
+        existing_rev = 0
+        existing: Optional[Dict[str, Any]] = None
+        if os.path.isfile(vault_file):
             try:
                 with open(vault_file, "r", encoding="utf-8") as f:
                     existing = json.load(f)
-                existing_summary = _compute_vault_summary(existing)
-                # 防误清空保护：若磁盘已有实盘流水或非默认快照，而新请求处于空白/初始默认态，则拒绝静默覆盖
-                if (
-                    existing_summary["logCount"] > 0 or existing_summary["snapshotCount"] > 0
-                ) and next_summary["isDefaultLike"]:
-                    return {
-                        "ok": False,
-                        "guarded": True,
-                        "username": u,
-                        "reason": "检测到云端独立金库含有历史实盘台账/快照，已自动拦截空白浏览器状态的覆盖写入",
-                        "existingSummary": existing_summary,
-                        "vault": existing,
-                    }
+                if isinstance(existing, dict):
+                    existing_rev = int(existing.get("revision") or 1)
             except Exception:
-                pass
+                existing = None
 
+        if existing is not None and not force:
+            if expected_revision is not None and expected_revision < existing_rev:
+                return {
+                    "ok": False,
+                    "guarded": True,
+                    "conflict": True,
+                    "username": u,
+                    "revision": existing_rev,
+                    "reason": f"检测到另一设备已更新云金库（云端版本 v{existing_rev} > 本地 v{expected_revision}），已拦截覆盖写入",
+                    "existingSummary": _compute_vault_summary(existing),
+                    "vault": existing,
+                }
+            existing_summary = _compute_vault_summary(existing)
+            if (
+                existing_summary["logCount"] > 0 or existing_summary["snapshotCount"] > 0
+            ) and next_summary["isDefaultLike"]:
+                return {
+                    "ok": False,
+                    "guarded": True,
+                    "username": u,
+                    "revision": existing_rev,
+                    "reason": "检测到云端独立金库含有历史实盘台账/快照，已自动拦截空白浏览器状态的覆盖写入",
+                    "existingSummary": existing_summary,
+                    "vault": existing,
+                }
+
+        next_rev = existing_rev + 1
+        next_vault["revision"] = next_rev
         _atomic_write_json(vault_file, next_vault)
 
         today_tag = now_dt.strftime("%Y-%m-%d")
+        open_backup = os.path.join(backup_dir, f"vault_{today_tag}_open.json")
+        if not os.path.isfile(open_backup):
+            _atomic_write_json(open_backup, existing if isinstance(existing, dict) else next_vault)
         daily_backup = os.path.join(backup_dir, f"vault_{today_tag}.json")
         _atomic_write_json(daily_backup, next_vault)
         backups = _prune_old_backups(backup_dir, keep=MAX_DAILY_BACKUPS)
@@ -382,7 +421,9 @@ def save_user_vault(
     return {
         "ok": True,
         "guarded": False,
+        "conflict": False,
         "username": u,
+        "revision": next_rev,
         "updatedAt": now_str,
         "updatedTs": now_ts,
         "summary": next_summary,

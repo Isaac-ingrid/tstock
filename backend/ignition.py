@@ -27,6 +27,7 @@ from .market_data import (
     to_tcode as _to_tcode,
 )
 from .patterns import analyze_kline_patterns
+from .storage import atomic_write_json, get_async_file_lock
 from .strong_herd import (
     NOISE_CONCEPT_KEYWORDS,
     _shift_date_str,
@@ -40,7 +41,7 @@ ZT_HISTORY_CACHE_FILE = DATA_DIR / "zt_pool_history_cache.json"
 BOARD_LIST_CACHE_FILE = DATA_DIR / "board_list_cache.json"
 STRATEGY_LEDGER_FILE = DATA_DIR / "strategy_ledger.json"
 
-_LEDGER_FILE_LOCK = asyncio.Lock()
+_LEDGER_FILE_LOCK = get_async_file_lock(STRATEGY_LEDGER_FILE)
 _ZT_HISTORY_LOCK = asyncio.Lock()
 _INFLIGHT_SCANS_LOCK = asyncio.Lock()
 _INFLIGHT_SCANS: Dict[str, asyncio.Task] = {}
@@ -169,11 +170,7 @@ def _save_latest_sync(payload: dict) -> None:
     if b_count == 0 and d_count == 0 and seed_cnt == 0:
         # 仅当三方接口全部受阻（连种子池都未扫出）时保护旧快照；若天时严选正常筛至 0 只则如实落盘
         return
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_path = IGNITION_CACHE_FILE.with_suffix(".json.tmp")
-    with tmp_path.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, IGNITION_CACHE_FILE)
+    atomic_write_json(IGNITION_CACHE_FILE, payload, indent=2)
 
 
 def load_saved_ignition() -> Optional[dict]:
@@ -209,7 +206,8 @@ async def _fetch_em_klines(
     )
 
 
-_SAFE_NOTICE_DEFAULT = {"riskLevel": "安全", "redFlags": [], "yellowAlerts": []}
+_SAFE_NOTICE_DEFAULT = {"riskLevel": "安全", "redFlags": [], "yellowAlerts": [], "noticeUnchecked": False}
+_UNCHECKED_NOTICE_DEFAULT = {"riskLevel": "未核验", "redFlags": [], "yellowAlerts": [], "noticeUnchecked": True}
 
 
 async def _fetch_stock_notice_risk(
@@ -224,7 +222,7 @@ async def _fetch_stock_notice_risk(
         return cached
 
     if is_em_api_open() or time.monotonic() < _NOTICE_COOLDOWN_UNTIL:
-        return dict(_SAFE_NOTICE_DEFAULT)
+        return dict(_UNCHECKED_NOTICE_DEFAULT)
 
     url = f"https://np-anotice-stock.eastmoney.com/api/security/ann?sr=-1&page_size=25&page_index=1&ann_type=A&stock_list={code}"
     red_flags: List[dict] = []
@@ -232,7 +230,7 @@ async def _fetch_stock_notice_risk(
     ok_resp = False
     async with sem:
         if is_em_api_open() or time.monotonic() < _NOTICE_COOLDOWN_UNTIL:
-            return dict(_SAFE_NOTICE_DEFAULT)
+            return dict(_UNCHECKED_NOTICE_DEFAULT)
         r = await em_safe_get(
             client,
             url,
@@ -269,14 +267,16 @@ async def _fetch_stock_notice_risk(
         if _NOTICE_FAIL_COUNT >= 2:
             _NOTICE_COOLDOWN_UNTIL = time.monotonic() + 180.0
 
+    if not ok_resp:
+        return dict(_UNCHECKED_NOTICE_DEFAULT)
     risk_level = "高风险" if red_flags else ("留意" if yellow_alerts else "安全")
     res = {
         "riskLevel": risk_level,
         "redFlags": red_flags[:3],
         "yellowAlerts": yellow_alerts[:3],
+        "noticeUnchecked": False,
     }
-    if ok_resp:
-        await _NOTICE_CACHE.set(code, res, ttl=NOTICE_TTL)
+    await _NOTICE_CACHE.set(code, res, ttl=NOTICE_TTL)
     return res
 
 
@@ -297,7 +297,7 @@ async def _batch_notice_fast(
             miss_indices.append(idx)
 
     if not miss_indices or is_em_api_open() or time.monotonic() < _NOTICE_COOLDOWN_UNTIL:
-        return [x if x is not None else dict(_SAFE_NOTICE_DEFAULT) for x in out]
+        return [x if x is not None else dict(_UNCHECKED_NOTICE_DEFAULT) for x in out]
 
     live_targets = miss_indices[:max_live]
     sem_n = asyncio.Semaphore(12)
@@ -313,7 +313,7 @@ async def _batch_notice_fast(
                     out[i] = val
             except Exception:
                 pass
-    return [x if x is not None else dict(_SAFE_NOTICE_DEFAULT) for x in out]
+    return [x if x is not None else dict(_UNCHECKED_NOTICE_DEFAULT) for x in out]
 
 
 def _sma(vals: List[float], period: int) -> Optional[float]:
@@ -560,7 +560,11 @@ def _extract_weekly_monthly_features(
     if m_ok:
         cur_ym = monthly_bars[-1]["date"][:7]
         cur_m_trading_days = max(1, sum(1 for b in daily_bars if b["date"][:7] == cur_ym))
-        cur_m_scaled_vol = monthly_bars[-1]["vol"] * max(1.0, 21.0 / min(21, cur_m_trading_days))
+        if cur_m_trading_days < 5 and len(daily_bars) >= 21:
+            # 月初前 4 个交易日禁止 21/1 线性外推失真，改用近 21 交易日滚动成交量
+            cur_m_scaled_vol = sum(float(b.get("vol") or 0.0) for b in daily_bars[-21:])
+        else:
+            cur_m_scaled_vol = monthly_bars[-1]["vol"] * max(1.0, 21.0 / min(21, cur_m_trading_days))
         prev_full_m_vol = monthly_bars[-2]["vol"]
         recent_m_peak = max(cur_m_scaled_vol, prev_full_m_vol)
 
@@ -968,8 +972,13 @@ def evaluate_ignition_six_dims(
     peak_px = float(cyq.get("peakPrice") or px)
 
     star_trend = 1.0 if (d6_pass is True and weekly_up and not has_bearish_kline) else (0.5 if (d6_pass is True and (weekly_up or ma_spread_pct <= 8.0) and not has_bearish_kline) else 0.0)
-    risk_lv = str(notice.get("riskLevel") or "安全")
-    star_value = 0.0 if (risk_lv == "高风险" or "ST" in str(name).upper()) else (0.5 if risk_lv == "留意" else 1.0)
+    risk_lv = str(notice.get("riskLevel") or ("未核验" if notice.get("noticeUnchecked") else "安全"))
+    if risk_lv == "高风险" or "ST" in str(name).upper():
+        star_value = 0.0
+    elif risk_lv in ("留意", "未核验"):
+        star_value = 0.5
+    else:
+        star_value = 1.0
     star_space = 1.0 if (not wm["monthHighWarn"] and month_pos_pct < 78.0 and (profit_ratio >= 40.0 or px >= peak_px * 0.95)) else (0.5 if not wm["monthHighWarn"] else 0.0)
     star_vol_price = 1.0 if (has_zt and d1_pass is True and vol_shrink_ratio <= IGNITION_RULES["vol_shrink_ready"] and wm["monthVolOk"]) else (0.5 if (has_zt and vol_shrink_ratio <= IGNITION_RULES["vol_shrink_max"]) else 0.0)
     star_chips = 1.0 if (conc90 <= 16.0 or (conc90 <= 22.0 and ma_spread_pct <= IGNITION_RULES["ma_spread_tight"])) else (0.5 if conc90 <= 27.0 else 0.0)
@@ -986,7 +995,7 @@ def evaluate_ignition_six_dims(
 
     dragon_dims = [
         {"key": "trend", "label": "趋势上行", "star": star_trend, "desc": f"{weekly_desc} · 防守线 ¥{support_floor}"},
-        {"key": "value", "label": "价值排雷", "star": star_value, "desc": f"近35日公告排雷：{risk_lv}"},
+        {"key": "value", "label": "价值排雷", "star": star_value, "desc": ("近35日公告排雷：未核验(超时/限流，入场前请人工核对)" if risk_lv == "未核验" else f"近35日公告排雷：{risk_lv}")},
         {"key": "space", "label": "上行空间", "star": star_space, "desc": f"15月分位 {month_pos_pct:.0f}% · 获利盘 {profit_ratio:.0f}%"},
         {"key": "volPrice", "label": "量价试盘", "star": star_vol_price, "desc": f"板后缩至 {vol_shrink_pct:.0f}% · 月量 {month_vol_ratio}x"},
         {"key": "chips", "label": "筹码控盘", "star": star_chips, "desc": f"90%集中度 {conc90:.1f}% · 主峰 ¥{peak_px:.2f}"},
@@ -1050,10 +1059,7 @@ def _persist_zt_history_sync() -> None:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         keys = sorted(_ZT_HISTORY_MEM.keys(), reverse=True)[:45]
         slim = {k: _ZT_HISTORY_MEM[k] for k in keys}
-        tmp_path = ZT_HISTORY_CACHE_FILE.with_suffix(".json.tmp")
-        with tmp_path.open("w", encoding="utf-8") as f:
-            json.dump(slim, f, ensure_ascii=False, separators=(",", ":"))
-        os.replace(tmp_path, ZT_HISTORY_CACHE_FILE)
+        atomic_write_json(ZT_HISTORY_CACHE_FILE, slim, separators=(",", ":"))
     except Exception:
         pass
 
@@ -1386,8 +1392,12 @@ async def scan_breakout_ignition(
             qualified[idx][k_copy] = unified[k_copy]
 
     for tail_item in qualified[len(notice_list):]:
-        tail_item.setdefault("dragonStars", 3.5)
-        tail_item.setdefault("dragonLabel", "3.5星观察")
+        tail_item.setdefault("riskLevel", "未核验")
+        tail_item.setdefault("redFlags", [])
+        tail_item.setdefault("yellowAlerts", [])
+        tail_item.setdefault("noticeUnchecked", True)
+        tail_item.setdefault("dragonStars", 2.5)
+        tail_item.setdefault("dragonLabel", "未深评(仅初筛)")
         tail_item.setdefault("dragonDims", [])
         tail_item.setdefault("isMainTheme", False)
         tail_item.setdefault("mainThemeName", "")
@@ -1728,10 +1738,7 @@ async def _fetch_all_boards(client: httpx.AsyncClient) -> List[dict]:
         await _BOARD_LIST_CACHE.set("all", out, ttl=BOARD_LIST_TTL)
         try:
             DATA_DIR.mkdir(parents=True, exist_ok=True)
-            tmp_b = BOARD_LIST_CACHE_FILE.with_suffix(".json.tmp")
-            with tmp_b.open("w", encoding="utf-8") as f:
-                json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
-            os.replace(tmp_b, BOARD_LIST_CACHE_FILE)
+            atomic_write_json(BOARD_LIST_CACHE_FILE, out, separators=(",", ":"))
         except Exception:
             pass
         return out
@@ -2290,11 +2297,7 @@ async def mutate_ignition_tracking(
 
         ledger_state["signals"] = signals_map
         ledger_state["updatedAt"] = cn_now_str()
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        tmp_path = STRATEGY_LEDGER_FILE.with_suffix(".json.tmp")
-        with tmp_path.open("w", encoding="utf-8") as f:
-            json.dump(ledger_state, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, STRATEGY_LEDGER_FILE)
+        atomic_write_json(STRATEGY_LEDGER_FILE, ledger_state, indent=2)
 
     active_codes = sorted({
         str(v.get("code") or "").zfill(6)
@@ -2390,11 +2393,7 @@ async def get_ignition_tracking_pool(
                 try:
                     ledger_state["signals"] = signals_map
                     ledger_state["updatedAt"] = cn_now_str()
-                    DATA_DIR.mkdir(parents=True, exist_ok=True)
-                    tmp_path = STRATEGY_LEDGER_FILE.with_suffix(".json.tmp")
-                    with tmp_path.open("w", encoding="utf-8") as f:
-                        json.dump(ledger_state, f, ensure_ascii=False, indent=2)
-                    os.replace(tmp_path, STRATEGY_LEDGER_FILE)
+                    atomic_write_json(STRATEGY_LEDGER_FILE, ledger_state, indent=2)
                 except Exception:
                     pass
 

@@ -44,18 +44,37 @@ async function main() {
       return;
     }
 
-    // 2b. 同步通知策略战绩账本记录当日尾盘黑马样本（若后端在线）
-    try {
-      const apiBase = process.env.STOCK_API_BASE || 'http://127.0.0.1:18765';
-      const snapRes = await fetch(`${apiBase}/api/stock/strategy_snapshot`, {
-        method: 'POST',
-        signal: AbortSignal.timeout(8000),
-      });
-      if (snapRes.ok) {
-        const sj = await snapRes.json();
-        log(`✓ 尾盘黑马信号已入账策略战绩池 (当前共 ${sj.totalSignals || 0} 条)`);
+    // 2b. 同步通知策略战绩账本记录当日尾盘黑马样本（优先环境变量，其次探测线上 8000 / 本地 18765）
+    {
+      const candidates = process.env.STOCK_API_BASE
+        ? [process.env.STOCK_API_BASE.replace(/\/$/, '')]
+        : ['http://127.0.0.1:8000', 'http://127.0.0.1:18765'];
+      const cronToken = (process.env.TSTOCK_INTERNAL_CRON_TOKEN || '').trim();
+      const reqHeaders = cronToken ? { 'X-Internal-Cron-Token': cronToken } : {};
+      let synced = false;
+      let lastErr = '';
+      for (const apiBase of candidates) {
+        try {
+          const snapRes = await fetch(`${apiBase}/api/stock/strategy_snapshot`, {
+            method: 'POST',
+            headers: reqHeaders,
+            signal: AbortSignal.timeout(8000),
+          });
+          if (snapRes.ok) {
+            const sj = await snapRes.json();
+            log(`✓ 尾盘黑马信号已入账策略战绩池 [${apiBase}] (当前共 ${sj.totalSignals || 0} 条)`);
+            synced = true;
+            break;
+          }
+          lastErr = `${apiBase} HTTP ${snapRes.status}`;
+        } catch (err) {
+          lastErr = `${apiBase} ${err?.message || err}`;
+        }
       }
-    } catch (_) {}
+      if (!synced) {
+        log(`⚠️ 尾盘策略战绩回调未成功 (${lastErr || '后端未响应'})，请核对 STOCK_API_BASE 与 TSTOCK_INTERNAL_CRON_TOKEN。`);
+      }
+    }
 
     // 3. 读取今日产物并生成汇报简报
     const tailFile = path.join(ENGINE_DIR, 'out', `tail-${today}.json`);

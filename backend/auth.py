@@ -22,6 +22,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from backend.storage import resolve_data_dir
 from backend.user_vault import (
     archive_deleted_user_vault,
     get_legacy_vault_info,
@@ -50,9 +51,7 @@ LOCKOUT_SECONDS = 60
 
 
 def _default_data_dir() -> str:
-    backend_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(backend_dir)
-    return os.path.join(project_root, "data")
+    return resolve_data_dir()
 
 
 def _auth_paths(data_dir: Optional[str] = None) -> Tuple[str, str]:
@@ -107,7 +106,7 @@ def _get_or_create_secret(data_dir: Optional[str] = None) -> bytes:
 
 def _load_db_unlocked(data_dir: Optional[str] = None) -> Dict[str, Any]:
     users_path, _ = _auth_paths(data_dir)
-    default_settings = {"allowOpenRegister": True}
+    default_settings = {"allowOpenRegister": False}
     if not os.path.isfile(users_path):
         return {"version": 1, "users": {}, "invites": [], "settings": dict(default_settings)}
     try:
@@ -123,7 +122,7 @@ def _load_db_unlocked(data_dir: Optional[str] = None) -> Dict[str, Any]:
         if not isinstance(data.get("settings"), dict):
             data["settings"] = dict(default_settings)
         elif "allowOpenRegister" not in data["settings"]:
-            data["settings"]["allowOpenRegister"] = True
+            data["settings"]["allowOpenRegister"] = False
         return data
     except Exception:
         return {"version": 1, "users": {}, "invites": [], "settings": dict(default_settings)}
@@ -304,7 +303,7 @@ def is_setup_needed(data_dir: Optional[str] = None) -> bool:
 def get_auth_settings(data_dir: Optional[str] = None) -> Dict[str, Any]:
     with _AUTH_LOCK:
         db = _load_db_unlocked(data_dir)
-        allow_open = bool(db.get("settings", {}).get("allowOpenRegister", True))
+        allow_open = bool(db.get("settings", {}).get("allowOpenRegister", False))
     env_flag = os.getenv("TSTOCK_ALLOW_OPEN_REGISTER", "").strip().lower()
     if env_flag in ("0", "false", "no"):
         allow_open = False
@@ -446,7 +445,7 @@ def setup_initial_owner(
             "createdAt": now_s,
             "revoked": False,
         }
-        db.setdefault("settings", {})["allowOpenRegister"] = True
+        db.setdefault("settings", {})["allowOpenRegister"] = False
         db["users"][u] = owner_rec
         db["invites"].append(default_invite)
         _save_db_unlocked(db, data_dir)
@@ -457,7 +456,7 @@ def setup_initial_owner(
         "ok": True,
         "token": token,
         "user": _public_user(owner_rec),
-        "allowOpenRegister": True,
+        "allowOpenRegister": False,
         "migratedVault": migration,
         "defaultInviteCode": default_invite["code"],
     }
@@ -626,6 +625,19 @@ def change_user_password(
         pub = _public_user(user)
 
     return {"ok": True, "token": tok, "user": pub}
+
+
+def revoke_user_sessions(username: str, data_dir: Optional[str] = None) -> bool:
+    """递增账号 tokenVersion，立即吊销该账号所有已签发的旧会话令牌"""
+    u = normalize_username(username)
+    with _AUTH_LOCK:
+        db = _load_db_unlocked(data_dir)
+        user = db["users"].get(u)
+        if not user:
+            return False
+        user["tokenVersion"] = int(user.get("tokenVersion") or 1) + 1
+        _save_db_unlocked(db, data_dir)
+        return True
 
 
 # ==================== 主理人专属：邀请码与成员管理 ====================

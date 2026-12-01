@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
+import math
 import os
 import statistics
 import time
@@ -12,6 +13,8 @@ import httpx
 
 from .ignition import get_ignition_pool, load_saved_ignition
 from .limitup import get_limitup_pool
+from .market_data import BoundedTTLCache, fetch_em_klines
+from .storage import atomic_write_json, get_async_file_lock
 from .trade_calendar import cn_now_str, cn_today_iso, get_market_calendar_snapshot, is_trade_day
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -22,9 +25,9 @@ STRATEGY_LEDGER_FILE = os.path.join(DATA_DIR, "strategy_ledger.json")
 STRATEGY_BASELINE_DATE = "2026-11-10"
 ROUND_TRIP_FEE = 0.00102  # 买入佣万2.5+过户万0.1 + 卖出佣万2.5+印花税千0.5+过户万0.1 ≈ 0.102%
 
-_LEDGER_LOCK = asyncio.Lock()
+_LEDGER_LOCK = get_async_file_lock(STRATEGY_LEDGER_FILE)
 _PERF_CACHE: Dict[str, Tuple[float, dict]] = {}
-_KLINE_MEM_CACHE: Dict[str, Tuple[float, List[dict]]] = {}
+_KLINE_MEM_CACHE: BoundedTTLCache[str, List[dict]] = BoundedTTLCache(maxsize=1024, default_ttl=120.0)
 PERF_CACHE_TTL = 45.0
 KLINE_CACHE_TTL = 120.0
 
@@ -87,11 +90,7 @@ def _load_ledger_sync() -> dict:
 
 
 def _save_ledger_sync(state: dict) -> None:
-    os.makedirs(DATA_DIR, exist_ok=True)
-    tmp_path = f"{STRATEGY_LEDGER_FILE}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, STRATEGY_LEDGER_FILE)
+    atomic_write_json(STRATEGY_LEDGER_FILE, state, indent=2)
 
 
 def _read_json_safe(path: str) -> Optional[dict]:
@@ -159,7 +158,7 @@ async def _ingest_node_engine_outputs(signals: Dict[str, dict], today_iso: str) 
                 "name": str(row.get("name") or code6).replace(" ", ""),
                 "hybk": str(row.get("sector") or ""),
                 "sectorTier": str(row.get("sectorTier") or ""),
-                "isMainTheme": bool(row.get("isMainTheme") or row.get("sectorTier") in ("A", "B")),
+                "isMainTheme": bool(row.get("isMainTheme") or str(row.get("sectorTier") or "").upper() in ("HOT", "ACTIVE", "A", "B")),
                 "rs5d": round(_sf(row.get("rs5d")), 2) if row.get("rs5d") is not None else None,
                 "isResilient": row.get("isResilient"),
                 "rightSideConfirm": row.get("rightSideConfirm"),
@@ -308,6 +307,7 @@ async def _ingest_board_signals(signals: Dict[str, dict], today_iso: str, http_c
     sp_by_code = {str(x.get("code", "")).zfill(6): x for x in (lp.get("strongPool") or [])}
 
     added = 0
+    added_broken = 0
     excluded_locked = 0
     excluded_late = 0
 
@@ -356,7 +356,50 @@ async def _ingest_board_signals(signals: Dict[str, dict], today_iso: str, http_c
         if _upsert_signal(signals, rec, update_if_same_day=(sig_date == today_iso)):
             added += 1
 
-    return {"added": added, "excludedLocked": excluded_locked, "excludedLate": excluded_late, "signalDate": sig_date}
+    # 同步纳入盘中炸板池 (zbPool) 消除打板池幸存者偏差（真实记录打板失败样本）
+    for zb in lp.get("zbPool") or []:
+        code6 = _to_six(zb.get("code"))
+        if not code6.startswith(("00", "60")):
+            continue
+        zb_key = f"board:{sig_date}:{code6}"
+        if zb_key in signals:
+            continue
+        px = round(_sf(zb.get("price") or zb.get("ztPrice")), 2)
+        if px <= 0:
+            continue
+        sp = sp_by_code.get(code6) or {}
+        rec = {
+            "id": zb_key,
+            "strategy": "board",
+            "subType": "BROKEN_BOARD",
+            "signalDate": sig_date,
+            "code": code6,
+            "tcode": _to_tcode(code6),
+            "name": str(zb.get("name") or code6),
+            "hybk": str(zb.get("hybk") or "其他板块"),
+            "lbc": int(zb.get("lbc") or 1),
+            "statTag": str(zb.get("statTag") or "炸板"),
+            "fbt": str(zb.get("fbt") or "—"),
+            "sealRatio": 0.0,
+            "zbc": max(1, int(zb.get("zbc") or 1)),
+            "buyWindow": "BROKEN",
+            "buyTag": "💥 盘中炸板（失败对照）",
+            "isBrokenBoard": True,
+            "score": _sf(zb.get("score")),
+            "identityScore": sp.get("identityScore"),
+            "relayScore": sp.get("relayScore"),
+            "isMysticResonant": bool(sp.get("isMysticResonant")),
+            "mysticCluster": str(sp.get("mysticCluster") or ""),
+            "verdict": "炸板失败",
+            "env": valve,
+            "refPrice": px,
+            "buy": px,
+        }
+        if _upsert_signal(signals, rec, update_if_same_day=(sig_date == today_iso)):
+            added += 1
+            added_broken += 1
+
+    return {"added": added, "addedBroken": added_broken, "excludedLocked": excluded_locked, "excludedLate": excluded_late, "signalDate": sig_date}
 
 
 async def _ingest_ignition_signals(signals: Dict[str, dict], today_iso: str, http_client: Optional[httpx.AsyncClient] = None) -> dict:
@@ -490,63 +533,46 @@ async def snapshot_strategies(http_client: Optional[httpx.AsyncClient] = None) -
 
 
 async def _fetch_daily_bars(client: httpx.AsyncClient, code6: str, sem: asyncio.Semaphore) -> List[dict]:
-    now_ts = time.monotonic()
-    cached = _KLINE_MEM_CACHE.get(code6)
-    if cached and cached[0] > now_ts:
-        return cached[1]
+    cached = await _KLINE_MEM_CACHE.get(code6)
+    if cached:
+        return cached
 
     tcode = _to_tcode(code6)
     em_secid = _to_em_secid(code6)
-    em_url = (
-        f"https://push2his.eastmoney.com/api/qt/stock/kline/get"
-        f"?secid={em_secid}&fields1=f1,f2,f3,f4,f5,f6"
-        f"&fields2=f51,f52,f53,f54,f55,f56&klt=101&fqt=1&end=20500101&lmt=120"
-    )
     bars: List[dict] = []
     async with sem:
         try:
-            r = await client.get(em_url, headers={"Referer": "https://quote.eastmoney.com/"})
-            if r.status_code == 200 and r.text.lstrip().startswith("{"):
-                klines = (r.json().get("data") or {}).get("klines") or []
-                for row in klines:
-                    p = str(row).split(",")
-                    if len(p) >= 6:
-                        bars.append({
-                            "date": p[0][:10],
-                            "open": float(p[1]),
-                            "close": float(p[2]),
-                            "high": float(p[3]),
-                            "low": float(p[4]),
-                            "vol": float(p[5]),
-                        })
+            raw_bars = await fetch_em_klines(
+                client,
+                em_secid,
+                klt=101,
+                lmt=120,
+                tcode_fallback=tcode,
+            )
+            for row in raw_bars or []:
+                if isinstance(row, dict):
+                    bars.append({
+                        "date": str(row.get("date") or "")[:10],
+                        "open": float(row.get("open") or 0),
+                        "close": float(row.get("close") or 0),
+                        "high": float(row.get("high") or 0),
+                        "low": float(row.get("low") or 0),
+                        "vol": float(row.get("vol") or 0),
+                    })
+                elif isinstance(row, (list, tuple)) and len(row) >= 6:
+                    bars.append({
+                        "date": str(row[0])[:10],
+                        "open": float(row[1]),
+                        "close": float(row[2]),
+                        "high": float(row[3]),
+                        "low": float(row[4]),
+                        "vol": float(row[5]),
+                    })
         except Exception:
             bars = []
 
-        if not bars:
-            for host in ("web.ifzq.gtimg.cn", "ifzq.gtimg.cn"):
-                u = f"https://{host}/appstock/app/fqkline/get?param={tcode},day,,,120,qfq"
-                try:
-                    rt = await client.get(u, headers={"Referer": "https://gu.qq.com/"})
-                    if rt.status_code == 200 and rt.text.lstrip().startswith("{"):
-                        node = (rt.json().get("data") or {}).get(tcode) or {}
-                        arr = node.get("qfqday") or node.get("day") or []
-                        for row in arr:
-                            if len(row) >= 6:
-                                bars.append({
-                                    "date": str(row[0])[:10],
-                                    "open": float(row[1]),
-                                    "close": float(row[2]),
-                                    "high": float(row[3]),
-                                    "low": float(row[4]),
-                                    "vol": float(row[5]),
-                                })
-                        if bars:
-                            break
-                except Exception:
-                    continue
-
     if bars:
-        _KLINE_MEM_CACHE[code6] = (now_ts + KLINE_CACHE_TTL, bars)
+        await _KLINE_MEM_CACHE.set(code6, bars, ttl=KLINE_CACHE_TTL)
     return bars
 
 
@@ -571,8 +597,14 @@ def _find_anchor_idx(bars: List[dict], sig_date: str) -> Tuple[int, str]:
     return -1, "missing"
 
 
+T_BUCKET_WEIGHT = 0.30  # A股机动做T仓位占单票底仓权重（杜绝满仓线性叠加造成2倍杠杆虚高）
+
+
 def _sim_daily_t_short(sig: dict, hold_bars: List[dict], prev_close_init: float) -> dict:
-    """日K保守双口径正T模拟：仅看入场后最多5个交易日（T+1..T+5）逐日K路径。"""
+    """日K保守双口径正T模拟：严格遵守 A 股 T+1（建仓当日 hold_bars[0] 不可做T，自 hold_bars[1:6] 起算，且按 30% 机动仓折算增厚）。"""
+    if len(hold_bars) < 2:
+        return {"tTriggeredDays": 0, "tWinDays": 0, "tAlphaPct": 0.0, "tBucketWeight": T_BUCKET_WEIGHT}
+
     buy_anchor = _sf(sig.get("buy"), prev_close_init)
     sell1 = _sf(sig.get("sell1"), buy_anchor * 1.015)
     stop_px = _sf(sig.get("stop"), buy_anchor * 0.985)
@@ -582,15 +614,14 @@ def _sim_daily_t_short(sig: dict, hold_bars: List[dict], prev_close_init: float)
     cum_t = 0.0
     trig_cnt = 0
     win_cnt = 0
-    pc = prev_close_init
+    pc = hold_bars[0]["close"]
 
-    for day_idx, bar in enumerate(hold_bars[:5]):
+    for bar in hold_bars[1:6]:
         o, h, l, c = bar["open"], bar["high"], bar["low"], bar["close"]
         if pc <= 0 or o <= 0:
             pc = c
             continue
-        # 触发低吸正T买点：T+1 若踩入 buyHi，后续交易日若回踩昨收下方 0.4%
-        dip_target = _sf(sig.get("buyHi"), pc * 0.996) if day_idx == 0 else pc * 0.996
+        dip_target = pc * 0.996
         if l <= dip_target:
             trig_cnt += 1
             buy_t = min(o, dip_target)
@@ -606,27 +637,31 @@ def _sim_daily_t_short(sig: dict, hold_bars: List[dict], prev_close_init: float)
                 day_ret = (c / buy_t - 1.0 - ROUND_TRIP_FEE) * 100.0
                 if day_ret > 0:
                     win_cnt += 1
-            cum_t += day_ret
+            cum_t += day_ret * T_BUCKET_WEIGHT
         pc = c
 
     return {
         "tTriggeredDays": trig_cnt,
         "tWinDays": win_cnt,
         "tAlphaPct": round(cum_t, 2),
+        "tBucketWeight": T_BUCKET_WEIGHT,
     }
 
 
 def _sim_daily_t_steady(sig: dict, hold_bars: List[dict], prev_close_init: float) -> dict:
-    """稳健底仓逐日倒T保守模拟：仅当冲高后未收在全天最高附近时才记成功收敛。"""
+    """稳健底仓逐日倒T保守模拟：遵守 T+1 自 hold_bars[1:21] 起算，并按 30% 机动仓权重折算收益增厚。"""
+    if len(hold_bars) < 2:
+        return {"tTriggeredDays": 0, "tWinDays": 0, "tAlphaPct": 0.0, "tBucketWeight": T_BUCKET_WEIGHT}
+
     vol_pct = max(1.8, min(6.0, _sf(sig.get("atrPct"), _sf(sig.get("amp20"), 2.5))))
     step = max(0.011, min(0.028, (vol_pct / 100.0) * 0.48))
 
     cum_t = 0.0
     trig_cnt = 0
     win_cnt = 0
-    pc = prev_close_init
+    pc = hold_bars[0]["close"]
 
-    for bar in hold_bars[:20]:
+    for bar in hold_bars[1:21]:
         o, h, l, c = bar["open"], bar["high"], bar["low"], bar["close"]
         if pc <= 0 or h <= 0:
             pc = c
@@ -647,13 +682,14 @@ def _sim_daily_t_steady(sig: dict, hold_bars: List[dict], prev_close_init: float
                 day_ret = (sell_fill / c - 1.0 - ROUND_TRIP_FEE) * 100.0
                 if day_ret > 0:
                     win_cnt += 1
-            cum_t += day_ret
+            cum_t += day_ret * T_BUCKET_WEIGHT
         pc = c
 
     return {
         "tTriggeredDays": trig_cnt,
         "tWinDays": win_cnt,
         "tAlphaPct": round(cum_t, 2),
+        "tBucketWeight": T_BUCKET_WEIGHT,
     }
 
 
@@ -711,8 +747,7 @@ def _evaluate_signal_record(sig: dict, bars: List[dict]) -> dict:
         out["isResilient"] = inferred_resilient
     if out.get("isMainTheme") is None:
         out["isMainTheme"] = bool(
-            out.get("sectorTier") in ("A", "B")
-            or out.get("isMysticResonant")
+            str(out.get("sectorTier") or "").upper() in ("HOT", "ACTIVE", "A", "B")
             or (strategy == "board" and int(out.get("lbc") or 0) >= 2)
         )
 
@@ -1057,6 +1092,18 @@ def _build_strategy_summaries(evaluated: List[dict], last_exclude: dict) -> dict
         },
     }
 
+    for summary_obj, primary_stats in (
+        (steady_summary, steady_summary["withTStats"] if (steady_summary["withTStats"] or {}).get("count", 0) > 0 else steady_summary["holdStats"]),
+        (short_summary, short_summary["openCol"]["stats"]),
+        (tail_summary, tail_summary["t1RuleStats"]),
+        (board_summary, board_summary["t1CloseStats"]),
+        (ignition_summary, ignition_summary["latestStats"]),
+        (bottom_summary, bottom_summary["latestStats"]),
+    ):
+        exp_meta = _classify_strategy_expectancy(primary_stats)
+        summary_obj["expectancyStatus"] = exp_meta["status"]
+        summary_obj["expectancyLabel"] = exp_meta["label"]
+
     return {
         "steady": steady_summary,
         "short": short_summary,
@@ -1064,6 +1111,164 @@ def _build_strategy_summaries(evaluated: List[dict], last_exclude: dict) -> dict
         "board": board_summary,
         "ignition": ignition_summary,
         "bottom": bottom_summary,
+    }
+
+
+def _classify_strategy_expectancy(stats_obj: Optional[dict], min_samples: int = 20) -> dict:
+    """按样本量与扣费后净均值判定策略实盘期望状态（N>=20 且净期望<0 自动挂负期望冻结警示）。"""
+    cnt = int((stats_obj or {}).get("count") or 0)
+    mean = (stats_obj or {}).get("mean")
+    if cnt < min_samples or mean is None:
+        return {
+            "status": "EXPERIMENTAL_SMALL_N",
+            "label": f"实验期小样本 (N={cnt}/{min_samples})",
+        }
+    mean_val = float(mean)
+    if mean_val < 0.0:
+        return {
+            "status": "NEGATIVE_EXPECTANCY_FREEZE",
+            "label": f"⛔ 负期望冻结警示 (N={cnt}, 均值 {mean_val:+.2f}%)",
+        }
+    if mean_val >= 0.3:
+        return {
+            "status": "VERIFIED_EDGE",
+            "label": f"✅ 正期望有效 (N={cnt}, 均值 {mean_val:+.2f}%)",
+        }
+    return {
+        "status": "NEUTRAL_EDGE",
+        "label": f"⚖️ 微弱边际/中性 (N={cnt}, 均值 {mean_val:+.2f}%)",
+    }
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Modified Lentz's continued fraction for regularized incomplete beta I_x(a, b)."""
+    max_iter = 200
+    eps = 3.0e-12
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _regularized_betainc(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    ln_bt = (
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    bt = math.exp(ln_bt)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return min(1.0, max(0.0, bt * _betacf(a, b, x) / a))
+    return min(1.0, max(0.0, 1.0 - bt * _betacf(b, a, 1.0 - x) / b))
+
+
+def _student_t_two_sided_p(t_stat: float, df: float) -> float:
+    if df <= 0.0 or not math.isfinite(t_stat):
+        return 1.0
+    x = df / (df + t_stat * t_stat)
+    return min(1.0, max(0.0, _regularized_betainc(df / 2.0, 0.5, x)))
+
+
+def _student_t_crit_95(df: float) -> float:
+    """求双侧 alpha=0.05 临界值 t_{0.975, df}（精确二分反解，零外部依赖）。"""
+    if df <= 0.0:
+        return 1.96
+    lo, hi = 0.0, 2.0
+    while _student_t_two_sided_p(hi, df) > 0.05 and hi < 1000.0:
+        hi *= 2.0
+    for _ in range(48):
+        mid = (lo + hi) * 0.5
+        if _student_t_two_sided_p(mid, df) > 0.05:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) * 0.5
+
+
+def _welch_t_test_and_ci(pos_vals: List[float], neg_vals: List[float]) -> Optional[dict]:
+    """纯 Python Welch 双样本 t 检验与 95% 置信区间（无需 scipy）。"""
+    n1, n2 = len(pos_vals), len(neg_vals)
+    if n1 < 2 or n2 < 2:
+        return None
+    m1 = sum(pos_vals) / n1
+    m2 = sum(neg_vals) / n2
+    diff = m1 - m2
+    v1 = sum((x - m1) ** 2 for x in pos_vals) / (n1 - 1)
+    v2 = sum((x - m2) ** 2 for x in neg_vals) / (n2 - 1)
+    se2 = (v1 / n1) + (v2 / n2)
+    if se2 <= 1e-18:
+        if abs(diff) <= 1e-12:
+            return {
+                "meanDiff": 0.0,
+                "se": 0.0,
+                "tStat": 0.0,
+                "df": float(n1 + n2 - 2),
+                "pValue": 1.0,
+                "ci95": [0.0, 0.0],
+                "significant": False,
+            }
+        return {
+            "meanDiff": round(diff, 2),
+            "se": 0.0,
+            "tStat": 999.0 if diff > 0 else -999.0,
+            "df": float(n1 + n2 - 2),
+            "pValue": 0.0,
+            "ci95": [round(diff, 2), round(diff, 2)],
+            "significant": True,
+        }
+    se = math.sqrt(se2)
+    t_stat = diff / se
+    denom = ((v1 / n1) ** 2) / (n1 - 1) + ((v2 / n2) ** 2) / (n2 - 1)
+    df = (se2 * se2) / denom if denom > 0 else float(n1 + n2 - 2)
+    df = max(1.0, df)
+    p_val = _student_t_two_sided_p(t_stat, df)
+    t_crit = _student_t_crit_95(df)
+    ci_lo = diff - t_crit * se
+    ci_hi = diff + t_crit * se
+    return {
+        "meanDiff": round(diff, 2),
+        "se": round(se, 3),
+        "tStat": round(t_stat, 3),
+        "df": round(df, 1),
+        "pValue": round(p_val, 4),
+        "ci95": [round(ci_lo, 2), round(ci_hi, 2)],
+        "significant": bool(p_val < 0.05),
     }
 
 
@@ -1081,7 +1286,7 @@ def _build_factor_group_stats(rows: List[dict]) -> dict:
     }
 
 
-def _build_factor_attribution(evaluated: List[dict]) -> dict:
+def _build_factor_attribution(evaluated: List[dict], min_group_samples: int = 20) -> dict:
     """
     五步交易系统核心因子分层胜率与收益率证伪台：
     对短线做T / 尾盘黑马 / 连板打板 / 横盘起爆 / 深跌抄底五条进攻赛道，
@@ -1119,19 +1324,35 @@ def _build_factor_attribution(evaluated: List[dict]) -> dict:
             if p_lat["mean"] is not None and n_lat["mean"] is not None
             else None
         )
-        if p_lat["count"] >= 2 and n_lat["count"] >= 2 and mean_spread is not None and wr_spread is not None:
-            if mean_spread >= 0.3 or wr_spread >= 4.0:
-                status = "verified"
-                verdict_text = f"有效正超额：均值高 {mean_spread:+.2f}% · 胜率差 {wr_spread:+.1f}pp"
-            elif mean_spread <= -0.5 and wr_spread <= -4.0:
-                status = "falsified"
-                verdict_text = f"反向预警：该因子近期跑输 {mean_spread:+.2f}%（需收紧阈值）"
+        pos_vals = [float(r["retLatest"]) for r in pos_rows if r.get("retLatest") is not None]
+        neg_vals = [float(r["retLatest"]) for r in neg_rows if r.get("retLatest") is not None]
+        welch = _welch_t_test_and_ci(pos_vals, neg_vals)
+
+        req_n = max(1, int(min_group_samples))
+        if p_lat["count"] >= req_n and n_lat["count"] >= req_n and mean_spread is not None and wr_spread is not None:
+            if welch and welch["significant"]:
+                if mean_spread >= 0.3 or (mean_spread > 0 and wr_spread >= 4.0):
+                    status = "verified"
+                    verdict_text = (
+                        f"统计显著正超额：均值高 {mean_spread:+.2f}% "
+                        f"(p={welch['pValue']:.3f}, 95%CI [{welch['ci95'][0]:+.2f}%, {welch['ci95'][1]:+.2f}%])"
+                    )
+                elif mean_spread <= -0.3:
+                    status = "falsified"
+                    verdict_text = (
+                        f"统计显著跑输：反向差 {mean_spread:+.2f}% "
+                        f"(p={welch['pValue']:.3f}，需收紧或停用该因子)"
+                    )
+                else:
+                    status = "neutral"
+                    verdict_text = f"区分度温和：均值差 {mean_spread:+.2f}% (p={welch['pValue']:.3f})"
             else:
                 status = "neutral"
-                verdict_text = f"区分度温和：均值差 {mean_spread:+.2f}% · 胜率差 {wr_spread:+.1f}pp"
+                p_hint = f"p={welch['pValue']:.3f}" if welch else "方差不足"
+                verdict_text = f"统计显著性不足 ({p_hint})，均值差 {mean_spread:+.2f}% 尚不能认定稳定超额"
         else:
             status = "accumulating"
-            verdict_text = f"样本积累中（已结算 {p_lat['count']} vs {n_lat['count']}，随T+1自动充实）"
+            verdict_text = f"样本积累中（已结算 {p_lat['count']} vs {n_lat['count']}，需正负组各≥{req_n}笔方可验证）"
 
         return {
             "id": fid,
@@ -1142,6 +1363,11 @@ def _build_factor_attribution(evaluated: List[dict]) -> dict:
             "negGroup": {"label": neg_label, **neg_st},
             "winRateSpread": wr_spread,
             "meanSpread": mean_spread,
+            "pValue": welch["pValue"] if welch else None,
+            "ci95": welch["ci95"] if welch else None,
+            "tStat": welch["tStat"] if welch else None,
+            "statisticallySignificant": bool(welch["significant"]) if welch else False,
+            "welch": welch,
             "status": status,
             "verdictText": verdict_text,
         }
@@ -1197,6 +1423,7 @@ def _build_factor_attribution(evaluated: List[dict]) -> dict:
     return {
         "totalTacticalSignals": len(tactical),
         "settledTacticalSignals": len(active_tactical),
+        "minGroupSamples": max(1, int(min_group_samples)),
         "factors": factors,
     }
 

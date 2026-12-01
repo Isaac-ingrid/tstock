@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { f2, money, getTodayTStatus, toastWarn, playAlertTone } from '../services/utils.js';
+import { f2, money, getTodayTStatus, toastWarn, playAlertTone, calculateAShareFees, isValidAShareLot } from '../services/utils.js';
 import { getCNClock, getUpcomingHolidayReminder, getTradingClockSnapshot, syncRemoteTradeCalendar } from '../services/calendar.js';
 import { calc, computeLeadingMomentum } from '../services/api.js';
-import { evaluateChannelHoldingDiscipline, evaluateHolidayPositionGuard, evaluatePreTradeHolidayGuard } from '../services/risk.js';
+import { evaluateChannelHoldingDiscipline, evaluateHolidayPositionGuard, evaluatePreTradeHolidayGuard, evaluatePreTradeDisciplineGuard } from '../services/risk.js';
+import RiskConfirmCard from './RiskConfirmCard.jsx';
 
 /* 1. 快捷记T弹窗（含单日防上头熔断锁保护与节前控仓黄牌二次确认） */
 export function QuickTModal({
@@ -10,8 +11,10 @@ export function QuickTModal({
   tradeLogs = [],
   tiltState = null,
   totalAssets = 100000,
+  availableCash = null,
   currentMktVal = 0,
   allowedCapPct = 80,
+  posRules = null,
   holidayReminder = undefined,
   onClose,
   onConfirm,
@@ -23,8 +26,10 @@ export function QuickTModal({
       tradeLogs={tradeLogs}
       tiltState={tiltState}
       totalAssets={totalAssets}
+      availableCash={availableCash}
       currentMktVal={currentMktVal}
       allowedCapPct={allowedCapPct}
+      posRules={posRules}
       holidayReminder={holidayReminder}
       onClose={onClose}
       onConfirm={onConfirm}
@@ -37,8 +42,10 @@ function QuickTModalInner({
   tradeLogs = [],
   tiltState = null,
   totalAssets = 100000,
+  availableCash = null,
   currentMktVal = 0,
   allowedCapPct = 80,
+  posRules = null,
   holidayReminder = undefined,
   onClose,
   onConfirm,
@@ -62,6 +69,7 @@ function QuickTModalInner({
   })();
 
   const [dir, setDir] = useState(resolvedInitDir);
+  const [riskGate, setRiskGate] = useState(null);
 
   const isInitSell = resolvedInitDir === '直接卖出';
   const isInitBuy = resolvedInitDir === '直接买入';
@@ -106,20 +114,20 @@ function QuickTModalInner({
   const isDirectBuy = dir === '直接买入' || dir === '买入' || dir === '买入建仓' || dir === '买入加仓';
   const isLockedAction = isTiltLocked && (isDirectBuy || dir === '正T');
 
-  // 正T/倒T 套利计算
-  const grossDiff = (s - b) * q;
-  const feeT = (b * q + s * q) * 0.0011;
-  const netDiffT = grossDiff - feeT;
+  // 正T/倒T 套利计算（全站统一 A 股真实费用：万2.5佣金含5元最低 + 卖出0.05%印花税 + 0.001%过户费）
+  const grossDiff = Math.round(((s - b) * q) * 100) / 100;
+  const feeT = calculateAShareFees({ side: 'round', buyAmt: b * q, sellAmt: s * q }).totalFee;
+  const netDiffT = Math.round((grossDiff - feeT) * 100) / 100;
   const spreadPct = b > 0 ? ((s - b) / b) * 100 : 0;
-  const newCostT = totalHeld > 0 ? ((stock.cost * totalHeld - netDiffT) / totalHeld) : 0;
+  const newCostT = totalHeld > 0 ? Math.round((((stock.cost * totalHeld - netDiffT) / totalHeld)) * 100) / 100 : 0;
   const costDropT = stock.cost > 0 && newCostT > 0 ? (stock.cost - newCostT) : 0;
 
   // 直接买入 / 建仓 / 加仓计算
-  const buyAmt = b * q;
-  const feeBuy = buyAmt * 0.0003;
+  const buyAmt = Math.round((b * q) * 100) / 100;
+  const feeBuy = calculateAShareFees({ side: 'buy', buyAmt }).buyFee;
   const newHeldBuy = totalHeld + q;
   const newWeightedCostBuy = newHeldBuy > 0
-    ? Math.round(((totalHeld * (+stock.cost || 0) + buyAmt) / newHeldBuy) * 100) / 100
+    ? Math.round(((totalHeld * (+stock.cost || 0) + buyAmt + feeBuy) / newHeldBuy) * 100) / 100
     : b;
   const costDiffBuy = totalHeld > 0 ? (newWeightedCostBuy - (+stock.cost || 0)) : 0;
   const preBuyHolidayGuard = evaluatePreTradeHolidayGuard({
@@ -131,66 +139,97 @@ function QuickTModalInner({
     holidayReminder: holidayReminder !== undefined ? holidayReminder : getUpcomingHolidayReminder(new Date()),
     stockName: stock.name || stock.code,
   });
+  const preBuyDisciplineGuard = evaluatePreTradeDisciplineGuard({
+    stock,
+    buyAmt: isDirectBuy && b > 0 && q > 0 ? buyAmt : 0,
+    totalAssets,
+    currentMktVal,
+    allowedCapPct,
+    posRules,
+    stopPrice: c?.stop || stock?.manual?.stop || 0,
+  });
 
   // 直接卖出 / 减仓 / 清仓计算
-  const sellAmt = s * q;
-  const feeSell = sellAmt * 0.0011;
-  const netCash = sellAmt - feeSell;
-  const costBasis = (b > 0 ? b : (+stock.cost || s)) * q;
-  const netProfitSell = netCash - costBasis;
+  const sellAmt = Math.round((s * q) * 100) / 100;
+  const feeSell = calculateAShareFees({ side: 'sell', sellAmt }).sellFee;
+  const netCash = Math.round((sellAmt - feeSell) * 100) / 100;
+  const costBasis = Math.round(((b > 0 ? b : (+stock.cost || s)) * q) * 100) / 100;
+  const netProfitSell = Math.round((netCash - costBasis) * 100) / 100;
   const profitRateSell = costBasis > 0 ? (netProfitSell / costBasis) * 100 : 0;
   const remainingShares = Math.max(0, totalHeld - q);
 
   const handleConfirm = () => {
+    setRiskGate(null);
     if (isLockedAction) {
-      toastWarn('🔒 单日防上头熔断保护中：已锁定买入与正T低吸，仅允许记录卖出减仓或倒T高抛');
+      toastWarn('🔒 防上头熔断保护中：已锁定买入与正T低吸，仅允许记录卖出减仓或倒T高抛');
       return;
     }
 
     if (isDirectBuy) {
-      if (b <= 0 || q <= 0) {
-        alert('请输入正确的买入价格与股数');
+      const hardErrors = [];
+      if (b <= 0 || q <= 0) hardErrors.push('请输入有效的买入价格与股数');
+      if (q > 0 && !isValidAShareLot(q)) hardErrors.push('受 A 股交易规则限制，买入股数必须为 100 股整数倍');
+      const needCash = Math.round((buyAmt + feeBuy) * 100) / 100;
+      if (availableCash !== null && Number.isFinite(Number(availableCash)) && needCash > Number(availableCash) + 0.01) {
+        hardErrors.push(
+          `可用现金不足：本次含费需 ¥${money(needCash)}，当前可用现金 ¥${money(availableCash)}（缺口 ¥${money(needCash - Number(availableCash))}）。请先校准现金或调小股数`
+        );
+      }
+      if (hardErrors.length) {
+        setRiskGate({ hardErrors, warnings: [], pendingPayload: null });
         return;
       }
+
+      const warnings = [];
+      const overrideTags = [];
       if (totalHeld > 0 && channelDisc?.forbidAddPosition) {
-        if (!window.confirm(`${channelDisc.forbidReason}\n\n确定仍要强行逆势补仓（将自动记入复盘违规审计）吗？`)) {
-          return;
-        }
+        warnings.push(channelDisc.forbidReason);
+        overrideTags.push('averaging_down');
       } else if (totalHeld > 0 && channelDisc?.warn3Red) {
-        if (!window.confirm(`${channelDisc.warn3RedReason}\n\n确定仍要在连红高潮区继续加仓吗？`)) {
-          return;
-        }
+        warnings.push(channelDisc.warn3RedReason);
+        overrideTags.push('hold_past_3red');
       }
       if (preBuyHolidayGuard.willExceedCap) {
-        if (!window.confirm(preBuyHolidayGuard.confirmPromptText)) {
-          return;
-        }
+        warnings.push(preBuyHolidayGuard.inlineWarnText || preBuyHolidayGuard.confirmPromptText);
+        overrideTags.push('pre_holiday_overcap');
       }
-      onConfirm({
+      if (preBuyDisciplineGuard.needsConfirm) {
+        warnings.push(...preBuyDisciplineGuard.violations);
+        overrideTags.push(...preBuyDisciplineGuard.violationTags);
+      }
+
+      const payload = {
         stock,
         action: 'buy',
         dir: totalHeld > 0 ? '买入加仓' : '买入建仓',
         buy: b,
         qty: q,
         newShares: newHeldBuy,
-        newCost: newWeightedCostBuy
-      });
+        newCost: newWeightedCostBuy,
+        overrideTags: Array.from(new Set(overrideTags)),
+      };
+      if (warnings.length) {
+        setRiskGate({ hardErrors: [], warnings, pendingPayload: payload });
+        return;
+      }
+      onConfirm(payload);
       return;
     }
 
     if (isDirectSell) {
-      if (s <= 0 || q <= 0) {
-        alert('请输入正确的卖出价格与股数');
-        return;
-      }
+      const hardErrors = [];
+      if (s <= 0 || q <= 0) hardErrors.push('请输入有效的卖出价格与股数');
       if (totalHeld > 0 && todayT.sellableShares <= 0) {
-        alert(`受 A 股 T+1 交易制度限制，【${stock.name || stock.code}】当前持仓均系今日新买入，今日可用可卖股数为 0！明日开盘后才可卖出。`);
-        return;
+        hardErrors.push(`受 A 股 T+1 制度硬约束，【${stock.name || stock.code}】当前持仓均为今日新买，今日可卖股数为 0`);
+      } else if (totalHeld > 0 && q > todayT.sellableShares) {
+        hardErrors.push(`受 A 股 T+1 制度硬约束，今日可卖底仓仅 ${todayT.sellableShares} 股（其余 ${todayT.t1LockedShares} 股锁定），卖出 ${q} 股超限`);
       }
-      if (totalHeld > 0 && q > todayT.sellableShares) {
-        if (!window.confirm(`当前可用可卖底仓为 ${todayT.sellableShares} 股（其余 ${todayT.t1LockedShares} 股系今日新买受 T+1 锁仓），卖出股数 (${q} 股) 超出今日可卖额度，确定继续吗？`)) {
-          return;
-        }
+      if (q > 0 && !isValidAShareLot(q, { allowOddSell: true, sellableShares: todayT.sellableShares || totalHeld })) {
+        hardErrors.push('卖出股数须为 100 股整数倍，或一次性清仓全部可用零股');
+      }
+      if (hardErrors.length) {
+        setRiskGate({ hardErrors, warnings: [], pendingPayload: null });
+        return;
       }
       const isFullExit = totalHeld > 0 && q >= totalHeld;
       onConfirm({
@@ -204,8 +243,22 @@ function QuickTModalInner({
         remainingShares
       });
     } else {
-      if (b <= 0 || s <= 0 || q <= 0) {
-        alert('请输入正确的买卖价格与股数');
+      const hardErrors = [];
+      if (b <= 0 || s <= 0 || q <= 0) hardErrors.push('请输入有效的买卖价格与股数');
+      if (q > 0 && !isValidAShareLot(q)) hardErrors.push('做T成交股数必须为 100 股整数倍');
+      if (todayT.sellableShares <= 0) {
+        hardErrors.push(`受 A 股 T+1 制度硬约束，【${stock.name || stock.code}】今日可卖老底仓为 0 股，当日无法完成 ${dir} 闭环`);
+      } else if (q > todayT.sellableShares) {
+        hardErrors.push(`受 A 股 T+1 制度硬约束，今日可卖老底仓仅 ${todayT.sellableShares} 股，${dir} ${q} 股超限`);
+      }
+      if (dir === '正T' && availableCash !== null && Number.isFinite(Number(availableCash))) {
+        const legBuyNeed = Math.round((b * q + calculateAShareFees({ side: 'buy', buyAmt: b * q }).buyFee) * 100) / 100;
+        if (legBuyNeed > Number(availableCash) + 0.01) {
+          hardErrors.push(`可用现金不足：正T先买含费需 ¥${money(legBuyNeed)}，当前可用现金仅 ¥${money(availableCash)}`);
+        }
+      }
+      if (hardErrors.length) {
+        setRiskGate({ hardErrors, warnings: [], pendingPayload: null });
         return;
       }
       onConfirm({
@@ -648,7 +701,7 @@ function QuickTModalInner({
                   <b>¥{money(sellAmt)} 元</b>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>扣除规费与摩擦 (0.11%):</span>
+                  <span>扣除规费 (万2.5佣金含¥5最低+税费):</span>
                   <span style={{ color: 'var(--sub)' }}>−{feeSell.toFixed(2)} 元</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -801,7 +854,7 @@ function QuickTModalInner({
                   <b className={grossDiff >= 0 ? 'up' : 'down'}>{grossDiff >= 0 ? '+' : ''}{money(grossDiff)} 元 ({spreadPct >= 0 ? '+' : ''}{spreadPct.toFixed(2)}%)</b>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>扣除规费与摩擦 (0.11%):</span>
+                  <span>扣除规费 (万2.5佣金含¥5最低+税费):</span>
                   <span style={{ color: 'var(--sub)' }}>−{feeT.toFixed(2)} 元</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed var(--line)', paddingTop: '4px', marginTop: '4px' }}>
@@ -815,6 +868,19 @@ function QuickTModalInner({
                 ) : null}
               </div>
             </div>
+          )}
+          {riskGate && (
+            <RiskConfirmCard
+              title={`⚠️ 盘前纪律红线确认 · ${stock.name || stock.code}`}
+              hardErrors={riskGate.hardErrors}
+              warnings={riskGate.warnings}
+              onCancel={() => setRiskGate(null)}
+              onConfirmOverride={() => {
+                const p = riskGate.pendingPayload;
+                setRiskGate(null);
+                if (p) onConfirm(p);
+              }}
+            />
           )}
         </div>
         <div className="modal-ft" style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', padding: '10px 14px', borderTop: '1px solid var(--line)' }}>
@@ -2115,32 +2181,32 @@ function AlertCenterModalInner({
 
 /* 6. 顶栏常驻 P0 持仓救命级应急横幅（止损破位 / 冲板炸板 / 持仓跳水 / 首阴清仓令） */
 export function P0EmergencyBanner({ pool = [], onJumpCard, onOpenQuickT }) {
-  const [activeP0, setActiveP0] = useState(null);
-  const [dismissedIds, setDismissedIds] = useState(() => new Set());
+  const [p0Queue, setP0Queue] = useState([]);
 
   useEffect(() => {
     const onP0 = (e) => {
       const item = e?.detail;
       if (item && item.priority === 'P0') {
-        setActiveP0(item);
+        setP0Queue((prev) => {
+          const dedupKey = `${item.code || ''}|${item.label || ''}`;
+          const filtered = prev.filter((x) => `${x.code || ''}|${x.label || ''}` !== dedupKey);
+          return [item, ...filtered].slice(0, 12);
+        });
       }
     };
     window.addEventListener('t-p0-emergency', onP0);
     return () => window.removeEventListener('t-p0-emergency', onP0);
   }, []);
 
-  if (!activeP0 || dismissedIds.has(activeP0.id)) return null;
+  const activeP0 = p0Queue[0] || null;
+  if (!activeP0) return null;
 
   const matchedStock = (pool || []).find(
     (s) => String(s.code || '').padStart(6, '0') === String(activeP0.code || '').padStart(6, '0')
   );
 
   const dismiss = () => {
-    setDismissedIds((prev) => {
-      const next = new Set(prev);
-      next.add(activeP0.id);
-      return next;
-    });
+    setP0Queue((prev) => prev.slice(1));
   };
 
   return (
@@ -2171,7 +2237,7 @@ export function P0EmergencyBanner({ pool = [], onJumpCard, onOpenQuickT }) {
           fontWeight: 800,
           fontSize: '11px',
         }}>
-          🚨 P0 持仓风控令
+          🚨 P0 持仓风控令{p0Queue.length > 1 ? ` (1/${p0Queue.length})` : ''}
         </span>
         <b>{activeP0.name} ({activeP0.code})</b>
         <span style={{ fontFamily: 'ui-monospace,Consolas,monospace', fontWeight: 700 }}>

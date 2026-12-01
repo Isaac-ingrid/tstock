@@ -1,6 +1,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import { NAV_ROUTES } from '../data/site.js';
 import { fetchQuotes } from '../services/api.js';
+import { isAShareLiveWatchNow } from '../services/calendar.js';
 import Icon from './Icons.jsx';
 
 const CORE_INDICES = [
@@ -46,6 +47,7 @@ export default function SideRail({
   useEffect(() => {
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
+      if (!isAShareLiveWatchNow()) return;
       loadIndexQuotes();
     }, 25000);
     return () => clearInterval(timer);

@@ -2,12 +2,12 @@
    A股做T执行台 · 行情数据与技术分析引擎 (api.js)
    ============================================================ */
 
-import { f2, f3, pct, money, money$, fmtIn, fvol, GRID, STOP, FLY, toast, toastOk, toastWarn, toastErr, soundChime, playAlertTone, AUTO_FIELDS } from './utils.js';
+import { f2, f3, pct, money, money$, fmtIn, fvol, GRID, STOP, FLY, toast, toastOk, toastWarn, toastErr, soundChime, playAlertTone, AUTO_FIELDS, calculateAShareFees } from './utils.js';
 import { ALERT_CENTER, saveAlerts, stampData, pool, LOG, SNAP } from './state.js';
 import { evaluateChannelHoldingDiscipline } from './risk.js';
 import { chartInd, chartEntry, chartMeta } from './chart.js';
 import { APP_PAGE_TITLE } from '../data/site.js';
-import { isAShareTradeDay, isAShareTradingNow as checkAShareTradingNow, getCNClock } from './calendar.js';
+import { isAShareTradeDay, isAShareTradingNow as checkAShareTradingNow, isAShareAuctionNow as checkAShareAuctionNow, isAShareLiveWatchNow as checkAShareLiveWatchNow, getCNClock } from './calendar.js';
 
 /* ===================== 数据层：全腾讯源（行情 / 检索 / 日K） =====================
    选源原则：实测本机到东财域名严重不稳（searchapi 首包 11s+，push2his 直接连不上），
@@ -17,591 +17,9 @@ const T_Q = 'https://qt.gtimg.cn/q=';                                  // 实时
 const T_S = 'https://proxy.finance.qq.com/ifzqgtimg/appstock/smartbox/search/get';  // 检索（JSON，CORS *）
 const T_K = 'https://ifzq.gtimg.cn/appstock/app/fqkline/get';          // 前复权日K（API 稳定节点，免 WAF 501 拦截）
 
-/* 所有股票数据统一经过独立后端。静态导出时该值会由 NEXT_PUBLIC_STOCK_API_BASE 写入；
-   线上公网或局域网访问时若检测到残留的 localhost/127.0.0.1（如来自本地 .env.local），自动切回同域 /stock-api 反代。 */
-const RAW_API_BASE = (process.env.NEXT_PUBLIC_STOCK_API_BASE || '').trim().replace(/\/$/, '');
-const STOCK_API_BASE = (() => {
-  if (typeof window !== 'undefined') {
-    const host = window.location.hostname || '';
-    const isLocalHost = host === 'localhost' || host === '127.0.0.1' || window.location.protocol === 'file:';
-    if (!isLocalHost && (!RAW_API_BASE || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(RAW_API_BASE))) {
-      return '/stock-api';
-    }
-  }
-  return RAW_API_BASE || '/stock-api';
-})();
-
-const AUTH_TOKEN_KEY = 't-auth-token';
-export const AUTH_LAST_USER_KEY = 't-auth-last-user';
-
-export function getAuthToken() {
-  try {
-    return typeof localStorage !== 'undefined' ? (localStorage.getItem(AUTH_TOKEN_KEY) || '') : '';
-  } catch (_) {
-    return '';
-  }
-}
-
-export function setAuthToken(token) {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      if (token) localStorage.setItem(AUTH_TOKEN_KEY, String(token));
-      else localStorage.removeItem(AUTH_TOKEN_KEY);
-    }
-  } catch (_) {}
-}
-
-export function clearAuthToken() {
-  setAuthToken('');
-}
-
-export function authHeaders(extra = {}) {
-  const tok = getAuthToken();
-  return tok ? { ...extra, Authorization: `Bearer ${tok}` } : { ...extra };
-}
-
-/* ===================== 多账号登录、邀请码注册与成员管理接口 ===================== */
-
-async function authJsonFetch(path, options = {}, timeoutMs = 10000) {
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const res = await fetch(`${STOCK_API_BASE}${path}`, {
-      cache: 'no-store',
-      ...options,
-      headers: authHeaders({
-        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(options.headers || {}),
-      }),
-      signal: ctl.signal,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const err = new Error(data.detail || `请求异常 (${res.status})`);
-      err.status = res.status;
-      throw err;
-    }
-    return data;
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-export async function fetchAuthStatus() {
-  return authJsonFetch('/api/auth/status', { method: 'GET' }, 7000);
-}
-
-export async function fetchAuthChallenge(username) {
-  const u = encodeURIComponent(String(username || '').trim().toLowerCase());
-  return authJsonFetch(`/api/auth/challenge?username=${u}`, { method: 'GET' }, 8000);
-}
-
-export async function postSetupOwner({ username, displayName = '', salt, storedKey }) {
-  const data = await authJsonFetch('/api/auth/setup_owner', {
-    method: 'POST',
-    body: JSON.stringify({ username, displayName, salt, storedKey }),
-  });
-  if (data?.token) setAuthToken(data.token);
-  return data;
-}
-
-export async function postRegisterWithInvite({ username, displayName = '', inviteCode = '', salt, storedKey }) {
-  const data = await authJsonFetch('/api/auth/register', {
-    method: 'POST',
-    body: JSON.stringify({ username, displayName, inviteCode, salt, storedKey }),
-  });
-  if (data?.token) setAuthToken(data.token);
-  return data;
-}
-
-export async function postLoginWithProof({ username, nonce, clientProof }) {
-  const data = await authJsonFetch('/api/auth/login', {
-    method: 'POST',
-    body: JSON.stringify({ username, nonce, clientProof }),
-  });
-  if (data?.token) setAuthToken(data.token);
-  return data;
-}
-
-export async function postLogout() {
-  try {
-    await authJsonFetch('/api/auth/logout', { method: 'POST' }, 5000);
-  } catch (_) {
-    // 离线或已过期时静默清理本地令牌即可
-  }
-  clearAuthToken();
-}
-
-export async function postChangePassword({ nonce, currentProof, newSalt, newStoredKey }) {
-  const data = await authJsonFetch('/api/auth/change_password', {
-    method: 'POST',
-    body: JSON.stringify({ nonce, currentProof, newSalt, newStoredKey }),
-  });
-  if (data?.token) setAuthToken(data.token);
-  return data;
-}
-
-export async function fetchAuthInvites() {
-  return authJsonFetch('/api/auth/invites', { method: 'GET' });
-}
-
-export async function postUpdateAuthSettings({ allowOpenRegister }) {
-  return authJsonFetch('/api/auth/settings', {
-    method: 'POST',
-    body: JSON.stringify({ allowOpenRegister: Boolean(allowOpenRegister) }),
-  });
-}
-
-export async function postMutateInvite({ action, code = '', note = '', maxUses = 5 }) {
-  return authJsonFetch('/api/auth/invites', {
-    method: 'POST',
-    body: JSON.stringify({ action, code, note, maxUses }),
-  });
-}
-
-export async function fetchAuthUsers() {
-  return authJsonFetch('/api/auth/users', { method: 'GET' });
-}
-
-export async function postMutateAuthUser({ action, username, newSalt = '', newStoredKey = '' }) {
-  return authJsonFetch('/api/auth/users', {
-    method: 'POST',
-    body: JSON.stringify({ action, username, newSalt, newStoredKey }),
-  });
-}
-
-function resolveUrl(url) {
-  return STOCK_API_BASE + '/api/proxy?url=' + encodeURIComponent(url);
-}
-
-/* 带超时的 fetch —— 优先访问自有后端代理与缓存；若后端不可用或响应异常(如501/502)，无缝自动降级为直接请求腾讯官方源(支持 CORS *) */
-export async function fetchT(url, ms){
-  const ctl = new AbortController();
-  const t = setTimeout(()=> ctl.abort(), ms || 8000);
-  try {
-    const res = await fetch(resolveUrl(url), { cache:'no-store', signal: ctl.signal });
-    if (res.ok) return res;
-    // 代理返回 501 / 502 / 504 等非 200 响应时，自动降级为直连腾讯行情源
-    return await fetch(url, { cache:'no-store', signal: ctl.signal });
-  } catch (_) {
-    // 代理不可达时同样自动直连
-    return await fetch(url, { cache:'no-store', signal: ctl.signal });
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 获取任意股票全景体检报告（行情 + 排雷公告 + 板块风口 + 公司主营 + 筹码结构 + 做T处方） */
-export async function fetchStockDiagnosis(code) {
-  const c6 = String(code).trim().padStart(6, '0');
-  const url = `${STOCK_API_BASE}/api/stock/diagnosis?code=${c6}`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 15000);
-  try {
-    const res = await fetch(url, { cache: 'no-store', signal: ctl.signal });
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      throw new Error(errJson.detail || `请求体检接口异常 (${res.status})`);
-    }
-    return await res.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 批量盘前公告排雷（一次校验全部持仓与自选股近 35 天高危/提示公告） */
-export async function fetchBatchNoticeRisk(codes = []) {
-  const clean = Array.from(
-    new Set(
-      (codes || [])
-        .map((c) => String(c || '').trim().padStart(6, '0'))
-        .filter((c) => /^\d{6}$/.test(c))
-    )
-  ).slice(0, 30);
-  if (!clean.length) return { ok: true, items: {}, redCount: 0, yellowCount: 0 };
-  const url = `${STOCK_API_BASE}/api/stock/batch_notice_risk?codes=${encodeURIComponent(clean.join(','))}`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 12000);
-  try {
-    const res = await fetch(url, { cache: 'no-store', signal: ctl.signal });
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      throw new Error(errJson.detail || `批量公告排雷异常 (${res.status})`);
-    }
-    return await res.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 获取全市场连板天梯与打板股池（含强势多标签、玄学字根共振、双轨评分与抱团跟踪池） */
-export async function fetchLimitUpPool(date, mysticRoots = '') {
-  const qs = new URLSearchParams();
-  if (date) qs.set('date', date);
-  if (mysticRoots && String(mysticRoots).trim()) qs.set('mystic_roots', String(mysticRoots).trim());
-  const qStr = qs.toString();
-  const url = `${STOCK_API_BASE}/api/stock/limitup_pool${qStr ? `?${qStr}` : ''}`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 18000);
-  try {
-    const res = await fetch(url, { cache: 'no-store', signal: ctl.signal });
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      throw new Error(errJson.detail || `连板池接口异常 (${res.status})`);
-    }
-    return await res.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 手动操作自动抱团跟踪池（add / remove / restore / pin） */
-export async function postHerdAction({ action, code, name = '', hybk = '', price = 0, reason = '' }) {
-  const url = `${STOCK_API_BASE}/api/stock/herd_action`;
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ action, code: String(code).padStart(6, '0'), name, hybk, price: +price || 0, reason }),
-  });
-  if (!res.ok) {
-    const errJson = await res.json().catch(() => ({}));
-    throw new Error(errJson.detail || `抱团池操作异常 (${res.status})`);
-  }
-  return await res.json();
-}
-
-/* 获取四维策略战绩统计（稳健长线 / 短线双列 / 尾盘黑马 / 连板打板） */
-export async function fetchStrategyPerf(refresh = false) {
-  const url = `${STOCK_API_BASE}/api/stock/strategy_perf${refresh ? '?refresh=true' : ''}`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 25000);
-  try {
-    const res = await fetch(url, { cache: 'no-store', headers: authHeaders(), signal: ctl.signal });
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      throw new Error(errJson.detail || `战绩接口异常 (${res.status})`);
-    }
-    return await res.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 手动触发策略战绩当日建档快照 */
-export async function triggerStrategySnapshot() {
-  const url = `${STOCK_API_BASE}/api/stock/strategy_snapshot`;
-  const res = await fetch(url, { method: 'POST', headers: authHeaders() });
-  if (!res.ok) {
-    const errJson = await res.json().catch(() => ({}));
-    throw new Error(errJson.detail || `策略建档异常 (${res.status})`);
-  }
-  return await res.json();
-}
-
-/* 起爆点挖掘双方向扫描：横盘多周期试盘起爆 + 板块深跌腰斩龙头抗跌抄底 */
-export async function fetchIgnitionPool({
-  includeCyb = false,
-  lookbackDays = 20,
-  sectorDdMin = 30,
-  stockDdMin = 40,
-  customMappings = [],
-  refresh = false,
-  fastSnapshot = false,
-  timeoutMs = 35000,
-} = {}) {
-  const qs = new URLSearchParams();
-  qs.set('include_cyb', includeCyb ? 'true' : 'false');
-  qs.set('lookback_days', String(lookbackDays));
-  qs.set('sector_dd_min', String(sectorDdMin));
-  qs.set('stock_dd_min', String(stockDdMin));
-  if (refresh) qs.set('refresh', 'true');
-  if (fastSnapshot) qs.set('fast_snapshot', 'true');
-  if (Array.isArray(customMappings) && customMappings.length > 0) {
-    qs.set('custom_mappings', JSON.stringify(customMappings));
-  }
-  const url = `${STOCK_API_BASE}/api/stock/ignition_pool?${qs.toString()}`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, { cache: 'no-store', headers: authHeaders(), signal: ctl.signal });
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      throw new Error(errJson.detail || `起爆挖掘接口异常 (${res.status})`);
-    }
-    return await res.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 获取起爆与抄底在轨生命周期跟踪池（近20日已推荐标的的最新实时行情、收益率、状态与操盘SOP） */
-export async function fetchIgnitionTracking() {
-  const url = `${STOCK_API_BASE}/api/stock/ignition_tracking`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 15000);
-  try {
-    const res = await fetch(url, { cache: 'no-store', signal: ctl.signal });
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      throw new Error(errJson.detail || `起爆跟踪接口异常 (${res.status})`);
-    }
-    return await res.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 手动加入或移出在轨跟踪池（支持 00/60 主板与 30/688 双创全市场标的；若后端未启动自动降级本地缓存） */
-const LOCAL_TRACK_KEY = 't-local-tracked-codes';
-
-export function loadLocalTrackedCodes() {
-  try {
-    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(LOCAL_TRACK_KEY) : null;
-    const arr = raw ? JSON.parse(raw) : [];
-    return Array.isArray(arr) ? arr.map(c => String(c).padStart(6, '0')) : [];
-  } catch (_) {
-    return [];
-  }
-}
-
-export function saveLocalTrackedCodes(codes = []) {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      const uniq = Array.from(new Set(codes.map(c => String(c).padStart(6, '0')).filter(c => /^\d{6}$/.test(c))));
-      localStorage.setItem(LOCAL_TRACK_KEY, JSON.stringify(uniq));
-    }
-  } catch (_) {}
-}
-
-export async function postIgnitionTrackingAction({
-  action = 'add',
-  code,
-  name = '',
-  hybk = '',
-  price = 0,
-  strategy = 'ignition',
-  subType = '',
-  verdict = '',
-}) {
-  const c6 = String(code || '').trim().padStart(6, '0');
-  const curLocal = new Set(loadLocalTrackedCodes());
-  if (action === 'add') curLocal.add(c6);
-  else if (action === 'remove') curLocal.delete(c6);
-  saveLocalTrackedCodes(Array.from(curLocal));
-
-  const url = `${STOCK_API_BASE}/api/stock/ignition_tracking_action`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 8000);
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        action,
-        code: c6,
-        name: String(name || ''),
-        hybk: String(hybk || ''),
-        price: +price || 0,
-        strategy,
-        subType,
-        verdict,
-      }),
-      signal: ctl.signal,
-    });
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      throw new Error(errJson.detail || `在轨跟踪更新异常 (${res.status})`);
-    }
-    const json = await res.json();
-    // 若为主板 00/60 标的且执行 add，顺带静默同步至连板抱团跟踪池，实现全站跟踪池互通
-    if (action === 'add' && (c6.startsWith('00') || c6.startsWith('60'))) {
-      postHerdAction({
-        action: 'add',
-        code: c6,
-        name: String(name || ''),
-        hybk: String(hybk || '跨页跟踪'),
-        price: +price || 0,
-        reason: verdict || '起爆/尾盘联动加入跟踪',
-      }).catch(() => {});
-    }
-    return json;
-  } catch (_) {
-    return {
-      ok: true,
-      offlineFallback: true,
-      action,
-      code: c6,
-      codes: Array.from(curLocal),
-    };
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 专属诊断自选横盘标的的起爆成色（六维雷达 + SOP操盘预案） */
-export async function fetchIgnitionDiagnose(query) {
-  const q = String(query || '').trim();
-  const url = `${STOCK_API_BASE}/api/stock/ignition_diagnose?query=${encodeURIComponent(q)}`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 15000);
-  try {
-    const res = await fetch(url, { cache: 'no-store', signal: ctl.signal });
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      throw new Error(errJson.detail || `起爆成色体检异常 (${res.status})`);
-    }
-    return await res.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 一键触发全市场尾盘黑马实时选股扫描与契约同步 */
-export async function runTailScan(force = true) {
-  const url = `${STOCK_API_BASE}/api/stock/run_tail_scan?force=${force ? 'true' : 'false'}`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 65000);
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: authHeaders(),
-      cache: 'no-store',
-      signal: ctl.signal,
-    });
-    if (!res.ok) {
-      const errJson = await res.json().catch(() => ({}));
-      throw new Error(errJson.detail || `尾盘扫描失败 (${res.status})`);
-    }
-    return await res.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 获取 AI 交易复盘教练大模型配置（天翼云接口） */
-export async function fetchCoachConfig() {
-  const url = `${STOCK_API_BASE}/api/coach/config`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 6000);
-  try {
-    const res = await fetch(url, { cache: 'no-store', headers: authHeaders(), signal: ctl.signal });
-    if (!res.ok) throw new Error(`获取AI配置失败 (${res.status})`);
-    return await res.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 测试天翼云大模型连通性 */
-export async function testCoachConnection(params = {}) {
-  const url = `${STOCK_API_BASE}/api/coach/test`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 25000);
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(params),
-      signal: ctl.signal,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || `连接测试失败 (${res.status})`);
-    return data;
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 提交实盘交易流水至天翼云大模型或内置量化规则教练进行复盘诊断 */
-export async function fetchCoachReview(payload = {}) {
-  const url = `${STOCK_API_BASE}/api/coach/review`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 70000);
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(payload),
-      signal: ctl.signal,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || `AI复盘诊断生成失败 (${res.status})`);
-    return data;
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 读取当前登录账号的独立持久化金库 */
-export async function fetchUserVault() {
-  const url = `${STOCK_API_BASE}/api/user/vault`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 5000);
-  try {
-    const res = await fetch(url, { cache: 'no-store', headers: authHeaders(), signal: ctl.signal });
-    if (!res.ok) {
-      const err = new Error(`HTTP ${res.status}`);
-      err.status = res.status;
-      throw err;
-    }
-    return await res.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 原子双写当前登录账号专属金库至服务器磁盘（含每日滚动快照备份） */
-export async function saveUserVault(payload = {}) {
-  const url = `${STOCK_API_BASE}/api/user/vault`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 8000);
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(payload),
-      signal: ctl.signal,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const err = new Error(data.detail || `HTTP ${res.status}`);
-      err.status = res.status;
-      throw err;
-    }
-    return data;
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 获取全市场玄学字辈共振全景天梯榜 */
-export async function fetchMemeRadar() {
-  const url = `${STOCK_API_BASE}/api/stock/meme_radar`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 12000);
-  try {
-    const res = await fetch(url, { cache: 'no-store', signal: ctl.signal });
-    if (!res.ok) throw new Error(`获取字辈雷达失败 (${res.status})`);
-    return await res.json();
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-/* 诊断任意单只个股的玄学宗族血统与共振/孤狼状态 */
-export async function diagnoseStockMeme(query) {
-  const url = `${STOCK_API_BASE}/api/stock/meme_diagnose?query=${encodeURIComponent(query)}`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 10000);
-  try {
-    const res = await fetch(url, { cache: 'no-store', signal: ctl.signal });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || `模因共振体检失败 (${res.status})`);
-    return data;
-  } finally {
-    clearTimeout(t);
-  }
-}
+import { fetchT } from './backendApi.js';
+export * from './authApi.js';
+export * from './backendApi.js';
 
 /* —— 本地代码解析：0 网络请求，纯规则。输入代码这条路完全不依赖检索接口 —— */
 export function tcodeFromCode(code){
@@ -659,27 +77,112 @@ const nowStr = () => getCNClock().timeStr;
 const _flowRing = {};
 let _flowRingDay = '';
 
-/* 记录每只个股盘口与内外盘增量快照环形缓冲（零额外请求，供压单暗吸/托单诱多先导引擎使用） */
+export function resetOrderFlowRing(code = null) {
+  if (!code) {
+    Object.keys(_flowRing).forEach((k) => delete _flowRing[k]);
+    return;
+  }
+  const code6 = String(code).replace(/\D/g, '').padStart(6, '0');
+  delete _flowRing[code6];
+}
+
+export function book5TimeNum(book5) {
+  const digits = String(book5?.updatedAt || '').replace(/\D/g, '');
+  if (digits.length >= 14) return Number(digits.slice(0, 14)) || 0;
+  if (digits.length >= 8) return Number(digits.padEnd(14, '0')) || 0;
+  return 0;
+}
+
+function _book5Changed(a, b) {
+  if (!a || !b) return true;
+  if (a.updatedAt !== b.updatedAt) return true;
+  if (a.price !== b.price || a.outer !== b.outer || a.inner !== b.inner) return true;
+  if (a.bidVolSum !== b.bidVolSum || a.askVolSum !== b.askVolSum) return true;
+  for (let i = 0; i < 5; i++) {
+    if ((a.bids?.[i]?.price || 0) !== (b.bids?.[i]?.price || 0) || (a.bids?.[i]?.vol || 0) !== (b.bids?.[i]?.vol || 0)) return true;
+    if ((a.asks?.[i]?.price || 0) !== (b.asks?.[i]?.price || 0) || (a.asks?.[i]?.vol || 0) !== (b.asks?.[i]?.vol || 0)) return true;
+  }
+  return false;
+}
+
+/* 严格单调比较：拒绝比当前已持有盘口更旧的副本（杜绝 ifzq 慢缓存覆盖 qt.gtimg.cn） */
+export function isBook5Fresher(candidate, current) {
+  if (!candidate) return false;
+  if (!current) return true;
+  const candTs = book5TimeNum(candidate);
+  const curTs = book5TimeNum(current);
+  if (candTs > 0 && curTs > 0) {
+    if (candTs < curTs) return false;
+    if (candTs > curTs) return true;
+  }
+  // 同一秒时间戳或无时间戳时，拒绝内外盘累计倒退的旧快照
+  if ((candidate.outer || 0) < (current.outer || 0) || (candidate.inner || 0) < (current.inner || 0)) {
+    return false;
+  }
+  // 若来自同秒的次级源(min)而当前已是主源(qt)，保留主源不覆写
+  if (candTs === curTs && candidate.source === 'min' && current.source === 'qt' && !_book5Changed(candidate, current)) {
+    return false;
+  }
+  return true;
+}
+
+/* 安全写入更新鲜的五档快照，同时自动保留上一拍 _prevBook5 供盘口计算各档挂单增减 Δ手 */
+export function applyFresherBook5(s, nextBook5, opts = {}) {
+  if (!s || !nextBook5) return false;
+  const cur = s._book5 || null;
+  if (!isBook5Fresher(nextBook5, cur)) return false;
+  if (cur && _book5Changed(cur, nextBook5)) {
+    s._prevBook5 = cur;
+  }
+  s._book5 = nextBook5;
+  if (opts.allowRecordFlow && s.code) {
+    recordOrderFlowSample(s.code, nextBook5);
+  }
+  return true;
+}
+
+/* 记录每只个股盘口与内外盘增量快照环形缓冲（按 updatedAt 单调递增防护，绝不被双源乱序误清空） */
 export function recordOrderFlowSample(codeRaw, book5, now = Date.now()) {
-  if (!book5 || !(book5.price > 0)) return;
+  if (!book5 || (!(book5.price > 0) && !book5.isAuction)) return;
   const code6 = String(codeRaw || '').replace(/\D/g, '').padStart(6, '0');
   if (!/^\d{6}$/.test(code6)) return;
-  const today = todayStr();
+  const today = todayStr(now);
   if (_flowRingDay !== today) {
     Object.keys(_flowRing).forEach((k) => delete _flowRing[k]);
     _flowRingDay = today;
   }
   const ring = _flowRing[code6] || (_flowRing[code6] = []);
+  const tsNum = book5TimeNum(book5);
+  const dayKey = tsNum > 0 ? String(tsNum).slice(0, 8) : today.replace(/-/g, '');
   const lastSnap = ring[ring.length - 1];
-  if (lastSnap && (book5.outer < lastSnap.outer || book5.inner < lastSnap.inner)) {
-    ring.length = 0; // 跨日清零重置保护
+
+  if (lastSnap) {
+    // 1) 真实跨日：清空重录
+    if (lastSnap.dayKey && dayKey && dayKey !== lastSnap.dayKey) {
+      if (dayKey < lastSnap.dayKey) return; // 拒绝历史日旧数据
+      ring.length = 0;
+    } else if (tsNum > 0 && lastSnap.tsNum > 0 && tsNum < lastSnap.tsNum) {
+      // 2) 同日乱序旧包（例如 ifzq 延迟 3 秒返回）：直接忽略，严禁误清空环形队列
+      return;
+    } else if (book5.outer < lastSnap.outer || book5.inner < lastSnap.inner) {
+      // 3) 仅在时间严格前进且外/内盘均归零式清零（早盘开盘重置）时才清队列，否则按乱序旧包丢弃
+      const isOpenReset = tsNum > lastSnap.tsNum && (book5.outer + book5.inner) <= 50 && (lastSnap.outer + lastSnap.inner) > 500;
+      if (isOpenReset) {
+        ring.length = 0;
+      } else {
+        return;
+      }
+    }
   }
+
   const curLast = ring[ring.length - 1];
   const flowChanged = !curLast || book5.outer !== curLast.outer || book5.inner !== curLast.inner;
   if (!curLast || now - curLast.at >= 4500 || flowChanged) {
     ring.push({
       at: now,
-      price: book5.price,
+      tsNum,
+      dayKey,
+      price: book5.price || book5.auctionMatchPrice || 0,
       outer: book5.outer,
       inner: book5.inner,
       bidVolSum: book5.bidVolSum,
@@ -695,13 +198,16 @@ export function recordOrderFlowSample(codeRaw, book5, now = Date.now()) {
   }
 }
 
-/* 解析腾讯 qt 数组中的五档买卖盘口、委比委差、内外盘与涨跌停封单额 */
-export function parseOrderBook5(f) {
+/* 解析腾讯 qt 数组中的五档买卖盘口、集合竞价未匹配量、委比委差、内外盘、点差与涨跌停封单额 */
+export function parseOrderBook5(f, opts = {}) {
   if (!Array.isArray(f) || f.length < 29) return null;
+  const { recordFlow = true, source = 'qt' } = opts || {};
+  const nameRaw = String(f[1] || '');
+  const code6 = String(f[2] || '').replace(/\D/g, '').padStart(6, '0');
   const price = +f[3] || 0;
   const prevClose = +f[4] || 0;
-  const outer = +f[7] || 0;
-  const inner = +f[8] || 0;
+  const outer = Math.max(0, Math.round(+f[7] || 0));
+  const inner = Math.max(0, Math.round(+f[8] || 0));
   const ceiling = +f[47] || 0;
   const floor = +f[48] || 0;
   const CN_NUM = ['一', '二', '三', '四', '五'];
@@ -726,41 +232,91 @@ export function parseOrderBook5(f) {
   const totalVol = bidVolSum + askVolSum;
   if (totalVol <= 0 && price <= 0) return null;
 
-  const weiCha = bidVolSum - askVolSum;
-  const weiBi = totalVol > 0 ? +(((bidVolSum - askVolSum) / totalVol) * 100).toFixed(1) : 0;
-  const bidRatio = totalVol > 0 ? Math.max(4, Math.min(96, Math.round((bidVolSum / totalVol) * 100))) : 50;
-  const maxLvVol = Math.max(1, ...bids.map((x) => x.vol), ...asks.map((x) => x.vol));
-  const wallThreshold = Math.max(500, Math.round((totalVol / 10) * 2.2));
+  const b1 = bids[0];
+  const b2 = bids[1];
+  const a1 = asks[0];
+  const a2 = asks[1];
+
+  // 集合竞价撮合态识别（09:15-09:25 / 14:57-15:00：买一价===卖一价>0，买二/卖二 price===0 为未匹配挂单量）
+  const isAuction = Boolean(
+    b1.price > 0 && a1.price > 0 && Math.abs(b1.price - a1.price) <= 0.001
+  );
+  const auctionMatchPrice = isAuction ? b1.price : 0;
+  const auctionMatchVol = isAuction ? Math.min(b1.vol, a1.vol) : 0;
+  const unmatchedBuy = isAuction
+    ? (b2 && b2.vol > 0 && !(b2.price > 0) ? b2.vol : Math.max(0, b1.vol - a1.vol))
+    : 0;
+  const unmatchedSell = isAuction
+    ? (a2 && a2.vol > 0 && !(a2.price > 0) ? a2.vol : Math.max(0, a1.vol - b1.vol))
+    : 0;
+
+  const effBidVol = isAuction ? unmatchedBuy : bidVolSum;
+  const effAskVol = isAuction ? unmatchedSell : askVolSum;
+  const effTotalVol = effBidVol + effAskVol;
+  const isEmpty = !isAuction && totalVol <= 0;
+
+  const weiCha = effBidVol - effAskVol;
+  const weiBi = effTotalVol > 0 ? +(((effBidVol - effAskVol) / effTotalVol) * 100).toFixed(1) : 0;
+  let bidRatio = 50;
+  if (effTotalVol > 0) {
+    if (effAskVol === 0 && effBidVol > 0) bidRatio = 100;
+    else if (effBidVol === 0 && effAskVol > 0) bidRatio = 0;
+    else bidRatio = Math.max(4, Math.min(96, Math.round((effBidVol / effTotalVol) * 100)));
+  }
+
+  const allVols = [...bids.map((x) => x.vol), ...asks.map((x) => x.vol)];
+  const maxLvVol = Math.max(1, ...allVols);
+  const posVolsDesc = allVols.filter((v) => v > 0).sort((x, y) => y - x);
+  // 单档巨额封单/大墙超过次大档 5 倍时，用次大档×1.35 作为厚度条基准，避免其余 4 档被压成 4%
+  const scaleMaxVol =
+    posVolsDesc.length >= 2 && posVolsDesc[0] > posVolsDesc[1] * 5
+      ? Math.max(1, Math.round(posVolsDesc[1] * 1.35))
+      : maxLvVol;
+
+  // 大单墙阈值：金额下限(≥80万元) + 五档均量×2.2 双口径，解决高低价股手数失真
+  const refPx = price > 0 ? price : (prevClose > 0 ? prevClose : (b1.price || a1.price || 10));
+  const minLotsByAmt = Math.max(50, Math.min(5000, Math.ceil(800000 / Math.max(1, refPx * 100))));
+  const wallThreshold = Math.max(minLotsByAmt, Math.round((totalVol / 10) * 2.2));
+
+  // 五档挂单总金额与买卖一档点差（用于做T滑点评估）
+  const bidAmtSum = Math.round(bids.reduce((a, x) => a + (x.price > 0 ? x.price * x.vol * 100 : 0), 0));
+  const askAmtSum = Math.round(asks.reduce((a, x) => a + (x.price > 0 ? x.price * x.vol * 100 : 0), 0));
+  let spreadPx = 0;
+  let spreadPct = 0;
+  if (!isAuction && a1.price > 0 && b1.price > 0 && a1.price >= b1.price) {
+    spreadPx = +(a1.price - b1.price).toFixed(3);
+    const mid = (a1.price + b1.price) / 2;
+    spreadPct = mid > 0 ? +((spreadPx / mid) * 100).toFixed(2) : 0;
+  }
+
+  // 涨跌停封单判断：有 ceiling/floor 时严格以涨跌停价为准；缺失时按 ST(5%)/北交所(30%)/20cm/主板兜底
+  const isST = /st/i.test(nameRaw);
+  const isBJ = /^(4|8|92)/.test(code6);
+  const is20cm = /^(30|68)/.test(code6);
+  const fallbackLimitPct = isST ? 0.047 : isBJ ? 0.292 : is20cm ? 0.194 : 0.094;
+  const hitCeiling = ceiling > 0
+    ? Math.abs(b1.price - ceiling) <= 0.015
+    : (prevClose > 0 && (b1.price - prevClose) / prevClose >= fallbackLimitPct);
+  const hitFloor = floor > 0
+    ? Math.abs(a1.price - floor) <= 0.015
+    : (prevClose > 0 && (a1.price - prevClose) / prevClose <= -fallbackLimitPct);
 
   let sealType = null;
   let sealVol = 0;
   let sealAmt = 0;
-  const b1 = bids[0];
-  const a1 = asks[0];
-  if (
-    askVolSum === 0 &&
-    b1.vol > 0 &&
-    b1.price > 0 &&
-    ((ceiling > 0 && Math.abs(b1.price - ceiling) <= 0.015) ||
-      (prevClose > 0 && (b1.price - prevClose) / prevClose >= 0.094))
-  ) {
+  if (!isAuction && askVolSum === 0 && b1.vol > 0 && b1.price > 0 && hitCeiling) {
     sealType = 'UP';
     sealVol = b1.vol;
     sealAmt = Math.round(b1.vol * 100 * b1.price);
-  } else if (
-    bidVolSum === 0 &&
-    a1.vol > 0 &&
-    a1.price > 0 &&
-    ((floor > 0 && Math.abs(a1.price - floor) <= 0.015) ||
-      (prevClose > 0 && (a1.price - prevClose) / prevClose <= -0.094))
-  ) {
+  } else if (!isAuction && bidVolSum === 0 && a1.vol > 0 && a1.price > 0 && hitFloor) {
     sealType = 'DOWN';
     sealVol = a1.vol;
     sealAmt = Math.round(a1.vol * 100 * a1.price);
   }
 
   const outBook = {
-    price,
+    source,
+    price: price || auctionMatchPrice,
     prevClose,
     outer,
     inner,
@@ -770,17 +326,28 @@ export function parseOrderBook5(f) {
     asks,
     bidVolSum,
     askVolSum,
+    bidAmtSum,
+    askAmtSum,
     weiCha,
     weiBi,
     bidRatio,
+    isEmpty,
+    isAuction,
+    auctionMatchPrice,
+    auctionMatchVol,
+    unmatchedBuy,
+    unmatchedSell,
+    spreadPx,
+    spreadPct,
     maxLvVol,
+    scaleMaxVol,
     wallThreshold,
     sealType,
     sealVol,
     sealAmt,
     updatedAt: String(f[30] || ''),
   };
-  if (f[2]) {
+  if (recordFlow && f[2]) {
     recordOrderFlowSample(f[2], outBook);
   }
   return outBook;
@@ -804,7 +371,7 @@ export async function fetchQuotes(codes){
                   to:+f[38], pe:+f[39], mcap:+f[44], pb:+f[46], floatSh:+f[72],
                   outer:+f[7], inner:+f[8], vol:+f[6], amt:+f[37],
                   b1_p:+f[9], b1_v:+f[10], a1_p:+f[19], a1_v:+f[20],
-                  book5: parseOrderBook5(f) };
+                  book5: parseOrderBook5(f, { recordFlow: true, source: 'qt' }) };
   });
   return out;
 }
@@ -894,7 +461,7 @@ export async function fetchMinute(tcode){
   const raw = (dd && dd.data) || [];
   const qt = (node && node.qt && node.qt[tcode]) || [];
   const prev = +qt[4] || 0;
-  const book5 = parseOrderBook5(qt);
+  const book5 = parseOrderBook5(qt, { recordFlow: false, source: 'min' });
   const pts = [];
   let lv = 0, la = 0;
   raw.forEach(s=>{
@@ -1043,7 +610,7 @@ export async function loadChart(s, force){
       minData.bench = benchData;
     }
     if (minData && minData.book5) {
-      s._book5 = minData.book5;
+      applyFresherBook5(s, minData.book5, { allowRecordFlow: true });
     }
     if (minData && Array.isArray(minData.pts)) {
       if (minData.pts.length) {
@@ -1104,15 +671,22 @@ export async function refreshSingleFastRt(s){
     };
     AUTO_FIELDS.forEach((k) => { if (man[k]) delete upd[k]; });
     Object.assign(s, upd);
-    if (q.book5) s._book5 = q.book5;
+    if (q.book5) applyFresherBook5(s, q.book5);
+    // 同步当日日K末根实时价，保证 8 秒极速刷新下 computeTA 缓存与技术面一致
+    if (Array.isArray(s._ks) && s._ks.length > 0 && s._ks[s._ks.length - 1]?.date === todayStr()) {
+      const lastK = s._ks[s._ks.length - 1];
+      lastK.close = px;
+      lastK.high = Math.max(+lastK.high || hi, hi);
+      lastK.low = Math.min(+lastK.low || lo, lo);
+    }
   }
   if (minRes.status === 'fulfilled' && minRes.value && Array.isArray(minRes.value.pts)) {
     if (benchRes.status === 'fulfilled' && benchRes.value) {
       minRes.value.bench = benchRes.value;
       s._benchData = benchRes.value;
     }
-    if (!s._book5 && minRes.value.book5) {
-      s._book5 = minRes.value.book5;
+    if (minRes.value.book5) {
+      applyFresherBook5(s, minRes.value.book5, { allowRecordFlow: true });
     }
     if (minRes.value.pts.length) {
       s._lastSessionPts = minRes.value.pts;
@@ -1287,8 +861,8 @@ export async function loadVolMin(s, force){
     if (benchMn) {
       s._benchData = benchMn;
     }
-    if (!s._book5 && mn && mn.book5) {
-      s._book5 = mn.book5;
+    if (mn && mn.book5) {
+      applyFresherBook5(s, mn.book5, { allowRecordFlow: true });
     }
     if (mn && Array.isArray(mn.pts) && mn.pts.length) {
       s._lastSessionPts = mn.pts;
@@ -1812,7 +1386,7 @@ export async function loadStock(s){
   };
   AUTO_FIELDS.forEach(k=>{ if (man[k]) delete upd[k]; });   // 代码/名称始终同步
   Object.assign(s, upd);
-  if (q.book5) s._book5 = q.book5;
+  if (q.book5) applyFresherBook5(s, q.book5);
 
   // 日K 单独取，失败只标记不报错（均线 / K线图 / 指标 全部共用这一份数据）
   let maOk = false;
@@ -1877,8 +1451,11 @@ export async function loadStock(s){
 export function computeTA(s){
   const ks = s._ks;
   if (!ks || ks.length < 30) return null;
+  const tailK = ks[ks.length - 1];
+  const price = +s.price || tailK.close;
+  const taKey = `${s.code || ''}|${ks.length}|${tailK?.date || ''}|${f2(price)}|${+tailK?.high || 0}|${+tailK?.low || 0}|${+s.vol || 0}|${+s.cost || 0}|${+s.to || 0}`;
+  if (s._ta && s._taKey === taKey) return s._ta;
   const closes = ks.map(k=>k.close);
-  const price  = +s.price || closes[closes.length-1];
   const n = closes.length;
 
   // ---- 均线 ----
@@ -2087,7 +1664,7 @@ export function computeTA(s){
   if (r.r6 != null) sc += (r.r6 >= 85 ? -6 : (r.r6 > 55 ? 5 : (r.r6 < 25 ? -2 : 0)));
   sc = Math.max(0, Math.min(100, sc));
 
-  return { v5,v10,v20,v60, mA, ma20Rising, ma20Slope, arrange, macd:macdSig,
+  const taRes = { v5,v10,v20,v60, mA, ma20Rising, ma20Slope, arrange, macd:macdSig,
            /* 绘图用的完整序列（macdSig.dif 是"当前值"，这里是"整条线"，两者不能混用） */
            macdSeries: macd ? { dif:macd.dif, dea:macd.dea, bar:macd.bar } : null,
            bollSeries: boll, bl, pctB, bwDelta, divergence,
@@ -2096,6 +1673,9 @@ export function computeTA(s){
            levels: lv,
            box20, box60, atrV, atrPct, volRatio, volProgress, volState, volShare, breaks, score:sc,
            reversal, ignition };
+  s._ta = taRes;
+  s._taKey = taKey;
+  return taRes;
 }
 
 /* 落盘：只存"人填的"和"选择的"，绘图用的 K 线 / 指标 / 分时 / 逐笔缓存一律不存
@@ -2138,7 +1718,7 @@ async function refreshAll(silent){
   // 时效戳：只要有一只票取到了就推进。全军覆没则不动 —— 顶部会转黄，明示"你看到的是旧数据"。
   if (errs.length < pool.length) stampData();
   if (errs.length){ st.className='db-status err'; st.textContent='部分未更新 → ' + errs.join('；'); }
-  else { st.className='db-status'; st.innerHTML = '行情已更新 <b>' + nowStr() + '</b>　·　来源：腾讯实时行情 + 腾讯前复权K线（日/周/月/分钟）+ 腾讯逐笔明细'; }
+  else { st.className='db-status'; st.textContent = '行情已更新 ' + nowStr() + ' · 来源：腾讯实时行情 + 腾讯前复权K线（日/周/月/分钟）+ 腾讯逐笔明细'; }
   checkPriceAlerts();      // 到价提醒：标题栏永远生效，桌面通知需授权
   checkIntradayAnomalies();// 分时异动 + 3维及以上主力先导强共振 P1 流水
   checkMarketAlerts();     // 大盘异动：5 分钟窗口 + 按振幅标准化
@@ -2153,9 +1733,12 @@ function autoSnapshot(){
   const today = todayStr();
   if ((SNAP||[]).some(x => x.date === today)) return;
   if (!pool.some(s => Math.round(+s.shares||0) > 0)) return;
-  const r = takeSnapshot();
-  if (r){ renderAccount();
-  renderTailBuySection(); console.log('[自动快照] 已记录 ' + r.date + '：总资产 ' + r.total); }
+  const r = typeof window !== 'undefined' && typeof window.takeSnapshot === 'function' ? window.takeSnapshot() : null;
+  if (r){
+    if (typeof window !== 'undefined' && typeof window.renderAccount === 'function') window.renderAccount();
+    if (typeof window !== 'undefined' && typeof window.renderTailBuySection === 'function') window.renderTailBuySection();
+    console.log('[自动快照] 已记录 ' + r.date + '：总资产 ' + r.total);
+  }
 }
 
 /* 网络自检：十三条核心链路分别探测，同时支持 React 状态回显与原生 DOM 兜底 */
@@ -2186,17 +1769,28 @@ export async function selfTest(){
   await probe('估值　datacenter-web',     async ()=> (await fetchValSeries('605128', 60)).length);
   await probe('板块　datacenter-web',     async ()=> (await fetchBoards('605128.SH')).length);
   const ok = rows.every(r => r[1]);
-  const html = rows.map(r =>
-    (r[1] ? '✅' : '❌') + ' ' + r[0] + '　' + (r[1] ? '正常' : '失败') + '　' + r[2] + 'ms' + (r[3] ? '　' + r[3] : '')
-  ).join('<br>') + (ok ? '<br>十三条链路全通：行情 / 检索 / 日周月K / 分钟K / 分时 / 分时量能基准 / 逐笔大单 / 指数 / 指数日K / 历史估值 / 板块归属 全部可用。'
-                       : '<br>结论：检索挂了不影响使用 —— 直接输 <b>6 位代码</b>（如 605128）添加即可，这条路在本地换算，不走检索接口。<br>'
-                         + '指数/估值/板块三条是新链路，若失败则第四条闸门、估值分位、板块归属会显示"数据不足"，不影响三闸门与做T价位计算。');
+  const items = rows.map(r => ({
+    label: String(r[0] || ''),
+    ok: Boolean(r[1]),
+    ms: Number(r[2]) || 0,
+    err: r[3] ? String(r[3]) : '',
+  }));
+  const summaryLines = ok
+    ? ['十三条链路全通：行情 / 检索 / 日周月K / 分钟K / 分时 / 分时量能基准 / 逐笔大单 / 指数 / 指数日K / 历史估值 / 板块归属 全部可用。']
+    : [
+        '结论：检索挂了不影响使用 —— 直接输 6 位代码（如 605128）添加即可，这条路在本地换算，不走检索接口。',
+        '指数/估值/板块三条是新链路，若失败则第四条闸门、估值分位、板块归属会显示"数据不足"，不影响三闸门与做T价位计算。',
+      ];
+  const text = [
+    ...items.map(r => `${r.ok ? '✅' : '❌'} ${r.label}　${r.ok ? '正常' : '失败'}　${r.ms}ms${r.err ? '　' + r.err : ''}`),
+    ...summaryLines,
+  ].join('\n');
   if (st) {
     st.style.display = 'block';
     st.className = ok ? 'db-status' : 'db-status err';
-    st.innerHTML = html;
+    st.textContent = text;
   }
-  return { ok, rows, html };
+  return { ok, rows, items, summaryLines, text };
 }
 
 /* 解析用户输入为标准股票候选（纯函数无全局数组竞争）：6 位代码 0 网络直出，名称/拼音走检索 */
@@ -2288,6 +1882,63 @@ export function setupTimer(){
 }
 
 /* ===================== 核心计算 ===================== */
+const _calcGridHysteresis = {};
+const GRID_HYSTERESIS_BAND = 0.35; // 触及格位并小幅毛刺穿越 0.35 格内锁定原买卖格，杜绝「到价即逃逸」
+
+export function resetCalcGridHysteresis(code = null) {
+  if (!code) {
+    Object.keys(_calcGridHysteresis).forEach((k) => delete _calcGridHysteresis[k]);
+    return;
+  }
+  const code6 = String(code).replace(/\D/g, '').padStart(6, '0');
+  Object.keys(_calcGridHysteresis).forEach((k) => {
+    if (k.includes(`|${code6}|`)) delete _calcGridHysteresis[k];
+  });
+}
+
+function _resolveHysteresisGrid(codeStr, pc, effGrid, gNow, openG) {
+  const day = todayStr();
+  const code6 = String(codeStr || '').replace(/\D/g, '').padStart(6, '0');
+  const key = `${day}|${code6}|${f2(pc)}|${effGrid.toFixed(2)}`;
+  // 清理非当日旧键
+  Object.keys(_calcGridHysteresis).forEach((k) => {
+    if (!k.startsWith(`${day}|`)) delete _calcGridHysteresis[k];
+  });
+
+  let state = _calcGridHysteresis[key];
+  if (!state) {
+    const seed = Number.isFinite(openG) ? openG : gNow;
+    const nearInt = Math.round(seed);
+    if (Math.abs(seed - nearInt) <= 0.25) {
+      state = { kDn1: nearInt - 1, kUp1: nearInt + 1 };
+    } else {
+      state = { kDn1: Math.floor(seed), kUp1: Math.ceil(seed) };
+    }
+    // 若盘中首次打开页面时现价已远离开盘格区，先对齐到当前价所属通道
+    if (gNow < state.kDn1 - GRID_HYSTERESIS_BAND) {
+      const dn = Math.floor(gNow - 0.15);
+      state = { kDn1: dn, kUp1: dn + 1 };
+    } else if (gNow > state.kUp1 + GRID_HYSTERESIS_BAND) {
+      const up = Math.ceil(gNow + 0.15);
+      state = { kDn1: up - 1, kUp1: up };
+    }
+    _calcGridHysteresis[key] = state;
+    return state;
+  }
+
+  // 在 [kDn1 - 0.35, kUp1 + 0.35] 滞回区内保持原买点/卖点不动，确保触价并拐头时不会跳格逃逸
+  if (gNow < state.kDn1 - GRID_HYSTERESIS_BAND) {
+    const dn = Math.floor(gNow - 0.15);
+    state = { kDn1: dn, kUp1: dn + 1 };
+    _calcGridHysteresis[key] = state;
+  } else if (gNow > state.kUp1 + GRID_HYSTERESIS_BAND) {
+    const up = Math.ceil(gNow + 0.15);
+    state = { kDn1: up - 1, kUp1: up };
+    _calcGridHysteresis[key] = state;
+  }
+  return state;
+}
+
 export function calc(s){
   const pc   = +s.prevClose;
   const amp  = pc ? (+s.high - +s.low) / pc * 100 : 0;   // 日内振幅%
@@ -2356,27 +2007,27 @@ export function calc(s){
   );
 
   const gNow = chg / effGrid;
-  const kUp1 = Math.floor(gNow) + 1, kUp2 = kUp1 + 1;   // 现价上方两格 = 压力位
-  const kDn1 = Math.ceil(gNow)  - 1, kDn2 = kDn1 - 1;   // 现价下方两格 = 支撑位
+  const openG = (pc > 0 && +s.open > 0) ? ((((+s.open - pc) / pc) * 100) / effGrid) : gNow;
+  const { kDn1, kUp1 } = _resolveHysteresisGrid(codeStr, pc, effGrid, gNow, openG);
+  const kUp2 = kUp1 + 1;                                // 现价上方两格 = 压力位（带滞回防逃逸）
+  const kDn2 = kDn1 - 1;                                // 现价下方两格 = 支撑位（带滞回防逃逸）
   let inA  = L(kDn1), inB = L(kDn2);                    // 正T买入区
   let outA = L(kUp1), outB = L(kUp2);                   // 倒T卖出区
   let channelShiftTag = '';
 
   if (isUpChannel && (isFrontLeader || bull) && +s.avg > 0 && +s.price > 0) {
-    // 上升通道前排核心票往往回踩分时均价线即企稳拉起，适度上移第一买点防踏空
-    const vwapAnchor = clampPx(Math.min(+s.price * 0.998, +s.avg * 0.9965));
-    if (vwapAnchor > inA && (!floorPx || vwapAnchor >= floorPx)) {
+    // 上升通道前排核心票往往回踩分时均价线即企稳拉起，适度上移第一买点贴近均价线（不再随现价下逃）
+    const vwapAnchor = clampPx(+s.avg * 0.9965);
+    if (vwapAnchor > inA && vwapAnchor < outA * 0.995 && (!floorPx || vwapAnchor >= floorPx)) {
       inB = clampPx(Math.min(vwapAnchor * (1 - effGrid / 120), inA));
       inA = vwapAnchor;
       channelShiftTag = '📈 上升前排·买点贴均线';
     }
   } else if (isDownChannel && pc > 0) {
-    // 弱势/下跌通道：买点下移只接极端分歧，卖点前移见好就收
+    // 弱势/下跌通道：买点下移只接极端分歧，卖点前移见好就收（锚定网格而非跟随现价逃逸）
     inA = clampPx(inA * (1 - (effGrid * 0.35) / 100));
     inB = clampPx(inB * (1 - (effGrid * 0.35) / 100));
-    if (+s.price > 0) {
-      outA = clampPx(Math.max(+s.price * 1.004, outA * (1 - (effGrid * 0.25) / 100)));
-    }
+    outA = clampPx(Math.max(inA * (1 + (effGrid * 0.75) / 100), outA * (1 - (effGrid * 0.25) / 100)));
     channelShiftTag = '🛡️ 弱势通道·严进快出';
   }
 
@@ -3042,11 +2693,10 @@ function pushSystemAlertRecord(entry){
 }
 
 export function checkPriceAlerts(targetPool = null){
-  if (isAlertMuted()) {
-    if (typeof document !== 'undefined' && document.title !== APP_PAGE_TITLE) {
-      document.title = APP_PAGE_TITLE;
-    }
-    return; // 上班免打扰模式：关闭声音、弹窗、气泡及标题闪烁
+  const muted = isAlertMuted();
+  const isLiveWatch = checkAShareLiveWatchNow();
+  if (muted && typeof document !== 'undefined' && document.title !== APP_PAGE_TITLE) {
+    document.title = APP_PAGE_TITLE;
   }
   const list = Array.isArray(targetPool) ? targetPool : pool;
   if (!Array.isArray(list) || !list.length) return;
@@ -3061,19 +2711,20 @@ export function checkPriceAlerts(targetPool = null){
     let c;
     try { c = calc(s); } catch (_) { return; }
 
-    // 1) 持仓止损红线检查（最高优先级 P0）
-    if (held && c.slA > 0 && p <= c.slA * (1 + NEAR_PCT * 0.5)) {
-      const dev = Math.abs(p - c.slA) / c.slA;
+    // 1) 持仓止损红线检查（最高优先级 P0，兼容主池 slA 与尾盘/手工 stop）
+    const effStop = +s.manual?.stop > 0 ? +s.manual.stop : (+s.stop > 0 ? +s.stop : (c.slA > 0 ? c.slA : 0));
+    if (held && effStop > 0 && p <= effStop * (1 + NEAR_PCT * 0.5)) {
+      const dev = Math.abs(p - effStop) / effStop;
       candidates.push({
         cdKey: `${code6}|stop`,
         code: code6,
         name: s.name || code6,
         priority: 'P0',
         label: '触及止损线',
-        lv: c.slA,
+        lv: effStop,
         p,
         dev,
-        summary: `持仓跌破/触及防守止损线 ¥${f2(c.slA)}，严防深套，请按纪律执行止损或反抽减仓`,
+        summary: `持仓跌破/触及防守止损线 ¥${f2(effStop)}，严防深套，请按纪律执行止损或反抽减仓`,
       });
     }
 
@@ -3259,8 +2910,8 @@ export function checkPriceAlerts(targetPool = null){
 
   candidates.sort((a, b) => (PRIO_RANK[b.priority] - PRIO_RANK[a.priority]) || (a.dev - b.dev));
 
-  const activeTitleHit = candidates.find((h) => h.priority === 'P0' || h.priority === 'P1');
-  if (typeof document !== 'undefined') {
+  if (!muted && isLiveWatch && typeof document !== 'undefined') {
+    const activeTitleHit = candidates.find((h) => h.priority === 'P0' || h.priority === 'P1');
     document.title = activeTitleHit
       ? `${activeTitleHit.priority === 'P0' ? '🚨' : '🎯'}${activeTitleHit.name} ${activeTitleHit.p.toFixed(2)} ${activeTitleHit.label}`
       : APP_PAGE_TITLE;
@@ -3268,6 +2919,8 @@ export function checkPriceAlerts(targetPool = null){
 
   let highestFiredTone = null;
   candidates.forEach((h) => {
+    // 上班免打扰模式仅静音声音/系统弹窗/标题闪烁与 P1/P2 提醒，P0 救命级风控始终落库并弹出站内红色横幅
+    if (muted && h.priority !== 'P0') return;
     if (!shouldFirePriceAlert(h.cdKey, h.priority, now, h.cdMs || PRICE_ALERT_CD_MS)) return;
 
     pushSystemAlertRecord({
@@ -3284,25 +2937,27 @@ export function checkPriceAlerts(targetPool = null){
       summary: h.summary,
     });
 
-    if (h.priority === 'P0' || h.priority === 'P1') {
-      if (!highestFiredTone || PRIO_RANK[h.priority] > PRIO_RANK[highestFiredTone]) {
+    if (!muted && (h.priority === 'P0' || h.priority === 'P1')) {
+      if (isLiveWatch && (!highestFiredTone || PRIO_RANK[h.priority] > PRIO_RANK[highestFiredTone])) {
         highestFiredTone = h.priority;
       }
       const msg = `${h.priority === 'P0' ? '🚨' : '🎯'} ${h.name} ¥${h.p.toFixed(2)} · ${h.label}（${h.summary}）`;
       if (h.priority === 'P0') toastErr(msg);
       else toastWarn(msg);
 
-      try {
-        if (typeof window !== 'undefined' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-          new Notification(`${h.priority === 'P0' ? '🚨 P0持仓风控' : '🎯 P1确认信号'}: ${h.name} ${h.label}`, {
-            body: h.summary,
-          });
-        }
-      } catch (_) {}
+      if (isLiveWatch) {
+        try {
+          if (typeof window !== 'undefined' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            new Notification(`${h.priority === 'P0' ? '🚨 P0持仓风控' : '🎯 P1确认信号'}: ${h.name} ${h.label}`, {
+              body: h.summary,
+            });
+          }
+        } catch (_) {}
+      }
     }
   });
 
-  if (highestFiredTone) {
+  if (highestFiredTone && !muted && isLiveWatch) {
     try { playAlertTone(highestFiredTone); } catch (_) {}
   }
 }
@@ -3552,7 +3207,8 @@ export function checkIntradayAnomalies(targetPool = null){
     _anomCooldown[cdKey] = now;
     triggered.push({ stock: s, anom });
 
-    if (!muted) {
+    const isLiveWatch = checkAShareLiveWatchNow();
+    if (!muted || anom.priority === 'P0') {
       pushSystemAlertRecord({
         id: now + Math.random(),
         category: 'anomaly',
@@ -3569,24 +3225,26 @@ export function checkIntradayAnomalies(targetPool = null){
         summary: anom.summary,
       });
 
-      if (anom.priority === 'P0' || anom.priority === 'P1') {
-        if (!highestTone || PRIO_RANK[anom.priority] > PRIO_RANK[highestTone]) {
+      if (!muted && (anom.priority === 'P0' || anom.priority === 'P1')) {
+        if (isLiveWatch && (!highestTone || PRIO_RANK[anom.priority] > PRIO_RANK[highestTone])) {
           highestTone = anom.priority;
         }
         const toastMsg = `${anom.badge} · ${s.name || code6} 现价 ¥${px.toFixed(2)}（${anom.summary}）`;
         if (anom.type === 'rocket_up') toastOk(toastMsg);
         else toastErr(toastMsg);
 
-        if (typeof document !== 'undefined') {
+        if (isLiveWatch && typeof document !== 'undefined') {
           document.title = `${anom.priority === 'P0' ? '🚨' : '🚀'}${s.name || code6} ${anom.label} ${anom.deltaPct > 0 ? '+' : ''}${anom.deltaPct}%`;
         }
-        try {
-          if (typeof window !== 'undefined' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-            new Notification(`${anom.badge}: ${s.name || code6} (¥${px.toFixed(2)})`, {
-              body: anom.summary,
-            });
-          }
-        } catch (_) {}
+        if (isLiveWatch) {
+          try {
+            if (typeof window !== 'undefined' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+              new Notification(`${anom.badge}: ${s.name || code6} (¥${px.toFixed(2)})`, {
+                body: anom.summary,
+              });
+            }
+          } catch (_) {}
+        }
       }
     }
   });
@@ -3769,11 +3427,15 @@ export function checkMarketAlerts(){
       const cdKey = `${item.tc}|plunge`;
       if (_mktAlertCd[cdKey] && now - _mktAlertCd[cdKey] < 15 * 60 * 1000) return;
       _mktAlertCd[cdKey] = now;
-      if (!muted) {
-        const prio = hasAnyHolding ? 'P0' : 'P1';
+      const prio = hasAnyHolding ? 'P0' : 'P1';
+      if (!muted || prio === 'P0') {
         const summary = `${item.label} 5分钟急挫 ${dPct.toFixed(2)}%（现报 ${item.price.toFixed(2)}），谨防泥沙俱下，暂停正T低吸`;
-        toastErr(`🚨 大盘急杀预警 · ${summary}`);
-        try { playAlertTone(prio); } catch (_) {}
+        if (!muted) {
+          toastErr(`🚨 大盘急杀预警 · ${summary}`);
+          if (checkAShareLiveWatchNow()) {
+            try { playAlertTone(prio); } catch (_) {}
+          }
+        }
         pushSystemAlertRecord({
           id: now + Math.random(),
           category: 'anomaly',
@@ -3957,7 +3619,11 @@ export function tRealOf(code, logsOverride = null){
 
     const netVal = (r.net !== undefined && r.net !== null && r.net !== '')
       ? Number(r.net)
-      : ((+r.sell - +r.buy) * (+r.qty || 0) - ((+r.sell + +r.buy) * (+r.qty || 0) * 0.0011));
+      : (() => {
+          const b = +r.buy || 0, s = +r.sell || 0, q = +r.qty || 0;
+          const { totalFee } = calculateAShareFees({ side: 'round', buyAmt: b * q, sellAmt: s * q });
+          return Math.round(((s - b) * q - totalFee) * 100) / 100;
+        })();
     if (Number.isFinite(netVal)) {
       sum += netVal;
       n += 1;
@@ -3995,6 +3661,16 @@ export function posCalc(s){
 /* 判断当前是否处于 A 股盘中连续竞价交易时段（交易日北京时间 09:30-11:30, 13:00-15:00，自动跳过法定节假日） */
 export function isAShareTradingNow(now = new Date()) {
   return checkAShareTradingNow(now);
+}
+
+/* 判断当前是否处于 A 股早盘/尾盘集合竞价时段 */
+export function isAShareAuctionNow(now = new Date()) {
+  return checkAShareAuctionNow(now);
+}
+
+/* 判断当前是否处于 A 股盘口实时盯盘时段（含 09:15-09:29 集合竞价 + 连续竞价） */
+export function isAShareLiveWatchNow(now = new Date()) {
+  return checkAShareLiveWatchNow(now);
 }
 
 /**
@@ -4107,8 +3783,10 @@ export function computeAuctionSignalLead(s, nowDate = new Date()) {
     const netUnmatchedLots = unmatchedBuy - unmatchedSell;
     const isNoCancelLock = (mins >= 560 && mins <= 566) || (mins >= 897 && mins <= 901);
     const isTailAuction = mins >= 896 && mins <= 901;
+    // 按金额标准化未匹配净单门槛（至少约 30 万元，高价股不漏报、低价股防噪音）
+    const minAucLots = Math.max(80, Math.min(1200, Math.round(300000 / Math.max(1, indPx * 100))));
 
-    if (netUnmatchedLots >= 300 && indGapPct >= 0.4) {
+    if (netUnmatchedLots >= minAucLots && indGapPct >= 0.4) {
       return {
         type: isTailAuction ? 'TAIL_AUCTION_RUSH' : 'AUCTION_UNMATCH_BUY',
         tag: isTailAuction
@@ -4121,7 +3799,7 @@ export function computeAuctionSignalLead(s, nowDate = new Date()) {
         desc: `竞价匹配价¥${f2(indPx)}(${indGapPct >= 0 ? '+' : ''}${indGapPct.toFixed(2)}%)，未匹配净买单+${netUnmatchedLots}手${isNoCancelLock ? '(不可撤单真金挂买)' : '(09:20前留意撤单)'}`,
       };
     }
-    if (netUnmatchedLots <= -300 && indGapPct <= -0.4) {
+    if (netUnmatchedLots <= -minAucLots && indGapPct <= -0.4) {
       return {
         type: 'AUCTION_UNMATCH_SELL',
         tag: isNoCancelLock ? '🚨 09:20未匹配核压' : '⚠️ 竞价未匹配卖压',
@@ -4223,6 +3901,7 @@ export function computeLeadingMomentum(s, now = Date.now()) {
   let dInner = 0;
   let dPxPct = 0;
   let isIncremental = false;
+  const minIncrLots = Math.max(10, Math.min(120, Math.round(50000 / Math.max(1, (px || pc || 10) * 100))));
   if (ring.length >= 2) {
     const lastSnap = ring[ring.length - 1];
     const refSnap =
@@ -4233,7 +3912,7 @@ export function computeLeadingMomentum(s, now = Date.now()) {
       if (refSnap.price > 0) {
         dPxPct = ((px - refSnap.price) / refSnap.price) * 100;
       }
-      if (dOuter + dInner >= 30) {
+      if (dOuter + dInner >= minIncrLots) {
         isIncremental = true;
       }
     }

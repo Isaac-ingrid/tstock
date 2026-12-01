@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import contextlib
 import datetime
 import time
@@ -19,8 +20,9 @@ from .strong_herd import build_strong_herd_and_themes, format_zt_stat_tag, parse
 from .trade_calendar import cn_now_str, cn_today_ymd, get_market_calendar_snapshot, is_trade_day, recent_trade_dates
 
 # 内存缓存：SWR 双层架构（15s 内秒回新鲜值；15s~180s 秒回旧值并后台静默刷新，彻底消除前端周期性卡顿）
-_LIMITUP_CACHE: Dict[str, Tuple[float, float, dict]] = {}
-_LIMITUP_STALE_BACKUP: Dict[str, dict] = {}
+_MAX_LIMITUP_CACHE_ENTRIES = 64
+_LIMITUP_CACHE: "OrderedDict[str, Tuple[float, float, dict]]" = OrderedDict()
+_LIMITUP_STALE_BACKUP: "OrderedDict[str, dict]" = OrderedDict()
 _LIMITUP_INFLIGHT: Dict[str, asyncio.Task] = {}
 _CACHE_LOCK = asyncio.Lock()
 _INFLIGHT_LOCK = asyncio.Lock()
@@ -244,7 +246,7 @@ async def get_limitup_pool(
             _LIMITUP_CACHE.pop(cache_key, None)
 
     task = await _ensure_inflight_task()
-    return await task
+    return await asyncio.shield(task)
 
 
 async def _synthesize_qq_zt_pool(client: httpx.AsyncClient, qq_snap: dict, fallback_date: str) -> Tuple[str, List[dict], List[dict], List[dict], int]:
@@ -617,14 +619,14 @@ async def _build_limitup_pool_inner(
             buy_level = "不可买"
         elif is_auction_buy:
             buy_window = "AUCTION"
-            buy_tag = "🌅 09:25 竞价可买"
-            buy_action = "09:25 竞价定盘放量超预期，09:30 开盘第一秒直接挂市价单抢筹打入！"
-            buy_level = "极佳买点"
+            buy_tag = "🌅 早盘换手快速封板"
+            buy_action = "早盘放量快速封板（注意：换手率为当日累计口径，竞价介入须核对09:25真实竞价量能并设限价保护带，严禁盲挂市价单！）"
+            buy_level = "强关注买点"
         elif is_rush_buy:
             buy_window = "RUSH"
-            buy_tag = "⚡ 09:30-09:40 开盘秒板扫板"
-            buy_action = "开盘放量直冲涨停，现价达 +8.5%~+9.5% 瞬间挂涨停价扫板打入！"
-            buy_level = "极佳买点"
+            buy_tag = "⚡ 09:30-09:40 开盘秒板观察"
+            buy_action = "开盘放量冲板，须确认板块助攻与封单强度后按限价纪律分批试错，严禁脱离计划追高打满！"
+            buy_level = "强关注买点"
         elif is_reseal_buy:
             buy_window = "RESEAL"
             buy_tag = "🔄 炸板回封打板"
@@ -1088,7 +1090,13 @@ async def _build_limitup_pool_inner(
     stale_exp = now_done + max(ttl_val, SWR_WINDOW_TTL)
     async with _CACHE_LOCK:
         _LIMITUP_CACHE[cache_key] = (fresh_exp, stale_exp, result)
+        _LIMITUP_CACHE.move_to_end(cache_key)
+        while len(_LIMITUP_CACHE) > _MAX_LIMITUP_CACHE_ENTRIES:
+            _LIMITUP_CACHE.popitem(last=False)
         if raw_pool or (up_count + down_count) > 0:
             _LIMITUP_STALE_BACKUP[cache_key] = result
+            _LIMITUP_STALE_BACKUP.move_to_end(cache_key)
+            while len(_LIMITUP_STALE_BACKUP) > _MAX_LIMITUP_CACHE_ENTRIES:
+                _LIMITUP_STALE_BACKUP.popitem(last=False)
 
     return result

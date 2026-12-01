@@ -98,6 +98,22 @@ class BoundedTTLCache(Generic[K, V]):
                 while len(self._store) > self._maxsize:
                     self._store.popitem(last=False)
 
+    async def set_many(self, items: Dict[K, V], ttl: Optional[float] = None) -> None:
+        if not items:
+            return
+        exp = time.monotonic() + (self._default_ttl if ttl is None else float(ttl))
+        async with self._lock:
+            for key, value in items.items():
+                self._store[key] = (exp, value)
+                self._store.move_to_end(key)
+            if len(self._store) > self._maxsize:
+                now = time.monotonic()
+                expired = [k for k, (e, _) in self._store.items() if e <= now]
+                for k in expired:
+                    self._store.pop(k, None)
+                while len(self._store) > self._maxsize:
+                    self._store.popitem(last=False)
+
     async def clear(self) -> None:
         async with self._lock:
             self._store.clear()
@@ -108,7 +124,7 @@ class BoundedTTLCache(Generic[K, V]):
 
 _KLINE_CACHE: BoundedTTLCache[Tuple[str, int, int], List[dict]] = BoundedTTLCache(maxsize=2048, default_ttl=300.0)
 _KLINE_SUPERSLICE_CACHE: BoundedTTLCache[Tuple[str, int], Tuple[int, List[dict]]] = BoundedTTLCache(maxsize=2048, default_ttl=300.0)
-_QUOTE_CACHE: BoundedTTLCache[str, dict] = BoundedTTLCache(maxsize=4096, default_ttl=5.0)
+_QUOTE_CACHE: BoundedTTLCache[str, dict] = BoundedTTLCache(maxsize=6500, default_ttl=5.0)
 _QQ_MARKET_SNAP_CACHE: BoundedTTLCache[str, dict] = BoundedTTLCache(maxsize=4, default_ttl=12.0)
 _QQ_SNAP_INFLIGHT: Dict[str, asyncio.Task] = {}
 _QQ_SNAP_LOCK = asyncio.Lock()
@@ -724,6 +740,7 @@ async def fetch_tencent_market_snapshot(
         up_c = 0
         dn_c = 0
         fl_c = 0
+        quote_batch: Dict[str, dict] = {}
         for g in groups:
             if not isinstance(g, list):
                 continue
@@ -738,25 +755,23 @@ async def fetch_tencent_market_snapshot(
                 qd = item.get("qdate")
                 if qd:
                     date_counts[qd] = date_counts.get(qd, 0) + 1
-                await _QUOTE_CACHE.set(
-                    item["code"],
-                    {
-                        "code": item["code"],
-                        "tcode": item["tcode"],
-                        "name": item["name"],
-                        "price": item["price"],
-                        "prevClose": item["prevClose"],
-                        "open": item["open"],
-                        "high": item["high"],
-                        "low": item["low"],
-                        "chg": item["chg"],
-                        "amount": item["amount"],
-                        "turnover": item["turnover"],
-                        "mcap": item["mcap"],
-                        "vr": item["vr"],
-                    },
-                    ttl=max(4.0, ttl * 0.6),
-                )
+                quote_batch[item["code"]] = {
+                    "code": item["code"],
+                    "tcode": item["tcode"],
+                    "name": item["name"],
+                    "price": item["price"],
+                    "prevClose": item["prevClose"],
+                    "open": item["open"],
+                    "high": item["high"],
+                    "low": item["low"],
+                    "chg": item["chg"],
+                    "amount": item["amount"],
+                    "turnover": item["turnover"],
+                    "mcap": item["mcap"],
+                    "vr": item["vr"],
+                }
+        if quote_batch:
+            await _QUOTE_CACHE.set_many(quote_batch, ttl=max(4.0, ttl * 0.6))
 
         dominant_date = max(date_counts.items(), key=lambda kv: kv[1])[0] if date_counts else ""
         snap_obj = {
@@ -778,7 +793,7 @@ async def fetch_tencent_market_snapshot(
             _QQ_SNAP_INFLIGHT[cache_key] = task
 
     try:
-        return await task
+        return await asyncio.shield(task)
     finally:
         async with _QQ_SNAP_LOCK:
             if _QQ_SNAP_INFLIGHT.get(cache_key) is task and task.done():

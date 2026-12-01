@@ -21,6 +21,7 @@ export default function LedgerPage({
   todayArchived,
   onExport,
   onImportClick,
+  onOpenBrokerImport,
   onSelectStock,
   onJumpDiagnosis,
 }) {
@@ -43,6 +44,7 @@ export default function LedgerPage({
         todayArchived={todayArchived}
         onExport={onExport}
         onImportClick={onImportClick}
+        onOpenBrokerImport={onOpenBrokerImport}
         onSelectStock={onSelectStock}
         onJumpDiagnosis={onJumpDiagnosis}
       />

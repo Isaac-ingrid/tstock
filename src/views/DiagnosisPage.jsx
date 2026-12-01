@@ -9,7 +9,7 @@ import {
   loadChart,
   loadStock,
   refreshSingleFastRt,
-  isAShareTradingNow,
+  isAShareLiveWatchNow,
 } from '../services/api.js';
 import ChartCanvas from '../components/ChartCanvas.jsx';
 import KlinePatternBadges from '../components/KlinePatternBadges.jsx';
@@ -886,7 +886,7 @@ export default function DiagnosisPage({
     const timer = setInterval(async () => {
       const target = diagStockRef.current;
       if (inFlight || !target || (target.p || 'rt') !== 'rt') return;
-      if (!isAShareTradingNow()) return;
+      if (!isAShareLiveWatchNow()) return;
       inFlight = true;
       try {
         await refreshSingleFastRt(target);

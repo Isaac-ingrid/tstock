@@ -349,13 +349,37 @@ function OrderSizingCalc({
     stockName: stock.name,
   });
 
-  // 以损定仓：按「最大可承受亏损 = 总资产 × riskPct%」反推整手预算
+  // 以损定仓：引入隔夜跳空风险下限 max(止损距离%, 0.5*ATR14%, 3.0%)，并受单票30%及总仓上限双重截断
   const applyRiskSizing = (riskPct) => {
     const rps = eNum - sNum;
-    if (rps <= 0.005) return;
+    if (rps <= 0.005 || eNum <= 0) return;
+    let atrPct = 0;
+    const ks = Array.isArray(stock?._ks) ? stock._ks : [];
+    if (ks.length >= 6) {
+      const sl = ks.slice(-15);
+      let sSum = 0;
+      let sCnt = 0;
+      for (let i = 1; i < sl.length; i++) {
+        const pc = +sl[i - 1]?.close || +sl[i]?.open || 0;
+        const hi = +sl[i]?.high || 0;
+        const lo = +sl[i]?.low || 0;
+        if (pc > 0 && hi > 0 && lo > 0) {
+          sSum += (Math.max(hi - lo, Math.abs(hi - pc), Math.abs(lo - pc)) / pc) * 100;
+          sCnt += 1;
+        }
+      }
+      if (sCnt > 0) atrPct = sSum / sCnt;
+    }
+    const stopDistPct = (rps / eNum) * 100;
+    const effRiskDistPct = Math.max(stopDistPct, atrPct * 0.5, 3.0);
+    const effRps = eNum * (effRiskDistPct / 100);
     const maxRiskAmt = (assets * riskPct) / 100;
-    const rawShares = Math.floor(maxRiskAmt / rps / 100) * 100;
-    const nextBudget = Math.max(0, Math.round(rawShares * eNum));
+    const riskBudget = Math.floor(maxRiskAmt / effRps / 100) * 100 * eNum;
+    const remSingleAmt = Math.max(0, (assets * singleMaxPct) / 100 - curSingleMkt);
+    const remTotalAmt = Math.max(0, (assets * allowedCapPct) / 100 - totalMktVal);
+    const cappedAmt = Math.min(riskBudget, remSingleAmt, remTotalAmt);
+    const finalShares = Math.floor(cappedAmt / eNum / 100) * 100;
+    const nextBudget = Math.max(0, Math.round(finalShares * eNum));
     setBudget(String(nextBudget));
   };
 

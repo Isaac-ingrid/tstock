@@ -331,7 +331,7 @@ export function renderPerfTable(){
         <div class="bt-t">✅ 策略二：严格做T（次日冲高脉冲止盈兑现）</div>
         <div class="bt-val up">冲高胜率 ${bt.tTradeWinRate.toFixed(1)}%</div>
         <div class="bt-d">次日冲高平均空间 <b>+${bt.tTradeAvgGain.toFixed(2)}%</b> ｜ 近 80% 标的均出现日内冲高差价</div>
-        <div class="bt-sub">🎯 <b>实战解药：</b>顺应次日冲高挂单高抛做T，把 30% 胜率的亏损策略彻底扭转为 80% 胜率的正期望做T策略！</div>
+        <div class="bt-sub">⚠️ <b>口径提示：</b>“次日盘中冲高”统计的是日内最高价触及概率，不等同于可稳定落袋的实盘收益率；切勿将理论冲高上限误当成实盘期望，必须配合硬止损执行。</div>
       </div>
     `;
   }
@@ -342,8 +342,8 @@ export function renderPerfTable(){
     envAuditEl.innerHTML = `
       <div class="env-audit-hd">🛡️ 工具可用性体检与环境闸门防爆验证</div>
       <div class="env-audit-bd">
-        <b>大盘闸门防爆实证：</b>${envCheck.gateActionText || '大盘双破MA20时触发【环境否决】，强制仓位归0。成功避开系统性回撤！'}<br>
-        <b>客观诊断结论：</b>${envCheck.toolUsableVerdict || '选股在环境放行时具有良好弹性（做T增厚显著）；但在大盘下行退潮期，选股无法对抗大盘暴跌，必须坚决执行环境否决以保本金。'}
+        <b>大盘闸门防爆记录：</b>${envCheck.gateActionText || '大盘双破MA20时触发【环境否决】，强制仓位归0。'}<br>
+        <b>客观口径提示：</b>${envCheck.toolUsableVerdict || '请以真实闭环台账与扣费净收益为准，样本不足或期望为负期间切勿直接重仓。'}
       </div>
     `;
   }

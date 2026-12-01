@@ -132,7 +132,7 @@ async function quotes(codes) {
   const ok = adj.filter((r) => r.pos > 0);
   console.log(`\n可执行 ${ok.length} 只（弱参考只调仓位与目标价，不改变是否执行）`);
   for (const r of ok) {
-    console.log(`  ${r.name}  仓位 ${r.pos}%  挂 +${r.target}%  止损 −1.5%（按竞价价 ${r.aucPrice} 计：${(r.aucPrice * (1 + r.target / 100)).toFixed(2)} / ${(r.aucPrice * 0.985).toFixed(2)}）`);
+    console.log(`  ${r.name}  仓位 ${r.pos}%  挂 +${r.target}%  止损 −1.5%（按竞价价 ${r.aucPrice} 计：${(r.aucPrice * (1 + r.target / 100)).toFixed(2)} / ${(r.aucPrice * 0.985).toFixed(2)}；无底仓新开仓受T+1约束次日起生效）`);
   }
 
   // 存档

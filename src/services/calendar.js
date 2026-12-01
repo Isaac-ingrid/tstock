@@ -224,6 +224,24 @@ export function isAShareTradingNow(now = new Date()) {
 }
 
 /**
+ * 判断当前是否处于 A 股集合竞价时段（早盘 09:15-09:25，尾盘 14:57-15:00）
+ */
+export function isAShareAuctionNow(now = new Date()) {
+  const ck = getCNClock(now);
+  if (!isAShareTradeDay(ck.dateStr)) return false;
+  return (ck.mins >= 555 && ck.mins <= 565) || (ck.mins >= 897 && ck.mins <= 900);
+}
+
+/**
+ * 判断当前是否处于 A 股盘口实时盯盘时段（含 09:15-09:29 集合竞价及开盘前定盘 + 连续竞价）
+ */
+export function isAShareLiveWatchNow(now = new Date()) {
+  const ck = getCNClock(now);
+  if (!isAShareTradeDay(ck.dateStr)) return false;
+  return (ck.mins >= 555 && ck.mins <= 690) || (ck.mins >= 780 && ck.mins <= 900);
+}
+
+/**
  * 提取包含 dateStr 的整段连续休市区间 [closureStart, closureEnd]，
  * 并判断其中是否包含法定节假日（合并紧邻的周六/周日连休，剔除普通双休周末）。
  */

@@ -53,6 +53,37 @@ function MetricPill({ label, stats }) {
   );
 }
 
+function ExpectancyBadge({ summary }) {
+  const st = summary?.expectancyStatus;
+  const label = summary?.expectancyLabel;
+  if (!st || !label) return null;
+  const tone = st === 'NEGATIVE_EXPECTANCY_FREEZE'
+    ? { bg: 'var(--up-bg)', color: 'var(--up)', border: 'var(--up-b)' }
+    : st === 'VERIFIED_EDGE'
+      ? { bg: 'var(--down-bg)', color: 'var(--down)', border: 'var(--down-b)' }
+      : st === 'NEUTRAL_EDGE'
+        ? { bg: 'var(--warn-bg)', color: 'var(--warn)', border: 'var(--warn-b)' }
+        : { bg: 'var(--surface)', color: 'var(--sub)', border: 'var(--line2)' };
+  return (
+    <div
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        marginBottom: '8px',
+        padding: '2px 8px',
+        borderRadius: '4px',
+        fontSize: '11px',
+        fontWeight: 700,
+        background: tone.bg,
+        color: tone.color,
+        border: `1px solid ${tone.border}`,
+      }}
+    >
+      {label}
+    </div>
+  );
+}
+
 export default function PerfPage({
   tradeLogs = [],
   pool = [],
@@ -377,6 +408,7 @@ export default function PerfPage({
               )}
             </div>
           </div>
+          <ExpectancyBadge summary={st} />
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '8px' }}>
             <MetricPill label="纯持有至今 (T+1开盘起)" stats={st.holdStats} />
             <MetricPill label="含逐日倒T增厚总收益" stats={st.withTStats} />
@@ -406,6 +438,7 @@ export default function PerfPage({
               )}
             </div>
           </div>
+          <ExpectancyBadge summary={sh} />
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '8px' }}>
             <MetricPill label="列A · 次日开盘直接买" stats={sh.openCol?.stats} />
             <MetricPill label={`列B · 回踩区间成交 (达成${sh.pullbackCol?.fillRate ?? '—'}%)`} stats={sh.pullbackCol?.stats} />
@@ -433,6 +466,7 @@ export default function PerfPage({
               )}
             </div>
           </div>
+          <ExpectancyBadge summary={tl} />
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '8px' }}>
             <MetricPill label="T+1 规则出场(+2.5%止盈/-1.5%止损)" stats={tl.t1RuleStats} />
             <MetricPill label="T+1 盘中最高冲高空间" stats={tl.t1HighStats} />
@@ -460,6 +494,7 @@ export default function PerfPage({
               )}
             </div>
           </div>
+          <ExpectancyBadge summary={bd} />
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '8px' }}>
             <MetricPill label="T+1 次日开盘溢价" stats={bd.t1OpenStats} />
             <MetricPill label="T+1 收盘净收益" stats={bd.t1CloseStats} />
@@ -487,6 +522,7 @@ export default function PerfPage({
               )}
             </div>
           </div>
+          <ExpectancyBadge summary={ig} />
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '8px' }}>
             <MetricPill label="🔥 震仓完成·待起爆" stats={ig.shakeoutStats} />
             <MetricPill label="⏳ 均线粘合·缩量蓄势" stats={ig.convergedStats} />
@@ -514,6 +550,7 @@ export default function PerfPage({
               )}
             </div>
           </div>
+          <ExpectancyBadge summary={bt} />
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '8px' }}>
             <MetricPill label="抗跌触发持有至今" stats={bt.latestStats} />
             <MetricPill label="T+5 波段反抽均值" stats={bt.byHorizon?.t5} />
@@ -582,6 +619,22 @@ export default function PerfPage({
                   </div>
                   <div style={{ fontSize: '13px', fontWeight: 800 }}>{f.title}</div>
                   <div style={{ fontSize: '11px', color: 'var(--mute)', lineHeight: 1.4 }}>{f.question}</div>
+                  {f.pValue != null && Array.isArray(f.ci95) && (
+                    <div
+                      style={{
+                        fontSize: '10.5px',
+                        fontFamily: 'monospace',
+                        color: f.statisticallySignificant ? 'var(--accent-d)' : 'var(--sub)',
+                        background: 'var(--surface)',
+                        border: '1px solid var(--line)',
+                        borderRadius: '5px',
+                        padding: '3px 7px',
+                      }}
+                    >
+                      Welch t 检验：p = <b>{Number(f.pValue).toFixed(3)}</b>{f.statisticallySignificant ? ' (< 0.05 显著)' : ' (≥ 0.05 未达显著)'}
+                      {' ｜ '}95% CI [{Number(f.ci95[0]) >= 0 ? '+' : ''}{Number(f.ci95[0]).toFixed(2)}%, {Number(f.ci95[1]) >= 0 ? '+' : ''}{Number(f.ci95[1]).toFixed(2)}%]
+                    </div>
+                  )}
 
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', marginTop: '2px' }}>
                     <div style={{ padding: '7px 8px', borderRadius: '6px', background: 'var(--surface)', border: '1px solid var(--up-b)' }}>

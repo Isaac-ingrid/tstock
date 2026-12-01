@@ -24,6 +24,9 @@ Type=simple
 User=root
 WorkingDirectory=/data/tstock
 Environment=NODE_ENV=production
+Environment=STOCK_API_BASE=http://127.0.0.1:8000
+# 与 tstock-api.service 共享 TSTOCK_INTERNAL_CRON_TOKEN（放在 .env 中，不入库）
+EnvironmentFile=-/data/tstock/.env
 # 清理代理环境变量，防止行情接口被代理阻断
 Environment=http_proxy=
 Environment=https_proxy=

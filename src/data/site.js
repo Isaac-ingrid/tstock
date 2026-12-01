@@ -110,16 +110,6 @@ export const NAV_ROUTES = [
     group: 'review',
     badgeKey: null,
     desc: '生存铁律、节前分档控仓SOP与时间窗口'
-  },
-  {
-    path: '/all',
-    tab: 'tabAll',
-    label: '全览模式',
-    shortLabel: '全览',
-    iconKey: 'all',
-    group: 'review',
-    badgeKey: null,
-    desc: '单页垂直流式查看所有核心看板'
   }
 ];
 

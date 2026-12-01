@@ -103,9 +103,9 @@ function evaluateRisks(item, quote) {
     highlights.push(`高盈利防御：ROE ${item.roe || 15}%，低估值护城河`);
   }
 
-  // 3. 解禁与减持风险排查
+  // 3. 流动性与规模粗筛（未接入公告/解禁 API，不虚构排雷通过）
   if (item.pool === 'steady') {
-    highlights.push('成熟大市值蓝筹，全流通无大额解禁冲击');
+    highlights.push('大市值蓝筹基础面粗筛（未接入公告/解禁 API，实盘前请人工核验）');
   } else {
     // 短线次新或小微盘排查
     if (quote && quote.circCap < 20) {
@@ -133,7 +133,7 @@ function evaluateRisks(item, quote) {
 
   return {
     status,
-    statusText: status === 'safe' ? '🟢 未见重大恶性利空' : status === 'warn' ? '⚠️ 存在中度警示项' : '🚨 存在重大利空/系统否决',
+    statusText: status === 'safe' ? 'ℹ️ 基础面粗筛通过（公告/解禁未核验）' : status === 'warn' ? '⚠️ 存在中度警示项（公告未核验）' : '🚨 存在重大利空/系统否决',
     risks,
     highlights
   };
@@ -308,12 +308,12 @@ async function fetchKlines(tcode) {
         }
       }
     } else {
-      // 稳健底仓倒T模型：冲高卖出，回落接回
+      // 稳健底仓倒T：仅凭日K高低价无法确认“先冲高后回落”时序，严禁硬编码虚构 +1.85% 收益
       if (dayHigh >= item.sell1) {
         tTriggered = true;
-        tSuccess = true;
-        tGainPct = 1.85; // 稳健底仓倒T平均做T收敛收益约 1.85%
-        tPerShare = +(item.initPrice * 0.0185).toFixed(2);
+        tSuccess = false;
+        tGainPct = 0;
+        tPerShare = 0;
       }
     }
 
@@ -495,12 +495,27 @@ async function fetchKlines(tcode) {
     steadyStats,
     totalStats,
     backtestSummary,
-    envCheck: {
-      badDayCount: badEnvPicks.length,
-      badDayBlindLoss: badEnvPicks.length ? +(badEnvPicks.reduce((a, b) => a + b.retClose, 0) / badEnvPicks.length).toFixed(2) : 0,
-      gateActionText: '大盘双破MA20时触发【环境否决】，强制仓位归0。此项规则成功避开单日平均 -4.74% 的系统性回撤！',
-      toolUsableVerdict: '【结论：工具高度可用，但必须严格遵守环境闸门】选股在环境放行时具有良好弹性（做T增厚显著）；但在大盘下行退潮期，选股无法对抗大盘暴跌，必须坚决执行环境否决以保本金。'
-    },
+    envCheck: (() => {
+      const badDayBlindLoss = badEnvPicks.length
+        ? +(badEnvPicks.reduce((a, b) => a + b.retClose, 0) / badEnvPicks.length).toFixed(2)
+        : 0;
+      const sampleCount = shortStats?.count || totalStats?.count || 0;
+      const avgOpen = shortStats?.avgRetOpen ?? totalStats?.avgRetOpen ?? 0;
+      const gateActionText = badEnvPicks.length > 0
+        ? `大盘双破MA20时触发【环境否决】，强制仓位归0；样本内 ${badEnvPicks.length} 只弱市对照标的收盘均值 ${badDayBlindLoss >= 0 ? '+' : ''}${badDayBlindLoss}%。`
+        : '大盘双破MA20时触发【环境否决】，强制仓位归0（当前暂无弱市对照样本）。';
+      const toolUsableVerdict = sampleCount < 20
+        ? `【🧪 样本积累期（仅 ${sampleCount} 笔 < 20）】当前统计样本量不足，且日内做T差价未含分时先后顺序验证，请勿直接重仓，严格遵守环境闸门与止损纪律。`
+        : avgOpen < 0
+        ? `【⚠️ 实验观察提示】当前样本（${sampleCount} 笔）开盘纯持有均值 ${avgOpen}% 为负期望，切勿把信号当作稳赢策略直接重仓，仅可作为盘前筛选与止损纪律辅助。`
+        : `【📊 实盘跟踪中（${sampleCount} 笔）】开盘持有均值 +${avgOpen}%（未扣滑点，日内高低点测算仅为理论上限），请持续遵守环境闸门与单票止损。`;
+      return {
+        badDayCount: badEnvPicks.length,
+        badDayBlindLoss,
+        gateActionText,
+        toolUsableVerdict,
+      };
+    })(),
     topWinners: [...evaluatedPicks].sort((a, b) => b.totalReturnWithT - a.totalReturnWithT).slice(0, 5),
     topTAlpha: [...evaluatedPicks].sort((a, b) => b.tGainPct - a.tGainPct).slice(0, 5),
     redTracker: { summary: redSummary, active: redActive, archived: redArchived, all: redTrackerList }
