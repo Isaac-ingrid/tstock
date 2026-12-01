@@ -304,6 +304,7 @@ export default function StockCard({
       allowedCapPct,
       posRules,
       stopPrice: c?.stop || stock?.manual?.stop || 0,
+      logs: tradeLogs,
     });
     if (preDiscGuard.needsConfirm) {
       warnings.push(...preDiscGuard.violations);

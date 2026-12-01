@@ -147,6 +147,7 @@ function QuickTModalInner({
     allowedCapPct,
     posRules,
     stopPrice: c?.stop || stock?.manual?.stop || 0,
+    logs: tradeLogs,
   });
 
   // 直接卖出 / 减仓 / 清仓计算

@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
+import { recordRuleGateDecision } from '../services/risk.js';
 
 /**
  * 盘前单卡式风险确认卡（整合所有纪律红线，彻底替代连环原生 window.confirm / alert 弹窗）
@@ -66,7 +67,17 @@ export default function RiskConfirmCard({
       )}
 
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '6px' }}>
-        <button type="button" className="mini" onClick={onCancel} style={{ marginLeft: 0 }}>
+        <button
+          type="button"
+          className="mini"
+          onClick={() => {
+            if (!hasHard && hasWarn) {
+              recordRuleGateDecision({ action: 'cancelled', title, warnings });
+            }
+            if (onCancel) onCancel();
+          }}
+          style={{ marginLeft: 0 }}
+        >
           {hasHard ? '知道了，去调整' : '取消下单'}
         </button>
         {!hasHard && hasWarn && onConfirmOverride && (
@@ -74,7 +85,10 @@ export default function RiskConfirmCard({
             type="button"
             className="mini"
             disabled={!ack}
-            onClick={() => onConfirmOverride()}
+            onClick={() => {
+              recordRuleGateDecision({ action: 'overridden', title, warnings });
+              onConfirmOverride();
+            }}
             style={{
               marginLeft: 0,
               background: ack ? '#dc2626' : '#94a3b8',

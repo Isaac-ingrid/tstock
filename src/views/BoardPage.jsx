@@ -515,6 +515,34 @@ export default function BoardPage({
 
   return (
     <div className="board-page-wrap">
+      {data?.evaluationCoverage && data.evaluationCoverage.verdict !== 'complete' && (
+        <div
+          style={{
+            marginBottom: '10px',
+            padding: '8px 12px',
+            borderRadius: '8px',
+            background: 'var(--warn-bg)',
+            border: '1px solid var(--warn-b)',
+            color: 'var(--warn)',
+            fontSize: '12px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '6px',
+          }}
+        >
+          <span>
+            <b>⚠️ 数据源覆盖降级：</b>
+            {data.evaluationCoverage.summaryText}
+            {data?.dataProvenance?.notes ? `（${data.dataProvenance.notes}）` : ''}
+          </span>
+          <span style={{ fontSize: '11px', opacity: 0.85 }}>
+            来源：{data?.dataProvenance?.provider || data.dataSource || 'unknown'}
+          </span>
+        </div>
+      )}
+
       {/* 一屏高密度量化 Bento 看板（四大指数 + 6格广度脉冲 + 广度柱/六维雷达/盘中矩阵/梯队进度 + 热度与信号流） */}
       {loading && !data ? (
         <BoardBentoSkeleton />

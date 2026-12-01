@@ -1,7 +1,8 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { f2, money, todayStr, toastOk, toastErr, copyPlain } from '../services/utils.js';
 import { fetchCoachConfig, testCoachConnection, fetchCoachReview, MKT } from '../services/api.js';
-import { resolveSystemBenchmark, auditTradeExecution, computeDisciplineScorecard } from '../services/ledger.js';
+import { resolveSystemBenchmark, auditTradeExecution, computeDisciplineScorecard, computeWeeklyPerformanceDigest, buildWeeklyDigestMarkdown } from '../services/ledger.js';
+import { computeAccountDrawdownCircuitBreaker, computeRuleAdherenceStats } from '../services/risk.js';
 
 /* 结构化交易失误归因基因字典 */
 export const MISTAKE_DICTIONARY = [
@@ -223,6 +224,7 @@ export default function LedgerSection({
 }) {
   // 核心导航轨制：'ALL' | 'long_t' | 'short_swing' | 'BENCHMARK'
   const [activeTrackTab, setActiveTrackTab] = useState('ALL');
+  const [digestRange, setDigestRange] = useState('week');
   // 流水展示模式：'auto'（桌面宽表 + 手机窄屏自动卡片）| 'card' | 'table'
   const [logViewMode, setLogViewMode] = useState('auto');
   // 移动端单手防误删二次确认 ID（3秒自动复位）
@@ -452,6 +454,11 @@ export default function LedgerSection({
       reflection: lg.reflection || '',
       plan: lg.plan || '计划内',
       track: lg.track || 'long_t',
+      stopPrice: lg.stopPrice != null ? String(lg.stopPrice) : (lg.systemBenchmark?.sysStop ? String(lg.systemBenchmark.sysStop) : ''),
+      maePrice: lg.maePrice != null ? String(lg.maePrice) : '',
+      mfePrice: lg.mfePrice != null ? String(lg.mfePrice) : '',
+      exitReason: lg.exitReason || '',
+      sourceStrategy: lg.sourceStrategy || '',
     });
   };
 
@@ -567,6 +574,11 @@ export default function LedgerSection({
       preHolidayContext: editingLog.preHolidayContext || audit.preHolidayContext,
       reflection: editingLog.reflection || '',
       note: editingLog.note || '',
+      stopPrice: parseFloat(editingLog.stopPrice) > 0 ? parseFloat(editingLog.stopPrice) : undefined,
+      maePrice: parseFloat(editingLog.maePrice) > 0 ? parseFloat(editingLog.maePrice) : undefined,
+      mfePrice: parseFloat(editingLog.mfePrice) > 0 ? parseFloat(editingLog.mfePrice) : undefined,
+      exitReason: String(editingLog.exitReason || '').trim() || undefined,
+      sourceStrategy: String(editingLog.sourceStrategy || '').trim() || undefined,
       systemBenchmark: editingLog.systemBenchmark || audit.systemBenchmark,
       alphaNet: editingLog.alphaNet !== undefined ? editingLog.alphaNet : audit.alphaNet,
       buyDevPct: editingLog.buyDevPct !== undefined ? editingLog.buyDevPct : audit.buyDevPct,
@@ -575,6 +587,20 @@ export default function LedgerSection({
     });
     setEditingLog(null);
   };
+
+  // 账户级日/周/月回撤断路器 + 规则依从度 + 周度 R/MAE-MFE 绩效体检
+  const drawdownBreaker = useMemo(
+    () => computeAccountDrawdownCircuitBreaker({ logs: enrichedAllLogs, totalAssets }),
+    [enrichedAllLogs, totalAssets]
+  );
+  const weeklyDigest = useMemo(
+    () => computeWeeklyPerformanceDigest(enrichedAllLogs, { totalAssets, range: digestRange }),
+    [enrichedAllLogs, totalAssets, digestRange]
+  );
+  const ruleAdherence = useMemo(
+    () => computeRuleAdherenceStats(null, { month: todayStr().slice(0, 7) }),
+    [enrichedAllLogs.length]
+  );
 
   // 提取已平仓闭环交易记录
   const closedTLogs = useMemo(() => {
@@ -1036,6 +1062,145 @@ export default function LedgerSection({
               </div>
             ))}
           </div>
+        </div>
+
+        {/* 🛡️ 账户回撤断路器 × 周度绩效体检（R倍数 / MAE-MFE / 规则依从度） */}
+        <div
+          style={{
+            marginTop: '10px',
+            marginBottom: '12px',
+            padding: '12px 14px',
+            borderRadius: '10px',
+            background: 'var(--surface)',
+            border: `1px solid ${
+              drawdownBreaker.level === 'HALTED'
+                ? 'var(--up)'
+                : drawdownBreaker.level === 'RESTRICTED' || drawdownBreaker.level === 'CAUTION'
+                  ? 'var(--warn-b)'
+                  : 'var(--line)'
+            }`,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <b style={{ fontSize: '12.5px' }}>📊 账户回撤断路器 &amp; 绩效体检 (R / MAE-MFE)</b>
+              <span
+                style={{
+                  fontSize: '11px',
+                  fontWeight: 700,
+                  padding: '2px 8px',
+                  borderRadius: '4px',
+                  background: drawdownBreaker.level === 'NORMAL' ? 'var(--down-bg)' : drawdownBreaker.level === 'CAUTION' ? 'var(--warn-bg)' : 'var(--up-bg)',
+                  color: drawdownBreaker.level === 'NORMAL' ? 'var(--down-d)' : drawdownBreaker.level === 'CAUTION' ? 'var(--warn)' : 'var(--up)',
+                  border: `1px solid ${drawdownBreaker.level === 'NORMAL' ? 'var(--down-b)' : drawdownBreaker.level === 'CAUTION' ? 'var(--warn-b)' : 'var(--up-b)'}`,
+                }}
+              >
+                {drawdownBreaker.label}
+              </span>
+              {ruleAdherence.totalGates > 0 && (
+                <span
+                  title={`本月盘前红线拦截 ${ruleAdherence.totalGates} 次：守纪放弃 ${ruleAdherence.adheredCount} 次，破戒强行执行 ${ruleAdherence.overriddenCount} 次`}
+                  style={{
+                    fontSize: '11px',
+                    padding: '2px 7px',
+                    borderRadius: '4px',
+                    background: 'var(--card)',
+                    border: '1px solid var(--line)',
+                    color: ruleAdherence.adherenceRatePct >= 80 ? 'var(--down-d)' : 'var(--warn)',
+                    fontWeight: 700,
+                  }}
+                >
+                  本月规则依从度 {ruleAdherence.adherenceRatePct}% ({ruleAdherence.adheredCount}/{ruleAdherence.totalGates})
+                </span>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+              {[
+                { id: 'week', label: '本周' },
+                { id: 'month30', label: '近30日' },
+                { id: 'all', label: '全周期' },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`mini ${digestRange === opt.id ? 'primary' : ''}`}
+                  onClick={() => setDigestRange(opt.id)}
+                  style={{ marginLeft: 0, fontSize: '11px', padding: '2px 8px' }}
+                >
+                  {opt.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="mini"
+                onClick={() => copyPlain(buildWeeklyDigestMarkdown(weeklyDigest, drawdownBreaker, ruleAdherence), '已复制周度绩效体检 Markdown 简报！')}
+                style={{ marginLeft: 0, fontSize: '11px', padding: '2px 8px' }}
+              >
+                📋 复制体检简报
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px', fontSize: '11.5px' }}>
+            <div style={{ padding: '7px 9px', borderRadius: '7px', background: 'var(--card)', border: '1px solid var(--line)' }}>
+              <div style={{ color: 'var(--mute)', fontSize: '10.5px' }}>日 / 周 / 月已实现回撤</div>
+              <div style={{ fontFamily: 'monospace', fontWeight: 700, marginTop: '2px' }}>
+                <span style={{ color: drawdownBreaker.dailyDrawdownPct > 0 ? 'var(--up)' : 'var(--sub)' }}>-{drawdownBreaker.dailyDrawdownPct}%</span>
+                {' / '}
+                <span style={{ color: drawdownBreaker.weeklyDrawdownPct >= 2.5 ? 'var(--up)' : 'var(--sub)' }}>-{drawdownBreaker.weeklyDrawdownPct}%</span>
+                {' / '}
+                <span style={{ color: drawdownBreaker.monthlyDrawdownPct >= 5 ? 'var(--up)' : 'var(--sub)' }}>-{drawdownBreaker.monthlyDrawdownPct}%</span>
+              </div>
+              <div style={{ fontSize: '10px', color: 'var(--mute)', marginTop: '2px' }}>
+                仓位系数 {drawdownBreaker.sizeMultiplier}x（周限 {drawdownBreaker.limits.weeklyLossLimitPct}% / 月限 {drawdownBreaker.limits.monthlyLossLimitPct}%）
+              </div>
+            </div>
+
+            <div style={{ padding: '7px 9px', borderRadius: '7px', background: 'var(--card)', border: '1px solid var(--line)' }}>
+              <div style={{ color: 'var(--mute)', fontSize: '10.5px' }}>区间胜率 · 盈亏比 PF</div>
+              <div style={{ fontFamily: 'monospace', fontWeight: 700, marginTop: '2px' }}>
+                {weeklyDigest.winRate != null ? `${weeklyDigest.winRate}%` : '—'}
+                {' · PF '}
+                <span style={{ color: (weeklyDigest.profitFactor ?? 1) >= 1.2 ? 'var(--down-d)' : 'var(--up)' }}>
+                  {weeklyDigest.profitFactor != null ? (weeklyDigest.profitFactor >= 99 ? '∞' : weeklyDigest.profitFactor) : '—'}
+                </span>
+              </div>
+              <div style={{ fontSize: '10px', color: 'var(--mute)', marginTop: '2px' }}>
+                闭环 {weeklyDigest.closedCount} 笔 · 期望 {weeklyDigest.expectancy != null ? `${weeklyDigest.expectancy >= 0 ? '+' : ''}¥${money(weeklyDigest.expectancy)}` : '—'}
+              </div>
+            </div>
+
+            <div style={{ padding: '7px 9px', borderRadius: '7px', background: 'var(--card)', border: '1px solid var(--line)' }}>
+              <div style={{ color: 'var(--mute)', fontSize: '10.5px' }}>平均 R 倍数 ({weeklyDigest.rSampleCount}笔有止损)</div>
+              <div style={{ fontFamily: 'monospace', fontWeight: 700, marginTop: '2px', color: (weeklyDigest.avgR ?? 0) >= 0 ? 'var(--up)' : 'var(--down-d)' }}>
+                {weeklyDigest.avgR != null ? `${weeklyDigest.avgR >= 0 ? '+' : ''}${weeklyDigest.avgR}R` : '待补止损价'}
+              </div>
+              <div style={{ fontSize: '10px', color: 'var(--mute)', marginTop: '2px' }}>
+                极值 {weeklyDigest.bestR != null ? `+${weeklyDigest.bestR}R` : '—'} / {weeklyDigest.worstR != null ? `${weeklyDigest.worstR}R` : '—'}
+              </div>
+            </div>
+
+            <div style={{ padding: '7px 9px', borderRadius: '7px', background: 'var(--card)', border: '1px solid var(--line)' }}>
+              <div style={{ color: 'var(--mute)', fontSize: '10.5px' }}>MAE / MFE &amp; 盈利兑现率</div>
+              <div style={{ fontFamily: 'monospace', fontWeight: 700, marginTop: '2px' }}>
+                {weeklyDigest.avgMaePct != null ? `${weeklyDigest.avgMaePct}%` : '—'}
+                {' / '}
+                {weeklyDigest.avgMfePct != null ? `+${weeklyDigest.avgMfePct}%` : '—'}
+              </div>
+              <div style={{ fontSize: '10px', color: 'var(--mute)', marginTop: '2px' }}>
+                兑现率 {weeklyDigest.avgCaptureRatioPct != null ? `${weeklyDigest.avgCaptureRatioPct}%` : '编辑流水补录最高/低价解锁'}
+              </div>
+            </div>
+          </div>
+
+          {weeklyDigest.diagnostics.length > 0 && (
+            <div style={{ marginTop: '8px', padding: '6px 9px', borderRadius: '6px', background: 'var(--card)', border: '1px dashed var(--line2)', fontSize: '11.5px', color: 'var(--sub)', lineHeight: 1.5 }}>
+              {weeklyDigest.diagnostics.map((tip, idx) => (
+                <div key={idx}>💡 {tip}</div>
+              ))}
+            </div>
+          )}
         </div>
 
         {/* 🔀 双轨分仓导航切换栏（窄屏单行丝滑横滑） */}
@@ -1577,6 +1742,76 @@ export default function LedgerSection({
                       <option value="计划内">✅ 计划内（严格按SOP信号）</option>
                       <option value="计划外">⚠️ 计划外（盘中临时冲动）</option>
                     </select>
+                  </div>
+                </div>
+
+                <div style={{ padding: '8px 10px', borderRadius: '7px', background: 'var(--surface)', border: '1px solid var(--line)' }}>
+                  <div style={{ fontSize: '11.5px', fontWeight: 700, marginBottom: '6px', color: 'var(--sub)' }}>
+                    📐 R 倍数与持仓波动极值复盘（选填，用于周度 MAE/MFE 体检）
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '8px' }}>
+                    <div className="fld" style={{ margin: 0 }}>
+                      <label style={{ fontSize: '11px' }}>初始止损价 (1R)</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="如 18.50"
+                        value={editingLog.stopPrice ?? ''}
+                        onChange={e => setEditingLog(prev => ({ ...prev, stopPrice: e.target.value }))}
+                      />
+                    </div>
+                    <div className="fld" style={{ margin: 0 }}>
+                      <label style={{ fontSize: '11px' }}>持仓最高价 (MFE)</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="最高触及价"
+                        value={editingLog.mfePrice ?? ''}
+                        onChange={e => setEditingLog(prev => ({ ...prev, mfePrice: e.target.value }))}
+                      />
+                    </div>
+                    <div className="fld" style={{ margin: 0 }}>
+                      <label style={{ fontSize: '11px' }}>持仓最低价 (MAE)</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        placeholder="最深回撤价"
+                        value={editingLog.maePrice ?? ''}
+                        onChange={e => setEditingLog(prev => ({ ...prev, maePrice: e.target.value }))}
+                      />
+                    </div>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginTop: '6px' }}>
+                    <div className="fld" style={{ margin: 0 }}>
+                      <label style={{ fontSize: '11px' }}>退出原因</label>
+                      <select
+                        value={editingLog.exitReason || ''}
+                        onChange={e => setEditingLog(prev => ({ ...prev, exitReason: e.target.value }))}
+                      >
+                        <option value="">自动归类</option>
+                        <option value="目标止盈">目标止盈</option>
+                        <option value="移动止盈">移动止盈</option>
+                        <option value="纪律止损">纪律止损</option>
+                        <option value="倒T降本">倒T降本</option>
+                        <option value="时间出场">时间出场</option>
+                        <option value="情绪提前下车">情绪提前下车</option>
+                      </select>
+                    </div>
+                    <div className="fld" style={{ margin: 0 }}>
+                      <label style={{ fontSize: '11px' }}>来源策略</label>
+                      <select
+                        value={editingLog.sourceStrategy || ''}
+                        onChange={e => setEditingLog(prev => ({ ...prev, sourceStrategy: e.target.value }))}
+                      >
+                        <option value="">默认按方向归类</option>
+                        <option value="短线做T">短线做T</option>
+                        <option value="尾盘黑马">尾盘黑马</option>
+                        <option value="连板打板">连板打板</option>
+                        <option value="横盘起爆">横盘起爆</option>
+                        <option value="深跌抄底">深跌抄底</option>
+                        <option value="自主交易">自主交易</option>
+                      </select>
+                    </div>
                   </div>
                 </div>
 

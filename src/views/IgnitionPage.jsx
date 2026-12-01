@@ -656,6 +656,54 @@ export default function IgnitionPage({
                 交易日 {data?.date || '—'} · {data?.isSnapshot ? '快照现价已刷 · ' : ''}扫盘 {data?.scannedAt || '同步中'}
                 {data?.elapsedMs ? ` (${(data.elapsedMs / 1000).toFixed(1)}s)` : ''}
               </span>
+              {data?.evaluationCoverage && (
+                <span
+                  title={`${data.evaluationCoverage.summaryText}${data?.dataProvenance?.notes ? ` ｜ ${data.dataProvenance.notes}` : ''}`}
+                  style={{
+                    fontSize: '11px',
+                    padding: '2px 8px',
+                    borderRadius: '4px',
+                    background: data.evaluationCoverage.verdict === 'complete'
+                      ? 'var(--down-bg)'
+                      : data.evaluationCoverage.verdict === 'partial'
+                        ? 'var(--warn-bg)'
+                        : 'var(--up-bg)',
+                    border: `1px solid ${
+                      data.evaluationCoverage.verdict === 'complete'
+                        ? 'var(--down-b)'
+                        : data.evaluationCoverage.verdict === 'partial'
+                          ? 'var(--warn-b)'
+                          : 'var(--up-b)'
+                    }`,
+                    color: data.evaluationCoverage.verdict === 'complete'
+                      ? 'var(--down-d)'
+                      : data.evaluationCoverage.verdict === 'partial'
+                        ? 'var(--warn)'
+                        : 'var(--up)',
+                    fontWeight: 700,
+                  }}
+                >
+                  {data.evaluationCoverage.verdict === 'complete'
+                    ? `✓ 扫描覆盖 ${data.evaluationCoverage.evaluated}/${data.evaluationCoverage.universe_size}`
+                    : `⚠️ ${data.evaluationCoverage.summaryText}`}
+                </span>
+              )}
+              {data?.breakout?.stats?.marketRegime?.oneilRegime?.summary && (
+                <span
+                  title={data.breakout.stats.marketRegime.oneilRegime.note || ''}
+                  style={{
+                    fontSize: '11px',
+                    padding: '2px 8px',
+                    borderRadius: '4px',
+                    background: 'var(--surface2)',
+                    border: '1px solid var(--line2)',
+                    color: 'var(--text)',
+                    fontWeight: 600,
+                  }}
+                >
+                  📐 {data.breakout.stats.marketRegime.oneilRegime.summary}
+                </span>
+              )}
               {syncingLive && (
                 <span
                   style={{

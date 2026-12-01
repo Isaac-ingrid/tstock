@@ -96,6 +96,9 @@ function analyzeIndexBars(bars) {
     structureLabel = '下跌结构';
   }
 
+  const distributionDays = analyzeDistributionDays(bars);
+  const ftd = analyzeFtdState(bars);
+
   return {
     ok: true,
     close: +cur.toFixed(2),
@@ -116,6 +119,259 @@ function analyzeIndexBars(bars) {
     bottomDivergence,
     structure,
     structureLabel,
+    distributionDays,
+    ftd,
+  };
+}
+
+function normalizeOhlcvBars(bars) {
+  if (!Array.isArray(bars) || bars.length < 2) return null;
+  const out = [];
+  for (const raw of bars) {
+    if (!raw || typeof raw !== 'object') return null;
+    const close = Number(raw.close);
+    const high = Number(raw.high);
+    const low = Number(raw.low);
+    const vol = Number(raw.vol ?? raw.volume);
+    if (
+      !Number.isFinite(close) || close <= 0 ||
+      !Number.isFinite(high) || high <= 0 ||
+      !Number.isFinite(low) || low <= 0 || low > high ||
+      !Number.isFinite(vol) || vol <= 0
+    ) {
+      return null;
+    }
+    out.push({
+      date: String(raw.date || ''),
+      open: Number.isFinite(Number(raw.open)) && Number(raw.open) > 0 ? Number(raw.open) : close,
+      close,
+      high,
+      low,
+      vol,
+    });
+  }
+  return out;
+}
+
+/**
+ * O'Neil 25 日滚动派发日监控（与 backend/market_regime.py 严格同口径，禁止缺失字段静默替代）
+ */
+function analyzeDistributionDays(bars, opts = {}) {
+  const windowSize = opts.window || 25;
+  const dropThreshold = opts.dropThreshold ?? 0.002;
+  const invalidationRally = opts.invalidationRally ?? 0.05;
+  const cleaned = normalizeOhlcvBars(bars);
+  if (!cleaned || cleaned.length < 6) {
+    return {
+      available: false,
+      riskLevel: 'UNAVAILABLE',
+      riskLabel: '⚪ 派发日数据不足',
+      activeCount: null,
+      d5Count: null,
+      d15Count: null,
+      d25Count: null,
+      recentDays: [],
+    };
+  }
+  const n = cleaned.length;
+  const startIdx = Math.max(1, n - windowSize);
+  const activeDays = [];
+  for (let i = startIdx; i < n; i++) {
+    const prev = cleaned[i - 1];
+    const cur = cleaned[i];
+    const chgRatio = (cur.close - prev.close) / prev.close;
+    if (chgRatio <= -dropThreshold && cur.vol > prev.vol) {
+      let invalidated = false;
+      for (let j = i + 1; j < n; j++) {
+        if (cleaned[j].close >= cur.close * (1 + invalidationRally)) {
+          invalidated = true;
+          break;
+        }
+      }
+      if (!invalidated) {
+        activeDays.push({
+          date: cur.date,
+          chgPct: +(chgRatio * 100).toFixed(2),
+          volRatio: +(cur.vol / prev.vol).toFixed(2),
+          ageSessions: (n - 1) - i,
+          close: +cur.close.toFixed(2),
+        });
+      }
+    }
+  }
+  const d25 = activeDays.length;
+  const d15 = activeDays.filter((d) => d.ageSessions < 15).length;
+  const d5 = activeDays.filter((d) => d.ageSessions < 5).length;
+  let riskLevel = 'NORMAL';
+  let riskLabel = `🟢 派发正常 (${d25}日)`;
+  if (d25 >= 6 || (d25 >= 5 && d5 >= 3)) {
+    riskLevel = 'SEVERE';
+    riskLabel = `🔴 密集派发 (${d25}日/近5日${d5}次)`;
+  } else if (d25 === 5 || (d25 === 4 && d5 >= 2)) {
+    riskLevel = 'HIGH';
+    riskLabel = `🟠 派发偏高 (${d25}日)`;
+  } else if (d25 >= 3) {
+    riskLevel = 'CAUTION';
+    riskLabel = `🟡 派发警戒 (${d25}日)`;
+  }
+  return {
+    available: true,
+    asOf: cleaned[n - 1].date,
+    riskLevel,
+    riskLabel,
+    activeCount: d25,
+    d5Count: d5,
+    d15Count: d15,
+    d25Count: d25,
+    recentDays: activeDays.slice(-6),
+  };
+}
+
+/**
+ * O'Neil 放量跟进日 (FTD) 状态机（与 backend/market_regime.py 严格同口径）
+ */
+function analyzeFtdState(bars, opts = {}) {
+  const correctionThreshold = opts.correctionThreshold ?? 0.05;
+  const ftdMinDay = opts.ftdMinDay || 4;
+  const ftdMaxDay = opts.ftdMaxDay || 10;
+  const ftdGainPct = opts.ftdGainPct ?? 1.5;
+  const cleaned = normalizeOhlcvBars(bars);
+  if (!cleaned || cleaned.length < 22) {
+    return {
+      available: false,
+      state: 'UNAVAILABLE',
+      stateLabel: '⚪ FTD数据不足',
+      health: 'UNAVAILABLE',
+      rallyDay: 0,
+      rallyLow: null,
+      ftdDate: null,
+      ftdLow: null,
+      ftdGainPct: null,
+    };
+  }
+  const win = cleaned.length > 65 ? cleaned.slice(-65) : cleaned;
+  let state = 'UPTREND_INTACT';
+  let health = 'HEALTHY';
+  let rallyDay = 0;
+  let rallyLow = null;
+  let ftdDate = null;
+  let ftdLow = null;
+  let ftdGain = null;
+  let peakHigh = win[0].high;
+  let postFtdWarning = false;
+
+  for (let i = 1; i < win.length; i++) {
+    const cur = win[i];
+    const prev = win[i - 1];
+    if (cur.high > peakHigh) peakHigh = cur.high;
+    const ddFromPeak = peakHigh > 0 ? (peakHigh - cur.low) / peakHigh : 0;
+    const chgPct = ((cur.close - prev.close) / prev.close) * 100;
+    const range = cur.high - cur.low;
+    const inUpperHalf = range > 1e-9 ? cur.close >= cur.low + 0.5 * range : cur.close >= prev.close;
+    const isUpOrUpper = cur.close > prev.close || inUpperHalf;
+
+    if (state === 'UPTREND_INTACT') {
+      let recLo = Infinity;
+      for (let k = Math.max(0, i - 10); k < i; k++) recLo = Math.min(recLo, win[k].low);
+      if (ddFromPeak >= correctionThreshold && cur.low <= recLo * 1.002) {
+        state = 'CORRECTION_SEARCHING';
+        health = 'CORRECTION';
+        rallyDay = 0;
+        rallyLow = null;
+        ftdDate = null;
+        ftdLow = null;
+        ftdGain = null;
+        postFtdWarning = false;
+        if (inUpperHalf && cur.close >= prev.close * 0.995) {
+          state = 'RALLY_ATTEMPT';
+          health = 'ATTEMPTING';
+          rallyDay = 1;
+          rallyLow = Math.min(cur.low, prev.low);
+        }
+      }
+      continue;
+    }
+
+    if (state === 'CORRECTION_SEARCHING' || state === 'FTD_FAILED') {
+      if (isUpOrUpper) {
+        state = 'RALLY_ATTEMPT';
+        health = 'ATTEMPTING';
+        rallyDay = 1;
+        rallyLow = Math.min(cur.low, prev.low);
+        ftdDate = null;
+        ftdLow = null;
+        ftdGain = null;
+        postFtdWarning = false;
+      }
+      continue;
+    }
+
+    if (state === 'RALLY_ATTEMPT') {
+      if (rallyLow !== null && cur.low < rallyLow) {
+        state = 'CORRECTION_SEARCHING';
+        health = 'CORRECTION';
+        rallyDay = 0;
+        rallyLow = null;
+        continue;
+      }
+      rallyDay += 1;
+      if (rallyDay >= ftdMinDay && rallyDay <= ftdMaxDay && chgPct >= ftdGainPct && cur.vol > prev.vol) {
+        state = 'FTD_CONFIRMED';
+        health = 'HEALTHY';
+        ftdDate = cur.date;
+        ftdLow = cur.low;
+        ftdGain = +chgPct.toFixed(2);
+        postFtdWarning = false;
+      } else if (rallyDay > ftdMaxDay && cur.close >= peakHigh * 0.985) {
+        state = 'UPTREND_INTACT';
+        health = 'HEALTHY';
+        rallyDay = 0;
+        rallyLow = null;
+      }
+      continue;
+    }
+
+    if (state === 'FTD_CONFIRMED') {
+      if (rallyLow !== null && cur.low < rallyLow) {
+        state = 'FTD_FAILED';
+        health = 'FAILED_BELOW_RALLY_LOW';
+        rallyDay = 0;
+        continue;
+      }
+      if (ftdLow !== null && cur.close < ftdLow) {
+        postFtdWarning = true;
+        health = 'WARNING_BELOW_FTD_LOW';
+      } else if (postFtdWarning && ftdLow !== null && cur.close >= ftdLow * 1.01) {
+        postFtdWarning = false;
+        health = 'HEALTHY';
+      }
+      if (cur.close >= peakHigh * 0.995) {
+        state = 'UPTREND_INTACT';
+        health = 'HEALTHY';
+      }
+    }
+  }
+
+  const labelMap = {
+    UPTREND_INTACT: '🟢 趋势完好（无深调）',
+    CORRECTION_SEARCHING: '🛡️ 回调寻底（尚无反弹日）',
+    RALLY_ATTEMPT: `⏳ 反弹尝试 Day ${rallyDay}（等第${ftdMinDay}~${ftdMaxDay}日放量跟进）`,
+    FTD_CONFIRMED: health === 'WARNING_BELOW_FTD_LOW'
+      ? `🟡 FTD 已触发但跌破确认低点警戒 (${ftdDate})`
+      : `🚀 放量跟进日 FTD 确认 (${ftdDate} +${ftdGain}%)`,
+    FTD_FAILED: '🔴 前期 FTD 跌破起涨低点失效',
+  };
+  return {
+    available: true,
+    asOf: win[win.length - 1].date,
+    state,
+    stateLabel: labelMap[state] || state,
+    health,
+    rallyDay,
+    rallyLow: rallyLow !== null ? +rallyLow.toFixed(2) : null,
+    ftdDate,
+    ftdLow: ftdLow !== null ? +ftdLow.toFixed(2) : null,
+    ftdGainPct: ftdGain,
   };
 }
 
@@ -160,13 +416,23 @@ async function evaluateLiveMacroGate(arg = {}) {
       text = sh.bottomDivergence
         ? `上证处于下跌结构但现日线底背离（5日 ${sh.chg5d >= 0 ? '+' : ''}${sh.chg5d}%）→ 逆势严选活口，仅限轻仓试错`
         : `指数处于下跌结构/破位下行（上证5日 ${sh.chg5d ?? 0}%）→ 开启天时严选硬过滤，禁盲目潜伏`;
-    } else if (sh.structure === 'DOWNTREND' || isWarn(sh) || isWarn(zz)) {
+    } else if (
+      sh.structure === 'DOWNTREND' || isWarn(sh) || isWarn(zz) ||
+      sh.distributionDays?.riskLevel === 'SEVERE' || zz.distributionDays?.riskLevel === 'SEVERE'
+    ) {
+      const severeDd = sh.distributionDays?.riskLevel === 'SEVERE' || zz.distributionDays?.riskLevel === 'SEVERE';
       level = 'WARN';
       regimeMode = sh.structure === 'DOWNTREND' ? 'BEAR_STRICT' : 'RANGE_SELECTIVE';
-      regimeLabel = regimeMode === 'BEAR_STRICT' ? '🛡️ 大盘下行·逆势严选' : '⚖️ 大盘震荡·去弱留强';
-      text = sh.topDivergence
-        ? '指数出现日线顶背离信号 → 仓位减半、禁追高，严防冲高回落'
-        : `上证处于${sh.structureLabel || '震荡/回调'}（MA20 ${sh.ma20 || '—'}）→ 仓位减半、去弱留强`;
+      regimeLabel = regimeMode === 'BEAR_STRICT'
+        ? '🛡️ 大盘下行·逆势严选'
+        : severeDd
+          ? '🟠 派发密集预警·降档严选'
+          : '⚖️ 大盘震荡·去弱留强';
+      text = severeDd
+        ? `宽基近25日出现密集放量派发（上证 ${sh.distributionDays?.activeCount ?? '—'} 日 / 中证1000 ${zz.distributionDays?.activeCount ?? '—'} 日）→ 提前降半仓防见顶回撤`
+        : sh.topDivergence
+          ? '指数出现日线顶背离信号 → 仓位减半、禁追高，严防冲高回落'
+          : `上证处于${sh.structureLabel || '震荡/回调'}（MA20 ${sh.ma20 || '—'}）→ 仓位减半、去弱留强`;
     }
   } else {
     level = 'WARN';
@@ -205,6 +471,14 @@ async function evaluateLiveMacroGate(arg = {}) {
     bollLower: sh.bollLower || null,
     topDivergence: Boolean(sh.topDivergence),
     bottomDivergence: Boolean(sh.bottomDivergence),
+    distributionDays: {
+      sh: sh.distributionDays || null,
+      zz: zz.distributionDays || null,
+    },
+    ftd: {
+      sh: sh.ftd || null,
+      zz: zz.ftd || null,
+    },
     dual,
   };
 }
@@ -285,6 +559,8 @@ function computeStockMacroMetrics(bars, curPrice, curChgPct, macroEnv) {
 
 module.exports = {
   analyzeIndexBars,
+  analyzeDistributionDays,
+  analyzeFtdState,
   evaluateLiveMacroGate,
   resolveMainThemeSectors,
   computeStockMacroMetrics,

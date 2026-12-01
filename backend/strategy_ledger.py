@@ -1428,6 +1428,77 @@ def _build_factor_attribution(evaluated: List[dict], min_group_samples: int = 20
     }
 
 
+def _build_signal_postmortem(evaluated: List[dict]) -> dict:
+    """
+    信号事后四象限归因（参考 claude-trading-skills/signal-postmortem）：
+    将已结算进攻策略信号拆分为：
+      - truePositive:      大盘顺势/正常且实现正收益（模型与天时共振有效）
+      - falsePositive:     大盘正常但信号仍亏损（选股/入场模型假阳性，需优化策略因子）
+      - regimeMismatch:    大盘红灯/下行错配导致亏损（天时错配，应严守门禁而非盲改个股因子）
+      - missedOpportunity: 被坏环境拦截或回踩未成交但实际大涨 >= +2% 的踏空样本
+    """
+    tactical = [
+        r for r in evaluated
+        if r.get("strategy") in ("short", "tail", "board", "ignition", "bottom")
+        and r.get("status") == "active"
+        and r.get("retLatest") is not None
+    ]
+
+    tp_vals: List[float] = []
+    fp_vals: List[float] = []
+    rm_vals: List[float] = []
+    mo_vals: List[float] = []
+
+    for r in tactical:
+        ret = float(r["retLatest"])
+        env_up = str(r.get("env") or "OK").upper()
+        reg_mode = str(r.get("regimeMode") or "")
+        is_bad_env = env_up in ("BAD", "RED") or reg_mode == "BEAR_STRICT"
+        pullback_missed = r.get("strategy") == "short" and r.get("pullbackFilled") is False
+
+        if (is_bad_env or pullback_missed) and ret >= 2.0:
+            mo_vals.append(ret)
+        elif is_bad_env and ret <= 0.0:
+            rm_vals.append(ret)
+        elif ret > 0.0:
+            tp_vals.append(ret)
+        else:
+            fp_vals.append(ret)
+
+    total = len(tp_vals) + len(fp_vals) + len(rm_vals) + len(mo_vals)
+
+    def _pack(vals: List[float], label: str, desc: str) -> dict:
+        cnt = len(vals)
+        return {
+            "label": label,
+            "desc": desc,
+            "count": cnt,
+            "sharePct": round((cnt / total) * 100.0, 1) if total > 0 else 0.0,
+            "meanRet": round(sum(vals) / cnt, 2) if cnt > 0 else None,
+        }
+
+    loss_total = len(fp_vals) + len(rm_vals)
+    if total == 0:
+        hint = "已结算进攻信号尚为空，待 T+1 收盘后自动生成四象限归因。"
+    elif loss_total > 0 and len(rm_vals) >= len(fp_vals):
+        hint = f"亏损主因为「大盘环境错配」({len(rm_vals)} 笔 ≥ 假阳性 {len(fp_vals)} 笔)：优先严守天时/派发日红灯门禁，勿急于改动选股模型参数。"
+    elif len(fp_vals) > len(tp_vals):
+        hint = f"顺势环境下「假阳性信号」偏多 ({len(fp_vals)} 笔 > 命中 {len(tp_vals)} 笔)：需收紧该策略选股阈值或暂停负期望赛道。"
+    elif len(mo_vals) >= max(3, int(total * 0.2)):
+        hint = f"存在较多踏空样本 ({len(mo_vals)} 笔，均值 +{round(sum(mo_vals)/len(mo_vals), 2)}%)：可复核回踩区间是否过深或底部抗跌活口放行条件。"
+    else:
+        hint = f"信号质量结构健康：顺势命中 {len(tp_vals)} 笔 vs 假阳性 {len(fp_vals)} 笔，环境错配 {len(rm_vals)} 笔。"
+
+    return {
+        "totalSettled": total,
+        "truePositive": _pack(tp_vals, "✅ 顺势命中 (True Positive)", "大盘环境正常且录得扣费后正收益"),
+        "falsePositive": _pack(fp_vals, "❌ 模型假阳性 (False Positive)", "大盘正常但信号亏损，需反思选股/买点因子"),
+        "regimeMismatch": _pack(rm_vals, "🌧️ 天时错配 (Regime Mismatch)", "大盘下行/红灯期出手亏损，应靠闸门过滤"),
+        "missedOpportunity": _pack(mo_vals, "🕊️ 门禁/回踩踏空 (Missed)", "被坏环境拦截或未打到回踩价却大涨≥2%"),
+        "actionHint": hint,
+    }
+
+
 async def get_strategy_performance(
     http_client: Optional[httpx.AsyncClient] = None,
     force_snapshot: bool = False,
@@ -1477,6 +1548,7 @@ async def get_strategy_performance(
 
     summaries = _build_strategy_summaries(evaluated, state.get("lastBoardExclude") or {})
     factor_attribution = _build_factor_attribution(evaluated)
+    signal_postmortem = _build_signal_postmortem(evaluated)
     out = {
         "ok": True,
         "baselineDate": STRATEGY_BASELINE_DATE,
@@ -1487,6 +1559,7 @@ async def get_strategy_performance(
         "totalSignals": len(evaluated),
         "summaries": summaries,
         "factorAttribution": factor_attribution,
+        "signalPostmortem": signal_postmortem,
         "records": evaluated,
     }
     _PERF_CACHE["perf"] = (time.monotonic() + PERF_CACHE_TTL, out)

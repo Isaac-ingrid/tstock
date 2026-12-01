@@ -297,6 +297,43 @@ const payload = {
   recommendations: Array.isArray(recAll) ? recAll.slice(0, 20) : [],
   recommendationsTotal: Array.isArray(recAll) ? recAll.length : 0,
   archiveFile: 'latest_archive.json',
+  evaluationCoverage: (() => {
+    const channels = [
+      ['plan', Boolean(plan)],
+      ['candidates', Boolean(candFile)],
+      ['steady', Boolean(steady)],
+      ['timing', Boolean(timing)],
+    ];
+    const evaluated = channels.filter(([, ok]) => ok).length;
+    const missing = channels.length - evaluated;
+    const reasons = missing > 0 ? { upstream_degraded: missing } : {};
+    const verdict = evaluated === 0 ? 'not_evaluable' : missing === 0 ? 'complete' : 'partial';
+    return {
+      schema_version: '1.0',
+      universe_size: channels.length,
+      evaluated,
+      not_evaluated: missing,
+      not_evaluated_reasons: reasons,
+      verdict,
+      coveragePct: +((evaluated / channels.length) * 100).toFixed(1),
+      summaryText: verdict === 'complete'
+        ? `每日选股契约完整 (${evaluated}/${channels.length})`
+        : `每日选股契约部分缺失 (${evaluated}/${channels.length}，缺失 ${channels.filter(([, ok]) => !ok).map(([k]) => k).join('/')})`,
+    };
+  })(),
+  dataProvenance: {
+    schema_version: '1.0',
+    provider: 'tstock_selector_engine',
+    endpoint: 'publish.js',
+    retrieved_at: new Date().toISOString(),
+    as_of: plan?.date || candFile?.date || todayStr(),
+    timezone: 'Asia/Shanghai',
+    adjusted: true,
+    point_in_time: true,
+    survivorship_bias_free: false,
+    degraded: !plan || !candFile,
+    notes: '前复权日K筛选与盘后计划契约；启发式评分不代表校准胜率概率',
+  },
   sources: {
     plan: plan ? `plan-${plan.date}.json` : null,
     candidates: candFile ? `${candFile.date}.json` : null,

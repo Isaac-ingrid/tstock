@@ -9,7 +9,7 @@
     "dev": "node scripts/prepare-static.mjs && next dev --hostname 0.0.0.0",
     "build": "node scripts/prepare-static.mjs && next build",
     "test": "npm run test:unit && npm run test:calendar && npm run build",
-    "test:unit": "node --test scripts/test-signals-orderbook.mjs scripts/test-phase1-accounting-risk.mjs scripts/test-phase2-broker-import-and-eod.mjs scripts/test-phase3-xss-and-modules.mjs",
+    "test:unit": "node --test scripts/test-signals-orderbook.mjs scripts/test-phase1-accounting-risk.mjs scripts/test-phase2-broker-import-and-eod.mjs scripts/test-phase3-xss-and-modules.mjs scripts/test-trading-skills-upgrades.mjs",
     "test:calendar": "node timing_task/test_trade_calendar.js",
     "test:backend": "python3 -m unittest discover -s backend/tests -p \"test_*.py\" -v",
     "backend": ".\\backend\\.venv\\Scripts\\python.exe -m uvicorn backend.app:app --host 127.0.0.1 --port 18765 --reload",

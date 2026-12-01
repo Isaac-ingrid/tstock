@@ -27,6 +27,7 @@ from .market_data import (
     to_tcode as _to_tcode,
 )
 from .patterns import analyze_kline_patterns
+from .data_contract import build_data_provenance, build_evaluation_coverage
 from .storage import atomic_write_json, get_async_file_lock
 from .strong_herd import (
     NOISE_CONCEPT_KEYWORDS,
@@ -1235,13 +1236,49 @@ async def scan_breakout_ignition(
     ]
     daily_res = await asyncio.gather(*daily_tasks, return_exceptions=True)
 
+    quote_missing_cnt = sum(1 for c in seed_codes if c not in quotes or (quotes[c].get("price") or 0) <= 0)
+    eligible_after_liq = [
+        c for c in seed_codes
+        if c in quotes and quotes[c]["price"] > 0 and quotes[c]["amount"] >= 4e7
+    ]
+    liq_rejected_cnt = max(0, len(seed_codes) - quote_missing_cnt - len(eligible_after_liq))
+    capped_by_budget_cnt = max(0, len(eligible_after_liq) - len(active_codes))
+
+    kline_failed_cnt = 0
+    insufficient_bars_cnt = 0
+    daily_evaluated_cnt = liq_rejected_cnt  # 流动性过滤属于有效淘汰，计入已评估
+
     daily_passed: List[Tuple[str, List[dict], dict]] = []
     for c, dbars in zip(active_codes, daily_res):
         if not isinstance(dbars, list) or not dbars:
+            kline_failed_cnt += 1
             continue
+        if len(dbars) < 25:
+            insufficient_bars_cnt += 1
+            continue
+        daily_evaluated_cnt += 1
         pre = _eval_daily_breakout_precheck(c, dbars, lookback_days)
         if pre is not None:
             daily_passed.append((c, dbars, pre))
+
+    cov_reasons: Dict[str, int] = {}
+    if quote_missing_cnt > 0:
+        cov_reasons["quote_fetch_failed"] = quote_missing_cnt
+    if capped_by_budget_cnt > 0:
+        cov_reasons["capped_by_budget"] = capped_by_budget_cnt
+    if kline_failed_cnt > 0:
+        cov_reasons["kline_fetch_failed"] = kline_failed_cnt
+    if insufficient_bars_cnt > 0:
+        cov_reasons["insufficient_bars"] = insufficient_bars_cnt
+    if len(seed_codes) == 0:
+        cov_reasons["universe_empty"] = 0
+
+    scan_coverage = build_evaluation_coverage(
+        universe_size=len(seed_codes),
+        evaluated=daily_evaluated_cnt,
+        not_evaluated_reasons=cov_reasons,
+        label="横盘起爆候选扫描",
+    )
 
     # Step 3B: 仅对通过日K缩量试盘筛查的标的并发拉周K+月K（15分钟长缓存）
     sem_wm = asyncio.Semaphore(20)
@@ -1323,6 +1360,8 @@ async def scan_breakout_ignition(
     sh_chg_5d = float(macro_timing.get("anchorChg5d") or 0.0)
     sh_bot_div = bool(macro_timing.get("bottomDivergence"))
     sh_top_div = bool(macro_timing.get("topDivergence"))
+    oneil_regime = macro_timing.get("oneilRegime")
+    worst_dd_risk = str((oneil_regime or {}).get("worstDistributionRisk") or "UNAVAILABLE")
 
     if macro_struct == "DOWNTREND" or risk_valve == "RED":
         regime_mode = "BEAR_STRICT"
@@ -1332,10 +1371,14 @@ async def scan_breakout_ignition(
             if sh_bot_div
             else "上证处于下跌结构/退潮期：大势不对操作白费！系统已自动开启硬过滤剔除普通缩量跟跌股，禁左侧早潜伏，仅留逆势抗跌活口等右侧放量确认（或切看方向二深跌龙头）"
         )
-    elif macro_struct == "RANGE" or risk_valve == "YELLOW" or sh_top_div:
+    elif macro_struct == "RANGE" or risk_valve == "YELLOW" or sh_top_div or worst_dd_risk in ("HIGH", "SEVERE"):
         regime_mode = "RANGE_SELECTIVE"
-        regime_label = "⚖️ 大盘震荡·去弱留强模式"
-        regime_advice = "指数处于箱体震荡或分歧期：已自动剔除破位弱势股，优先聚焦热点主线内超额抗跌且站稳MA20的四星以上标的"
+        regime_label = "🟠 派发预警·去弱留强模式" if worst_dd_risk in ("HIGH", "SEVERE") else "⚖️ 大盘震荡·去弱留强模式"
+        regime_advice = (
+            f"宽基指数近25日放量派发偏密（{(oneil_regime or {}).get('summary', '')}）：自动收紧为去弱留强模式，严控追高，仅留主线抗跌活口"
+            if worst_dd_risk in ("HIGH", "SEVERE")
+            else "指数处于箱体震荡或分歧期：已自动剔除破位弱势股，优先聚焦热点主线内超额抗跌且站稳MA20的四星以上标的"
+        )
     else:
         regime_mode = "BULL_NORMAL"
         regime_label = "🔥 大盘顺势·常态起爆模式"
@@ -1506,6 +1549,7 @@ async def scan_breakout_ignition(
         "shChg1d": sh_chg_1d,
         "shChg5d": sh_chg_5d,
         "bottomDivergence": sh_bot_div,
+        "oneilRegime": oneil_regime,
         "rawQualifiedCount": raw_qual_count,
         "filteredOutCount": filtered_out_cnt,
     }
@@ -1517,6 +1561,7 @@ async def scan_breakout_ignition(
             "rawQualifiedCount": raw_qual_count,
             "filteredOutCount": filtered_out_cnt,
             "marketRegime": market_regime_info,
+            "evaluationCoverage": scan_coverage,
             "counts": counts,
             "includeCyb": include_cyb,
             "lookbackDays": lookback_days,
@@ -2746,6 +2791,27 @@ async def get_ignition_pool(
         )
         now_str = cn_now_str()
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+        top_coverage = (
+            build_evaluation_coverage(
+                universe_size=max(1, len((breakout_res or {}).get("items") or [])),
+                evaluated=0,
+                not_evaluated_reasons={"fallback_snapshot_used": max(1, len((breakout_res or {}).get("items") or []))},
+                label="起爆实时扫盘",
+            )
+            if used_fallback
+            else ((breakout_res or {}).get("stats") or {}).get("evaluationCoverage")
+            or build_evaluation_coverage(universe_size=b_seeds, evaluated=b_seeds, label="横盘起爆候选扫描")
+        )
+        top_provenance = build_data_provenance(
+            provider="local_snapshot_fallback" if used_fallback else "tencent+eastmoney",
+            endpoint="scan_breakout_ignition+scan_dip_leaders",
+            as_of=trade_date,
+            adjusted=True,
+            point_in_time=not used_fallback,
+            survivorship_bias_free=False,
+            degraded=bool(used_fallback or top_coverage.get("verdict") != "complete"),
+            notes="三方行情限流，当前回退显示最近一次本地快照" if used_fallback else "前复权日/周/月K与实时快照聚合；启发式评分非胜率概率",
+        )
         payload = {
             "ok": True,
             "date": trade_date,
@@ -2754,6 +2820,8 @@ async def get_ignition_pool(
             "elapsedMs": elapsed_ms,
             "isSnapshot": used_fallback,
             "needsLiveRefresh": used_fallback,
+            "evaluationCoverage": top_coverage,
+            "dataProvenance": top_provenance,
             "params": {
                 "includeCyb": include_cyb,
                 "lookbackDays": lookback_days,

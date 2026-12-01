@@ -15,6 +15,8 @@ from .market_data import (
     is_em_api_open,
     to_em_secid,
 )
+from .data_contract import build_data_provenance, build_evaluation_coverage
+from .market_regime import evaluate_dual_index_regime
 from .patterns import analyze_boll_and_divergence
 from .strong_herd import build_strong_herd_and_themes, format_zt_stat_tag, parse_mystic_roots
 from .trade_calendar import cn_now_str, cn_today_ymd, get_market_calendar_snapshot, is_trade_day, recent_trade_dates
@@ -32,7 +34,7 @@ HISTORY_CACHE_TTL = 120.0
 EM_REQ_TIMEOUT = 1.6
 
 
-_MACRO_RAW_CACHE: Tuple[float, List[dict]] = (0.0, [])
+_MACRO_RAW_CACHE: Tuple[float, List[dict], Optional[dict]] = (0.0, [], None)
 
 
 async def _compute_macro_timing(
@@ -54,8 +56,10 @@ async def _compute_macro_timing(
         ("0.399006", "sz399006", "创业板指"),
     ]
     indices: List[dict] = []
+    oneil_regime: Optional[dict] = None
     if not is_history_mode and _MACRO_RAW_CACHE[1] and now_m < _MACRO_RAW_CACHE[0]:
         indices = list(_MACRO_RAW_CACHE[1])
+        oneil_regime = _MACRO_RAW_CACHE[2]
     else:
         try:
             bars_list = await asyncio.gather(
@@ -65,9 +69,11 @@ async def _compute_macro_timing(
                 ],
                 return_exceptions=True,
             )
+            raw_by_tc: Dict[str, List[dict]] = {}
             for (sid, tc, nm), raw_b in zip(idx_specs, bars_list):
                 if not isinstance(raw_b, list) or len(raw_b) < 22:
                     continue
+                raw_by_tc[tc] = raw_b
                 bd = analyze_boll_and_divergence(raw_b)
                 cur_c = float(raw_b[-1]["close"])
                 prev_c = float(raw_b[-2]["close"]) if len(raw_b) >= 2 else cur_c
@@ -82,10 +88,20 @@ async def _compute_macro_timing(
                     "chg5d": chg_5d,
                     **bd,
                 })
+            if "sh000001" in raw_by_tc:
+                oneil_regime = evaluate_dual_index_regime(
+                    raw_by_tc["sh000001"],
+                    raw_by_tc.get("sz399001"),
+                    primary_symbol="sh000001",
+                    primary_name="上证指数",
+                    secondary_symbol="sz399001",
+                    secondary_name="深证成指",
+                )
             if indices and not is_history_mode:
-                _MACRO_RAW_CACHE = (now_m + 60.0, indices)
+                _MACRO_RAW_CACHE = (now_m + 60.0, indices, oneil_regime)
         except Exception:
             indices = []
+            oneil_regime = None
 
     sh = indices[0] if indices else {
         "tcode": "sh000001",
@@ -142,12 +158,21 @@ async def _compute_macro_timing(
         else:
             reason = "上证处于布林上下轨箱体震荡结构，重板块轻指数，控制半仓内围绕主线回调低吸"
 
+    worst_dd = str((oneil_regime or {}).get("worstDistributionRisk") or "UNAVAILABLE")
+    if worst_dd == "SEVERE" and posture == "FULL_ATTACK":
+        posture = "VANGUARD"
+        posture_label = "🟠 派发密集预警 · 收缩防御"
+        cap_pct = min(cap_pct, 40)
+        range_txt = "20% ~ 40%"
+        reason = f"指数虽在均线上方但近25日出现密集放量派发（{(oneil_regime or {}).get('summary', '')}），提前降档收缩仓位防见顶回撤"
+
     return {
         "posture": posture,
         "postureLabel": posture_label,
         "recommendedCapPct": cap_pct,
         "rangeText": range_txt,
         "reason": reason,
+        "oneilRegime": oneil_regime,
         "anchorName": sh.get("name", "上证指数"),
         "anchorPrice": sh.get("price", 0.0),
         "anchorChg": sh.get("chg", 0.0),
@@ -174,7 +199,7 @@ async def invalidate_limitup_cache() -> None:
     async with _CACHE_LOCK:
         _LIMITUP_CACHE.clear()
         _LIMITUP_STALE_BACKUP.clear()
-        _MACRO_RAW_CACHE = (0.0, [])
+        _MACRO_RAW_CACHE = (0.0, [], None)
 
 
 def format_time_str(val: Any) -> str:
@@ -1053,11 +1078,44 @@ async def _build_limitup_pool_inner(
         "macroTiming": macro_timing,
     }
 
+    has_breadth = (up_count + down_count + flat_count) > 0
+    cov_reasons: Dict[str, int] = {}
+    channels_total = 3  # 涨停池 / 炸板池 / 全市场涨跌广度
+    channels_ok = 3
+    if used_qq_fallback:
+        channels_ok = 2
+        cov_reasons["upstream_degraded"] = 1
+    elif not items and not zb_items and not has_breadth:
+        channels_ok = 0
+        cov_reasons["universe_empty"] = 3
+    elif not has_breadth:
+        channels_ok = 2
+        cov_reasons["quote_fetch_failed"] = 1
+
+    eval_coverage = build_evaluation_coverage(
+        universe_size=channels_total,
+        evaluated=channels_ok,
+        not_evaluated_reasons=cov_reasons,
+        label="连板情绪与广度通道",
+    )
+    data_provenance = build_data_provenance(
+        provider="tencent_realtime_fallback" if used_qq_fallback else "eastmoney",
+        endpoint="getTopicZTPool+getTopicZBPool+clist",
+        as_of=actual_date,
+        adjusted=True,
+        point_in_time=not is_history_mode,
+        survivorship_bias_free=False,
+        degraded=bool(used_qq_fallback),
+        notes="东财实时池限流时降级至腾讯活跃主板快照，炸板与封单金额为近似口径" if used_qq_fallback else "东财实时涨停/炸板/跌停全市场池",
+    )
+
     result = {
         "ok": True,
         "date": actual_date,
         "isHistory": is_history_mode,
         "dataSource": "tencent_realtime_fallback" if used_qq_fallback else "eastmoney",
+        "evaluationCoverage": eval_coverage,
+        "dataProvenance": data_provenance,
         "tradeCalendar": get_market_calendar_snapshot(date_str if date_str else None),
         "totalCount": len(items),
         "rushingCount": len(rushing_items),

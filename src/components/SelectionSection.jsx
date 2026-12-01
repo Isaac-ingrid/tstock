@@ -451,6 +451,22 @@ export default function SelectionSection({
               <span>·</span>
               <span>稳健底仓 <b>{steady.length}</b> 只</span>
               <span className="sel-date">契约基准：{dateStr} {genTimeStr}</span>
+              {D.evaluationCoverage && D.evaluationCoverage.verdict !== 'complete' && (
+                <span
+                  title={D.evaluationCoverage.summaryText}
+                  style={{
+                    fontSize: '11px',
+                    padding: '1px 6px',
+                    borderRadius: '4px',
+                    background: 'var(--warn-bg)',
+                    border: '1px solid var(--warn-b)',
+                    color: 'var(--warn)',
+                    fontWeight: 700,
+                  }}
+                >
+                  ⚠️ {D.evaluationCoverage.summaryText}
+                </span>
+              )}
               {quotesUpdatedTime && (
                 <span style={{ fontSize: '11px', color: 'var(--info)', background: 'var(--info-bg)', padding: '1px 6px', borderRadius: '4px' }}>
                   ⚡ 竞价实时同步中 ({quotesUpdatedTime})

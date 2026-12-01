@@ -609,6 +609,252 @@ export function computeDisciplineScorecard(logs = [], poolList = [], wbLatest = 
   };
 }
 
+/* ===================== 单笔 R 倍数 / MAE-MFE 与周度绩效体检引擎 ===================== */
+
+function _isoWeekMonday(isoDate) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDate || ''));
+  if (!m) return String(isoDate || '');
+  const dt = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+  const dow = dt.getUTCDay();
+  dt.setUTCDate(dt.getUTCDate() - (dow === 0 ? 6 : dow - 1));
+  return dt.toISOString().slice(0, 10);
+}
+
+function _shiftIsoDays(isoDate, deltaDays) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDate || ''));
+  if (!m) return String(isoDate || '');
+  const dt = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * 计算单笔闭环交易的 R 倍数、MAE（最大不利偏移）、MFE（最大有利偏移）与盈利兑现率
+ * 严守 R 倍数纪律：若缺失初始止损、止损已提至成本上方（无正风险）或跳空击穿无效，则 rMultiple 置 null 不污染 R 均值。
+ */
+export function computeTradeRMaeMfe(lg) {
+  if (!lg || typeof lg !== 'object') return null;
+  const b = +lg.buy || 0;
+  const s = +lg.sell || 0;
+  const q = +lg.qty || 0;
+  if (b <= 0 || s <= 0 || q <= 0) return null;
+
+  const isRev = String(lg.dir || '') === '倒T';
+  const gross = (s - b) * q;
+  const fee = lg.fee != null && Number.isFinite(+lg.fee)
+    ? +lg.fee
+    : calculateAShareFees(b * q, s * q).total;
+  const net = lg.net != null && Number.isFinite(+lg.net)
+    ? +lg.net
+    : Math.round((gross - fee) * 100) / 100;
+  const realizedPct = Math.round(((s - b) / b) * 10000) / 100;
+
+  const stopPx = Number(lg.stopPrice) || Number(lg.systemBenchmark?.sysStop) || 0;
+  let riskPerShare = 0;
+  if (stopPx > 0) {
+    riskPerShare = isRev ? (stopPx - s) : (b - stopPx);
+  }
+  const hasValidR = riskPerShare > 1e-6 && (!isRev ? stopPx < b : stopPx > s);
+  const rMultiple = hasValidR
+    ? Math.round(((net / q) / riskPerShare) * 100) / 100
+    : null;
+
+  const maePx = Number(lg.maePrice) || 0;
+  const mfePx = Number(lg.mfePrice) || 0;
+  let maePct = null;
+  let mfePct = null;
+  if (maePx > 0) {
+    const rawMae = isRev ? ((s - maePx) / s) * 100 : ((maePx - b) / b) * 100;
+    maePct = Math.round(Math.min(0, rawMae) * 100) / 100;
+  }
+  if (mfePx > 0) {
+    const rawMfe = isRev ? ((s - mfePx) / s) * 100 : ((mfePx - b) / b) * 100;
+    mfePct = Math.round(Math.max(0, rawMfe) * 100) / 100;
+  }
+  const captureRatioPct = mfePct != null && mfePct >= 0.2
+    ? Math.round((realizedPct / mfePct) * 100)
+    : null;
+
+  return {
+    net,
+    realizedPct,
+    stopPrice: stopPx > 0 ? stopPx : null,
+    rMultiple,
+    maePct,
+    mfePct,
+    captureRatioPct,
+  };
+}
+
+/**
+ * 周度/区间绩效体检引擎（参考 claude-trading-skills/weekly-performance-digest）
+ * 输出胜率、期望值、盈亏比 Profit Factor、平均 R 倍数、MAE/MFE 均值、盈利兑现率与分策略/退出原因拆解。
+ */
+export function computeWeeklyPerformanceDigest(logs = [], {
+  totalAssets = 100000,
+  refDate = null,
+  range = 'week', // 'week' | 'month30' | 'all'
+} = {}) {
+  const today = String(refDate || todayStr());
+  const startDate = range === 'all'
+    ? ''
+    : range === 'month30'
+      ? _shiftIsoDays(today, -29)
+      : _isoWeekMonday(today);
+
+  const closed = [];
+  (logs || []).forEach((lg) => {
+    const d = String(lg?.date || '');
+    if (startDate && (!d || d < startDate || d > today)) return;
+    const m = computeTradeRMaeMfe(lg);
+    if (!m) return;
+    closed.push({ lg, m });
+  });
+
+  const closedCount = closed.length;
+  let winCount = 0;
+  let lossCount = 0;
+  let grossWin = 0;
+  let grossLoss = 0;
+  let totalNet = 0;
+  const rVals = [];
+  const maeVals = [];
+  const mfeVals = [];
+  const capVals = [];
+  const stratMap = {};
+  const exitMap = {};
+
+  closed.forEach(({ lg, m }) => {
+    totalNet += m.net;
+    if (m.net > 0) {
+      winCount += 1;
+      grossWin += m.net;
+    } else if (m.net < 0) {
+      lossCount += 1;
+      grossLoss += Math.abs(m.net);
+    }
+    if (m.rMultiple !== null) rVals.push(m.rMultiple);
+    if (m.maePct !== null) maeVals.push(m.maePct);
+    if (m.mfePct !== null) mfeVals.push(m.mfePct);
+    if (m.captureRatioPct !== null) capVals.push(m.captureRatioPct);
+
+    const stratKey = String(lg.sourceStrategy || lg.dir || '手工交易').trim() || '手工交易';
+    if (!stratMap[stratKey]) stratMap[stratKey] = { name: stratKey, count: 0, wins: 0, totalNet: 0, rList: [] };
+    stratMap[stratKey].count += 1;
+    if (m.net > 0) stratMap[stratKey].wins += 1;
+    stratMap[stratKey].totalNet += m.net;
+    if (m.rMultiple !== null) stratMap[stratKey].rList.push(m.rMultiple);
+
+    const exitKey = String(lg.exitReason || (m.net >= 0 ? '止盈/降本' : '止损/回撤')).trim();
+    if (!exitMap[exitKey]) exitMap[exitKey] = { name: exitKey, count: 0, wins: 0, totalNet: 0 };
+    exitMap[exitKey].count += 1;
+    if (m.net > 0) exitMap[exitKey].wins += 1;
+    exitMap[exitKey].totalNet += m.net;
+  });
+
+  const avg = (arr) => (arr.length ? Math.round((arr.reduce((a, b) => a + b, 0) / arr.length) * 100) / 100 : null);
+  const round2 = (x) => Math.round(x * 100) / 100;
+  const winRate = closedCount > 0 ? Math.round((winCount / closedCount) * 1000) / 10 : null;
+  const expectancy = closedCount > 0 ? round2(totalNet / closedCount) : null;
+  const profitFactor = grossLoss > 0 ? round2(grossWin / grossLoss) : (grossWin > 0 ? 99.9 : null);
+  const avgR = avg(rVals);
+  const bestR = rVals.length ? Math.max(...rVals) : null;
+  const worstR = rVals.length ? Math.min(...rVals) : null;
+  const avgMaePct = avg(maeVals);
+  const avgMfePct = avg(mfeVals);
+  const avgCaptureRatioPct = capVals.length ? Math.round(capVals.reduce((a, b) => a + b, 0) / capVals.length) : null;
+
+  const byStrategy = Object.values(stratMap)
+    .map((x) => ({
+      name: x.name,
+      count: x.count,
+      winRate: Math.round((x.wins / x.count) * 100),
+      totalNet: round2(x.totalNet),
+      avgR: avg(x.rList),
+    }))
+    .sort((a, b) => b.totalNet - a.totalNet);
+
+  const byExitReason = Object.values(exitMap)
+    .map((x) => ({
+      name: x.name,
+      count: x.count,
+      winRate: Math.round((x.wins / x.count) * 100),
+      totalNet: round2(x.totalNet),
+    }))
+    .sort((a, b) => b.count - a.count);
+
+  const diagnostics = [];
+  if (avgMfePct !== null && avgMfePct >= 2.0 && avgCaptureRatioPct !== null && avgCaptureRatioPct < 45) {
+    diagnostics.push(`买点不差但卖点偏早/回吐多：持仓最高浮盈均值 +${avgMfePct.toFixed(2)}%，但实际兑现率仅 ${avgCaptureRatioPct}%，建议改用移动止盈或分批锁盈。`);
+  }
+  if (avgMaePct !== null && avgMaePct <= -2.5) {
+    diagnostics.push(`入场回撤偏深：持仓最大浮亏 MAE 均值 ${avgMaePct.toFixed(2)}%，说明买点偏急追高或破位止损执行偏软。`);
+  }
+  if (avgR !== null && avgR < 0 && rVals.length >= 3) {
+    diagnostics.push(`平均 R 倍数为负 (${avgR.toFixed(2)}R)：当前赔率与止损距离不匹配，优先收缩亏损单止损幅度，禁止扛单扩大 1R 亏损。`);
+  } else if (avgR !== null && avgR >= 0.5 && rVals.length >= 3) {
+    diagnostics.push(`正期望 R 结构良好：单笔均值 +${avgR.toFixed(2)}R（最高 +${bestR}R），继续坚持既定风控边界。`);
+  }
+  if (closedCount > 0 && profitFactor !== null && profitFactor < 1.0 && !diagnostics.length) {
+    diagnostics.push(`当前区间盈亏比 PF=${profitFactor} < 1.0，净收益为负，建议降低单笔仓位并复盘亏损来源策略。`);
+  }
+
+  return {
+    range,
+    startDate: startDate || (closed[closed.length - 1]?.lg?.date || ''),
+    endDate: today,
+    closedCount,
+    winCount,
+    lossCount,
+    winRate,
+    totalNet: round2(totalNet),
+    returnOnAssetsPct: totalAssets > 0 ? round2((totalNet / totalAssets) * 100) : 0,
+    expectancy,
+    profitFactor,
+    rSampleCount: rVals.length,
+    avgR,
+    bestR,
+    worstR,
+    maeMfeSampleCount: Math.max(maeVals.length, mfeVals.length),
+    avgMaePct,
+    avgMfePct,
+    avgCaptureRatioPct,
+    byStrategy,
+    byExitReason,
+    diagnostics,
+  };
+}
+
+export function buildWeeklyDigestMarkdown(digest, breaker = null, adherence = null) {
+  if (!digest) return '';
+  const lines = [
+    `# 交易绩效体检简报 (${digest.startDate || '起'} ~ ${digest.endDate})`,
+    '',
+    `- **闭环笔数**: ${digest.closedCount} 笔（胜 ${digest.winCount} / 负 ${digest.lossCount} / 胜率 ${digest.winRate ?? '—'}%）`,
+    `- **区间净盈亏**: ${digest.totalNet >= 0 ? '+' : ''}¥${digest.totalNet}（占总资产 ${digest.returnOnAssetsPct >= 0 ? '+' : ''}${digest.returnOnAssetsPct}%）`,
+    `- **单笔期望 / 盈亏比**: ${digest.expectancy != null ? `${digest.expectancy >= 0 ? '+' : ''}¥${digest.expectancy}` : '—'} ｜ PF ${digest.profitFactor ?? '—'}`,
+    `- **R 倍数统计 (${digest.rSampleCount}笔)**: 均值 ${digest.avgR != null ? `${digest.avgR >= 0 ? '+' : ''}${digest.avgR}R` : '—'} ｜ 最佳 ${digest.bestR != null ? `+${digest.bestR}R` : '—'} ｜ 最差 ${digest.worstR != null ? `${digest.worstR}R` : '—'}`,
+    `- **MAE / MFE 体检 (${digest.maeMfeSampleCount}笔)**: 平均最大浮亏 ${digest.avgMaePct != null ? `${digest.avgMaePct}%` : '—'} ｜ 平均最高浮盈 ${digest.avgMfePct != null ? `+${digest.avgMfePct}%` : '—'} ｜ 盈利兑现率 ${digest.avgCaptureRatioPct != null ? `${digest.avgCaptureRatioPct}%` : '—'}`,
+  ];
+  if (breaker) {
+    lines.push(`- **账户回撤断路器**: ${breaker.label}（日 ${breaker.dailyDrawdownPct}% / 周 ${breaker.weeklyDrawdownPct}% / 月 ${breaker.monthlyDrawdownPct}%）`);
+  }
+  if (adherence && adherence.totalGates > 0) {
+    lines.push(`- **盘前规则依从度**: ${adherence.adherenceRatePct}%（触发红线 ${adherence.totalGates} 次，守纪放弃 ${adherence.adheredCount} 次，破戒覆盖 ${adherence.overriddenCount} 次）`);
+  }
+  if (digest.byStrategy?.length) {
+    lines.push('', '## 分策略/方向拆解');
+    digest.byStrategy.forEach((s) => {
+      lines.push(`- ${s.name}: ${s.count} 笔 ｜ 胜率 ${s.winRate}% ｜ 净盈亏 ${s.totalNet >= 0 ? '+' : ''}¥${s.totalNet}${s.avgR != null ? ` ｜ 均 ${s.avgR >= 0 ? '+' : ''}${s.avgR}R` : ''}`);
+    });
+  }
+  if (digest.diagnostics?.length) {
+    lines.push('', '## 自动诊断建议');
+    digest.diagnostics.forEach((d) => lines.push(`- ${d}`));
+  }
+  return lines.join('\n');
+}
+
 /* ===================== 执行台账渲染（旧版 DOM 兼容保留） ===================== */
 export function renderLog(){
   const t = document.getElementById('logTable');

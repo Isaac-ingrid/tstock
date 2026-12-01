@@ -12,6 +12,7 @@ export default function MarketSentimentBar({
   onSentimentChange = null,
 }) {
   const [sentiment, setSentiment] = useState(externalSentiment);
+  const [coverage, setCoverage] = useState(null);
   const [loading, setLoading] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
 
@@ -22,6 +23,7 @@ export default function MarketSentimentBar({
         const res = await fetchLimitUpPool();
         if (res && res.ok && res.sentiment) {
           setSentiment(res.sentiment);
+          setCoverage(res.evaluationCoverage || null);
           if (onSentimentChange) onSentimentChange(res.sentiment);
         }
       } catch (_) {}
@@ -138,6 +140,42 @@ export default function MarketSentimentBar({
                     </em>
                   )}
                 </span>
+                {macroTiming.oneilRegime?.primary?.distributionDays?.available && (
+                  <>
+                    <span className="msb-dot" aria-hidden="true" />
+                    <span
+                      title={`${macroTiming.oneilRegime.summary || ''}（${macroTiming.oneilRegime.note || ''}）`}
+                      style={{ fontSize: '11.5px', fontWeight: 700 }}
+                    >
+                      {macroTiming.oneilRegime.primary.distributionDays.riskLabel}
+                      {macroTiming.oneilRegime.primary.ftd?.available &&
+                        macroTiming.oneilRegime.primary.ftd.state !== 'UPTREND_INTACT' && (
+                          <em style={{ fontStyle: 'normal', marginLeft: '5px', color: 'var(--accent)' }}>
+                            {macroTiming.oneilRegime.primary.ftd.stateLabel}
+                          </em>
+                        )}
+                    </span>
+                  </>
+                )}
+              </>
+            )}
+            {coverage && coverage.verdict !== 'complete' && (
+              <>
+                <span className="msb-dot" aria-hidden="true" />
+                <span
+                  title={coverage.summaryText}
+                  style={{
+                    fontSize: '10.5px',
+                    padding: '1px 6px',
+                    borderRadius: '4px',
+                    background: 'var(--warn-bg)',
+                    border: '1px solid var(--warn-b)',
+                    color: 'var(--warn)',
+                    fontWeight: 700,
+                  }}
+                >
+                  ⚠️ 覆盖降级 {coverage.evaluated}/{coverage.universe_size}
+                </span>
               </>
             )}
           </div>
@@ -196,6 +234,13 @@ export default function MarketSentimentBar({
                 <span className="num-mono msb-extra-stat">
                   {' '}｜ 上证 BOLL 下轨支撑 <b>{macroTiming.bollLower}</b> · 中轨 <b>{macroTiming.bollMid}</b> · 上轨压力 <b>{macroTiming.bollUpper}</b>
                 </span>
+              )}
+              {macroTiming.oneilRegime?.summary && (
+                <div style={{ marginTop: '3px', color: 'var(--sub)' }}>
+                  <b>📐 O&apos;Neil 派发日与 FTD 状态机：</b>
+                  <span>{macroTiming.oneilRegime.summary}</span>
+                  <span style={{ color: 'var(--mute)', marginLeft: '6px' }}>（技术启发式预警，非校准胜率概率）</span>
+                </div>
               )}
             </div>
           )}

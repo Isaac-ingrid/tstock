@@ -1,8 +1,9 @@
-import { todayStr, getTodayTStatus } from './utils.js';
+import { todayStr, getTodayTStatus, calculateAShareFees } from './utils.js';
 import { getAShareMarketStatus, prevAShareTradeDate, getCNClock, getUpcomingHolidayReminder } from './calendar.js';
 
 export const POS_RULES_KEY = 't-pos-rules-v1';
 export const TILT_OVERRIDE_KEY = 't-tilt-override-v1';
+export const RULE_GATE_LEDGER_KEY = 't-rule-gate-ledger-v1';
 
 export const DEFAULT_POS_RULES = {
   greenMaxPct: 80,
@@ -12,6 +13,8 @@ export const DEFAULT_POS_RULES = {
   riskPerTradePct: 1.5,
   maxConsecLosses: 2,
   dailyLossLimitPct: 2.0,
+  weeklyLossLimitPct: 4.0,
+  monthlyLossLimitPct: 8.0,
   tiltLockEnabled: true,
 };
 
@@ -28,6 +31,8 @@ export function loadPosRules() {
       riskPerTradePct: Math.min(5, Math.max(0.3, Number(parsed.riskPerTradePct) || DEFAULT_POS_RULES.riskPerTradePct)),
       maxConsecLosses: Math.min(10, Math.max(1, parseInt(parsed.maxConsecLosses ?? DEFAULT_POS_RULES.maxConsecLosses, 10) || DEFAULT_POS_RULES.maxConsecLosses)),
       dailyLossLimitPct: Math.min(15, Math.max(0.5, Number(parsed.dailyLossLimitPct ?? DEFAULT_POS_RULES.dailyLossLimitPct) || DEFAULT_POS_RULES.dailyLossLimitPct)),
+      weeklyLossLimitPct: Math.min(25, Math.max(1.0, Number(parsed.weeklyLossLimitPct ?? DEFAULT_POS_RULES.weeklyLossLimitPct) || DEFAULT_POS_RULES.weeklyLossLimitPct)),
+      monthlyLossLimitPct: Math.min(35, Math.max(2.0, Number(parsed.monthlyLossLimitPct ?? DEFAULT_POS_RULES.monthlyLossLimitPct) || DEFAULT_POS_RULES.monthlyLossLimitPct)),
       tiltLockEnabled: parsed.tiltLockEnabled !== undefined ? Boolean(parsed.tiltLockEnabled) : true,
     };
   } catch {
@@ -1045,6 +1050,198 @@ export function computeDailyTiltState({
  * 分层盘前纪律红线检验（总仓上限 / 单票30%集中度 / 硬止损缺位）
  * - 属于“可确认覆盖 + 自动留痕审计”层：触发时弹窗明示超限幅度，若用户坚持执行则记录违规标签进入复盘扣分。
  */
+function _mondayOfIsoDate(isoDate) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(isoDate || ''));
+  if (!m) return String(isoDate || '');
+  const dt = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+  const dow = dt.getUTCDay(); // 0=Sun..6=Sat
+  const diffToMon = dow === 0 ? 6 : dow - 1;
+  dt.setUTCDate(dt.getUTCDate() - diffToMon);
+  return dt.toISOString().slice(0, 10);
+}
+
+function _realizedTradeNet(lg) {
+  if (!lg || typeof lg !== 'object') return null;
+  const b = +lg.buy || 0;
+  const s = +lg.sell || 0;
+  const q = +lg.qty || 0;
+  if (b > 0 && s > 0 && q > 0) {
+    if (lg.net != null && Number.isFinite(+lg.net)) return +lg.net;
+    const gross = (s - b) * q;
+    const fee = calculateAShareFees(b * q, s * q).total;
+    return Math.round((gross - fee) * 100) / 100;
+  }
+  return null;
+}
+
+/**
+ * 账户级日/周/月三级回撤断路器（参考 claude-trading-skills/drawdown-circuit-breaker）
+ * 纯本地已实现流水核算，按日/周/月回撤比例给出 4 档控制面指令：
+ *   NORMAL (1.0x) | CAUTION (0.5x 减半仓) | RESTRICTED (0.25x 禁新开进攻仓) | HALTED (0x 硬熔断)
+ */
+export function computeAccountDrawdownCircuitBreaker({
+  logs = [],
+  totalAssets = 100000,
+  posRules = DEFAULT_POS_RULES,
+  refDate = null,
+} = {}) {
+  const rules = { ...DEFAULT_POS_RULES, ...(posRules || {}) };
+  const assets = Math.max(1, Number(totalAssets) || 100000);
+  const today = String(refDate || todayStr());
+  const weekStart = _mondayOfIsoDate(today);
+  const monthPrefix = today.slice(0, 7);
+
+  let dailyNet = 0;
+  let weeklyNet = 0;
+  let monthlyNet = 0;
+  let dailyCount = 0;
+  let weeklyCount = 0;
+  let monthlyCount = 0;
+
+  (logs || []).forEach((lg) => {
+    const net = _realizedTradeNet(lg);
+    if (net === null) return;
+    const d = String(lg.date || '');
+    if (!d || d > today) return;
+    if (d === today) {
+      dailyNet += net;
+      dailyCount += 1;
+    }
+    if (d >= weekStart) {
+      weeklyNet += net;
+      weeklyCount += 1;
+    }
+    if (d.startsWith(monthPrefix)) {
+      monthlyNet += net;
+      monthlyCount += 1;
+    }
+  });
+
+  const round2 = (x) => Math.round(x * 100) / 100;
+  const dailyDrawdownPct = dailyNet < 0 ? round2((Math.abs(dailyNet) / assets) * 100) : 0;
+  const weeklyDrawdownPct = weeklyNet < 0 ? round2((Math.abs(weeklyNet) / assets) * 100) : 0;
+  const monthlyDrawdownPct = monthlyNet < 0 ? round2((Math.abs(monthlyNet) / assets) * 100) : 0;
+
+  const dLim = Math.max(0.5, Number(rules.dailyLossLimitPct) || 2.0);
+  const wLim = Math.max(1.0, Number(rules.weeklyLossLimitPct) || 4.0);
+  const mLim = Math.max(2.0, Number(rules.monthlyLossLimitPct) || 8.0);
+
+  let level = 'NORMAL';
+  let label = '🟢 账户回撤安全 · 正常执行';
+  let allowNewLong = true;
+  let sizeMultiplier = 1.0;
+  const triggers = [];
+
+  if (dailyDrawdownPct >= dLim * 1.5 || weeklyDrawdownPct >= wLim * 1.5 || monthlyDrawdownPct >= mLim) {
+    level = 'HALTED';
+    label = '🛑 账户回撤硬熔断 · 冻结新开仓';
+    allowNewLong = false;
+    sizeMultiplier = 0;
+    if (dailyDrawdownPct >= dLim * 1.5) triggers.push(`当日回撤 -${dailyDrawdownPct}%（超硬熔断线 ${(dLim * 1.5).toFixed(1)}%）`);
+    if (weeklyDrawdownPct >= wLim * 1.5) triggers.push(`本周回撤 -${weeklyDrawdownPct}%（超硬熔断线 ${(wLim * 1.5).toFixed(1)}%）`);
+    if (monthlyDrawdownPct >= mLim) triggers.push(`本月回撤 -${monthlyDrawdownPct}%（达月度红线 ${mLim.toFixed(1)}%）`);
+  } else if (dailyDrawdownPct >= dLim || weeklyDrawdownPct >= wLim || monthlyDrawdownPct >= mLim * 0.75) {
+    level = 'RESTRICTED';
+    label = '🟠 周/月回撤受限 · 仅防守降本';
+    allowNewLong = false;
+    sizeMultiplier = 0.25;
+    if (dailyDrawdownPct >= dLim) triggers.push(`当日回撤 -${dailyDrawdownPct}%（达日线 ${dLim.toFixed(1)}%）`);
+    if (weeklyDrawdownPct >= wLim) triggers.push(`本周回撤 -${weeklyDrawdownPct}%（达周线 ${wLim.toFixed(1)}%）`);
+    if (monthlyDrawdownPct >= mLim * 0.75) triggers.push(`本月回撤 -${monthlyDrawdownPct}%（逼近月度红线 ${mLim.toFixed(1)}%）`);
+  } else if (dailyDrawdownPct >= dLim * 0.7 || weeklyDrawdownPct >= wLim * 0.6 || monthlyDrawdownPct >= mLim * 0.5) {
+    level = 'CAUTION';
+    label = '🟡 回撤警戒 · 新开仓位减半 (0.5x)';
+    allowNewLong = true;
+    sizeMultiplier = 0.5;
+    if (dailyDrawdownPct >= dLim * 0.7) triggers.push(`当日回撤 -${dailyDrawdownPct}%`);
+    if (weeklyDrawdownPct >= wLim * 0.6) triggers.push(`本周回撤 -${weeklyDrawdownPct}%`);
+    if (monthlyDrawdownPct >= mLim * 0.5) triggers.push(`本月回撤 -${monthlyDrawdownPct}%`);
+  }
+
+  return {
+    level,
+    label,
+    allowNewLong,
+    sizeMultiplier,
+    triggers,
+    refDate: today,
+    weekStart,
+    month: monthPrefix,
+    dailyNet: round2(dailyNet),
+    weeklyNet: round2(weeklyNet),
+    monthlyNet: round2(monthlyNet),
+    dailyCount,
+    weeklyCount,
+    monthlyCount,
+    dailyDrawdownPct,
+    weeklyDrawdownPct,
+    monthlyDrawdownPct,
+    limits: { dailyLossLimitPct: dLim, weeklyLossLimitPct: wLim, monthlyLossLimitPct: mLim },
+  };
+}
+
+/**
+ * 盘前规则门禁签认与依从度台账（参考 approved_rules_ledger）
+ */
+export function loadRuleGateLedger() {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(RULE_GATE_LEDGER_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordRuleGateDecision({
+  action = 'cancelled', // 'cancelled' (守纪放弃) | 'overridden' (破戒强行执行)
+  title = '',
+  warnings = [],
+  stockCode = '',
+  date = null,
+} = {}) {
+  const entry = {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    date: String(date || todayStr()),
+    ts: Date.now(),
+    action: action === 'overridden' ? 'overridden' : 'cancelled',
+    title: String(title || ''),
+    stockCode: String(stockCode || ''),
+    warningCount: Array.isArray(warnings) ? warnings.length : 0,
+    warnings: Array.isArray(warnings) ? warnings.slice(0, 6).map(String) : [],
+  };
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const prev = loadRuleGateLedger();
+      const next = [entry, ...prev].slice(0, 200);
+      localStorage.setItem(RULE_GATE_LEDGER_KEY, JSON.stringify(next));
+    }
+  } catch (_) {}
+  return entry;
+}
+
+export function computeRuleAdherenceStats(entries = null, { month = null } = {}) {
+  const list = Array.isArray(entries) ? entries : loadRuleGateLedger();
+  const targetMonth = month ? String(month) : '';
+  const scoped = targetMonth
+    ? list.filter((e) => String(e?.date || '').startsWith(targetMonth))
+    : list;
+  const totalGates = scoped.length;
+  const adheredCount = scoped.filter((e) => e?.action === 'cancelled').length;
+  const overriddenCount = scoped.filter((e) => e?.action === 'overridden').length;
+  const adherenceRatePct = totalGates > 0 ? Math.round((adheredCount / totalGates) * 100) : null;
+  return {
+    month: targetMonth || 'ALL',
+    totalGates,
+    adheredCount,
+    overriddenCount,
+    adherenceRatePct,
+    recentOverrides: scoped.filter((e) => e?.action === 'overridden').slice(0, 5),
+  };
+}
+
 export function evaluatePreTradeDisciplineGuard({
   stock = null,
   buyAmt = 0,
@@ -1053,6 +1250,8 @@ export function evaluatePreTradeDisciplineGuard({
   allowedCapPct = 80,
   posRules = DEFAULT_POS_RULES,
   stopPrice = 0,
+  circuitBreaker = null,
+  logs = null,
 } = {}) {
   const rules = { ...DEFAULT_POS_RULES, ...(posRules || {}) };
   const assets = Math.max(1, Number(totalAssets) || 100000);
@@ -1067,8 +1266,26 @@ export function evaluatePreTradeDisciplineGuard({
   const postTotalPct = +(((curMkt + addAmt) / assets) * 100).toFixed(1);
   const postSinglePct = +(((existingStockVal + addAmt) / assets) * 100).toFixed(1);
 
+  const breaker =
+    circuitBreaker ||
+    (Array.isArray(logs)
+      ? computeAccountDrawdownCircuitBreaker({ logs, totalAssets: assets, posRules: rules })
+      : null);
+
   const violations = [];
   const violationTags = [];
+
+  if (addAmt > 0 && breaker && (breaker.level === 'HALTED' || breaker.level === 'RESTRICTED')) {
+    violations.push(
+      `账户触发【${breaker.label}】（${breaker.triggers.join('；')}），当前禁止新开进攻仓`
+    );
+    violationTags.push('drawdown_breaker');
+  } else if (addAmt > 0 && breaker && breaker.level === 'CAUTION' && postSinglePct > singleCapPct * 0.55) {
+    violations.push(
+      `账户处于回撤警戒态（建议新仓减半至 0.5x），本次单票仓位 ${postSinglePct}% 偏重`
+    );
+    violationTags.push('drawdown_caution');
+  }
 
   if (addAmt > 0 && postTotalPct > capPct + 0.5) {
     violations.push(`总仓位将达 ${postTotalPct}%，超出当前环境上限 ${capPct}%`);
@@ -1097,6 +1314,7 @@ export function evaluatePreTradeDisciplineGuard({
     postSinglePct,
     effectiveCapPct: capPct,
     singleMaxPct: singleCapPct,
+    circuitBreaker: breaker,
     confirmText,
   };
 }

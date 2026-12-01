@@ -562,6 +562,47 @@ export default function PerfPage({
         </div>
       </div>
 
+      {/* 信号事后四象限归因（区分选股假阳性 vs 大盘环境错配 vs 门禁踏空） */}
+      {data?.signalPostmortem && data.signalPostmortem.totalSettled > 0 && (
+        <div
+          style={{
+            marginTop: '14px',
+            marginBottom: '12px',
+            padding: '12px 14px',
+            borderRadius: '11px',
+            background: 'var(--surface)',
+            border: '1px solid var(--line)',
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px', marginBottom: '8px' }}>
+            <b style={{ fontSize: '13.5px' }}>🔬 策略信号事后四象限归因（Signal Postmortem · 已结算 {data.signalPostmortem.totalSettled} 笔）</b>
+            <span style={{ fontSize: '11.5px', color: 'var(--sub)' }}>{data.signalPostmortem.actionHint}</span>
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '8px' }}>
+            {[
+              { q: data.signalPostmortem.truePositive, border: 'var(--down-b)', color: 'var(--down-d)' },
+              { q: data.signalPostmortem.falsePositive, border: 'var(--up-b)', color: 'var(--up)' },
+              { q: data.signalPostmortem.regimeMismatch, border: 'var(--warn-b)', color: 'var(--warn)' },
+              { q: data.signalPostmortem.missedOpportunity, border: 'var(--info-b)', color: 'var(--accent)' },
+            ].map(({ q, border, color }) => (
+              <div key={q.label} style={{ padding: '8px 10px', borderRadius: '8px', background: 'var(--card)', border: `1px solid ${border}` }}>
+                <div style={{ fontSize: '11.5px', fontWeight: 700, color }}>{q.label}</div>
+                <div style={{ display: 'flex', alignItems: 'baseline', gap: '6px', marginTop: '3px', fontFamily: 'monospace' }}>
+                  <b style={{ fontSize: '16px' }}>{q.count}</b>
+                  <span style={{ fontSize: '11px', color: 'var(--sub)' }}>占比 {q.sharePct}%</span>
+                  {q.meanRet != null && (
+                    <span style={{ fontSize: '11px', color: retColor(q.meanRet), fontWeight: 700 }}>
+                      均 {fmtRet(q.meanRet)}
+                    </span>
+                  )}
+                </div>
+                <div style={{ fontSize: '10.5px', color: 'var(--mute)', marginTop: '2px' }}>{q.desc}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* 五步交易系统 · 核心因子胜率证伪对比台 */}
       {(factorAttribution?.factors || []).length > 0 && (
         <div
