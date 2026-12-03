@@ -2055,10 +2055,82 @@ export function calc(s){
   const gain1 = inA > 0 ? (tp1 - inA) / inA * 100 : 0;
   const gain2 = inA > 0 ? (tp2 - inA) / inA * 100 : 0;
 
-  // ---- 综合结论（优先融合 5 分钟精准量能状态 vm.state） ----
+  // ---- 分时均线反压与 OBV 派发前置侦测（与分时图雷达同口径，防单边阴跌误判为「缩量回踩正T」） ----
   const below = vsAvg !== null && vsAvg < 0;
+  let rtPts = Array.isArray(s._rtPts) && s._rtPts.length >= 4 ? s._rtPts : null;
+  if (!rtPts && Array.isArray(s._k?.rt?.min?.pts) && s._k.rt.min.pts.length >= 4) {
+    const minPrev = +s._k.rt.min.prev || 0;
+    if (!(minPrev > 0 && pc > 0) || Math.abs(minPrev - pc) / pc <= 0.005) {
+      rtPts = s._k.rt.min.pts;
+    }
+  }
+  let intradayBelowRatio = 0;
+  let intradayVwapResistance = false;
+  let intradayObvBear = false;
+  if (rtPts && rtPts.length >= 8) {
+    const wLen = Math.min(rtPts.length, 20);
+    const wPts = rtPts.slice(-wLen);
+    const bCnt = wPts.filter((p) => p.avg > 0 && p.price < p.avg).length;
+    intradayBelowRatio = bCnt / wLen;
+    const lastRt = rtPts[rtPts.length - 1];
+    const lastRtBias = lastRt.avg > 0 ? ((lastRt.price - lastRt.avg) / lastRt.avg) * 100 : (vsAvg ?? 0);
+    const minRecentBias = wPts.length
+      ? Math.min(...wPts.map((p) => (p.avg > 0 ? ((p.price - p.avg) / p.avg) * 100 : 0)))
+      : 0;
+    try {
+      const obvInfo = buildIntradayObvSeries(rtPts, pc, +s.open || pc, is20cm);
+      const obvArr = obvInfo.obv || [];
+      const emaArr10 = obvInfo.ema10 || [];
+      if (obvArr.length >= 8) {
+        const cObv = obvArr[obvArr.length - 1];
+        const cEma = emaArr10[emaArr10.length - 1];
+        const oRef = obvArr[Math.max(0, obvArr.length - 11)];
+        intradayObvBear = cObv < 0 && cObv < cEma && (obvArr.length < 15 || cObv < oRef);
+      }
+    } catch (_) {}
+    if (rtPts.length >= 15) {
+      // 弱反抽贴近均线但未站上均线（bias<0）时仍保持反压锁买，杜绝反抽波峰瞬间翻回正T
+      intradayVwapResistance =
+        (intradayBelowRatio >= 0.80 && lastRtBias < -0.5) ||
+        (wLen >= 15 && intradayBelowRatio >= 0.85 && lastRtBias < 0 && minRecentBias <= -0.8);
+    } else {
+      const earlySlice = rtPts.slice(1);
+      const earlyBelowRatio = earlySlice.length
+        ? earlySlice.filter((p) => p.avg > 0 && p.price < p.avg).length / earlySlice.length
+        : 0;
+      const earlyAvgRef = rtPts[Math.max(1, rtPts.length - 6)]?.avg || 0;
+      intradayVwapResistance = Boolean(
+        earlySlice.length >= 7 &&
+        earlyBelowRatio >= 0.88 &&
+        lastRt.avg > 0 &&
+        earlyAvgRef > 0 &&
+        lastRt.avg < earlyAvgRef * 0.9985 &&
+        lastRtBias < -0.65 &&
+        intradayObvBear
+      );
+    }
+  }
+  const openGapPct = pc > 0 && +s.open > 0 ? ((+s.open - pc) / pc) * 100 : 0;
+  const highOpenDump = openGapPct >= 2.0 && below && chg > 0.5 && (+s.price < +s.open * 0.992);
+  const deepDropGuard = chg <= (is20cm ? -9.0 : -5.0) && below;
+  const intradayDistLock = Boolean(
+    intradayVwapResistance ||
+    deepDropGuard ||
+    highOpenDump ||
+    (below && intradayObvBear && vsAvg !== null && vsAvg <= -1.0 && intradayBelowRatio >= 0.72)
+  );
+
+  // ---- 综合结论（最高风控优先：均线破位反压/OBV派发优先于振幅格数，随后融合 5 分钟精准量能状态 vm.state） ----
   let mode, vcls, title, detail;
-  if (grid < 3){
+  if (intradayDistLock){
+    mode='REV'; vcls='v-warn';
+    title = intradayVwapResistance
+      ? '🚨 分时均线破位反压（主力派发）—— 严禁正T抄底，逢反抽倒T减仓'
+      : deepDropGuard
+      ? `🚨 日内深跌 ${chg.toFixed(1)}% 且受均线压制 —— 严禁接飞刀，逢反抽降仓`
+      : '🚨 分时OBV持续派发且受均线压制 —— 禁正T低吸，逢反抽倒T';
+    detail = `现价持续运行在分时均线 <b>¥${f2(+s.avg || pc)}</b> 下方（偏离 ${vsAvg != null ? vsAvg.toFixed(2) : '—'}%${intradayObvBear ? '，分时OBV同步走低派发' : ''}），属弱势派发格局而非缩量良性回踩，<b>已锁定正T买入建议，严禁盲目接飞刀</b>！仅允许反抽至分时均线 <b>¥${f2(+s.avg || outA)}</b> 或压力带 <b>${f2(outA)} ~ ${f2(outB)}</b> 受阻时先倒T减仓避险。`;
+  } else if (grid < 3){
     mode='WAIT'; vcls='v-wait';
     title = '⛔ 今日不做T —— 观望';
     detail = `日内振幅只有 ${amp.toFixed(2)}%，不够 ${(3 * effGrid).toFixed(1)}%（3格）的门槛。这个波动里做T赚的差价还不够手续费，强行操作只会踏错节奏。`;
@@ -2135,14 +2207,14 @@ export function calc(s){
         title = '⛔ 技术形态破位走坏 —— 触发防套锁，严禁正T低吸！';
         detail = `现价已【${breakDesc}】，下方支撑彻底失效并转化为上方沉重阻力。在此单边阴跌途中严禁盲目接飞刀做正T！已锁定买入建议，仅允许反弹抽到 <b>${f2(outA)} ~ ${f2(outB)}</b> 时倒T减仓避险。`;
       }
-    } else if (ta.ignition && mktLevel !== 'BAD' && grid >= 3) {
+    } else if (ta.ignition && mktLevel !== 'BAD' && !intradayDistLock && grid >= 3) {
       ignitionActive = true;
       ignitionTag = ta.ignition.tag;
       mode = 'BUY';
       vcls = 'v-buy';
       title = '🚀 放量爆发点确立 —— 站稳 MA20 反包，顺势正T！';
       detail = `${ta.ignition.desc} 且大盘与箱体无系统性破位，顺势执行正T进攻，止损严格守 ${f2(slA)}。`;
-    } else if (ta.reversal && mktLevel !== 'BAD') {
+    } else if (ta.reversal && mktLevel !== 'BAD' && !intradayDistLock) {
       reversalActive = true;
       reversalTag = ta.reversal.tag;
       if (mode === 'BUY' || mode === 'WAIT') {
@@ -2154,7 +2226,6 @@ export function calc(s){
 
   // ---- 闸门6：「价格到位预备 + 分时拐头右侧确认」双门禁 ----
   const pxCur = +s.price || 0;
-  const rtPts = Array.isArray(s._rtPts) && s._rtPts.length >= 4 ? s._rtPts : null;
   const nearBuy = pxCur > 0 && inA > 0 && pxCur <= inA * 1.006 && pxCur >= (slA > 0 ? slA * 0.992 : 0);
   const approachingBuy = !nearBuy && pxCur > 0 && inA > 0 && ((pxCur - inA) / inA) <= 0.012 && pxCur >= inA;
 
@@ -2168,7 +2239,7 @@ export function calc(s){
   );
 
   let rightTurnUp = false;
-  if (!fallingFast) {
+  if (!fallingFast && !intradayDistLock) {
     if (rtPts && rtPts.length >= 4) {
       const tail = rtPts.slice(-5);
       const minP = Math.min(...tail.map((x) => x.price));
@@ -2185,7 +2256,14 @@ export function calc(s){
   }
 
   let buyGate = { stage: 'IDLE', confirmed: false, label: '', desc: '' };
-  if (nearBuy && rightTurnUp && !brokenLock && !bear && mktLevel !== 'BAD') {
+  if (intradayDistLock) {
+    buyGate = {
+      stage: 'DIST_LOCKED',
+      confirmed: false,
+      label: '🚫 均线反压·禁正T抄底',
+      desc: '分时持续受均线反压或OBV派发，已锁定正T买点，严禁盲目接飞刀',
+    };
+  } else if (nearBuy && rightTurnUp && !brokenLock && !bear && mktLevel !== 'BAD') {
     buyGate = {
       stage: 'CONFIRMED_BUY',
       confirmed: true,
@@ -2216,6 +2294,7 @@ export function calc(s){
   }
 
   const nearSell = pxCur > 0 && outA > 0 && pxCur >= outA * 0.995;
+  const nearVwapSell = intradayDistLock && +s.avg > 0 && pxCur > 0 && pxCur >= +s.avg * 0.986 && pxCur <= +s.avg * 1.008;
   const approachingSell = !nearSell && pxCur > 0 && outA > 0 && ((outA - pxCur) / outA) <= 0.010 && pxCur <= outA;
   const limitBrokenOrRoll = Boolean(
     (s._anomaly && s._anomaly.type === 'limit_broken') ||
@@ -2232,6 +2311,7 @@ export function calc(s){
   const strongSurgeHold = Boolean(
     nearSell &&
     !limitBrokenOrRoll &&
+    !intradayDistLock &&
     ((ceilPx > 0 && pxCur >= ceilPx * 0.992) ||
       (rtPts && rtPts.length >= 4 &&
         rtPts[rtPts.length - 1].price >= rtPts[rtPts.length - 2].price &&
@@ -2240,12 +2320,14 @@ export function calc(s){
   );
 
   let sellGate = { stage: 'IDLE', confirmed: false, label: '', desc: '' };
-  if ((nearSell && limitBrokenOrRoll) || (s._anomaly && s._anomaly.type === 'limit_broken')) {
+  if ((nearSell && limitBrokenOrRoll) || (nearVwapSell && limitBrokenOrRoll) || (s._anomaly && s._anomaly.type === 'limit_broken')) {
     sellGate = {
       stage: 'CONFIRMED_SELL',
       confirmed: true,
-      label: '🟢 右侧确认卖点',
-      desc: '已触及压力卖区且分时冲高滞涨回落，果断分批高抛锁盈',
+      label: nearVwapSell && !nearSell ? '🟢 反抽均线受阻·确认卖点' : '🟢 右侧确认卖点',
+      desc: nearVwapSell && !nearSell
+        ? `反抽逼近分时均线 ¥${f2(+s.avg)} 受阻回落，果断倒T减仓避险`
+        : '已触及压力卖区且分时冲高滞涨回落，果断分批高抛锁盈',
     };
   } else if (strongSurgeHold) {
     sellGate = {
@@ -2287,7 +2369,7 @@ export function calc(s){
     const lateMinP = Math.min(...lateSlice.map((p) => p.price || 999999));
     const earlyDipVol = Math.max(...earlySlice.filter((p) => p.price <= earlyMinP * 1.004).map((p) => p.vol || 0), 1);
     const lateDipVol = Math.max(...lateSlice.map((p) => p.vol || 0), 0);
-    if (pc > 0 && ((pc - lateMinP) / pc) >= 0.015 && lateMinP <= earlyMinP * 1.0015 && lateDipVol < earlyDipVol * 0.72 && rtPts[rtPts.length - 1].price >= lateMinP * 1.0015) {
+    if (!intradayDistLock && pc > 0 && ((pc - lateMinP) / pc) >= 0.015 && lateMinP <= earlyMinP * 1.0015 && lateDipVol < earlyDipVol * 0.72 && rtPts[rtPts.length - 1].price >= lateMinP * 1.0015) {
       intradayBotDiv = true;
     }
   }
@@ -2308,7 +2390,7 @@ export function calc(s){
         desc: divSignal.desc,
       };
     }
-  } else if (ta?.divergence?.botDiv || intradayBotDiv) {
+  } else if (!intradayDistLock && (ta?.divergence?.botDiv || intradayBotDiv)) {
     divSignal = {
       type: 'bottom',
       badge: ta?.divergence?.botDiv ? ta.divergence.botLabel : '🎯 分时缩量底背离·止跌提示',
@@ -2336,7 +2418,8 @@ export function calc(s){
            inA, inB, tp1, tp2, slA, slB, customStopPx, outA, outB, bkA, bkB, fly,
            tValidOutPx, channelShiftTag, buyGate, sellGate, divSignal, bollInfo, isFrontLeader,
            gain1, gain2, sh, base, t, t1, tLots, t1Lots, cap, sellFlyTriggered,
-           brokenLock, breakDesc, reversalActive, reversalTag, ignitionActive, ignitionTag };
+           brokenLock, breakDesc, reversalActive, reversalTag, ignitionActive, ignitionTag,
+           intradayDistLock, intradayVwapResistance, intradayObvBear };
 }
 
 /**
@@ -2762,8 +2845,9 @@ export function checkPriceAlerts(targetPool = null){
       } catch (_) {}
     }
 
-    // 3) 买点与卖点双门禁分级提醒（右侧确认为 P1 响铃；仅进入观察区未拐头为 P2 静默记录）
-    if (c.inA > 0) {
+    // 3) 买点与卖点双门禁分级提醒（均线反压/破位/空头/大盘否决期间彻底屏蔽买区提醒，防误导接飞刀）
+    const buyAlertsBlocked = Boolean(c.intradayDistLock || c.brokenLock || c.bear || c.mktLevel === 'BAD');
+    if (c.inA > 0 && !buyAlertsBlocked) {
       const devBuy1 = Math.abs(p - c.inA) / c.inA;
       if (c.buyGate?.confirmed) {
         candidates.push({
@@ -2792,7 +2876,7 @@ export function checkPriceAlerts(targetPool = null){
       }
     }
 
-    if (c.inB > 0 && Math.abs(p - c.inB) / c.inB <= NEAR_PCT) {
+    if (!buyAlertsBlocked && c.inB > 0 && Math.abs(p - c.inB) / c.inB <= NEAR_PCT) {
       const devBuy2 = Math.abs(p - c.inB) / c.inB;
       candidates.push({
         cdKey: `${code6}|buy2`,
@@ -2871,7 +2955,7 @@ export function checkPriceAlerts(targetPool = null){
     }
 
     // 5) 自选观察池（起爆/五步严选/游龙/尾盘）右侧突破 5 日线放量点火推送（P1）
-    if (!held && !c.brokenLock && !c.bear && c.mktLevel !== 'BAD') {
+    if (!held && !c.brokenLock && !c.intradayDistLock && !c.bear && c.mktLevel !== 'BAD') {
       const stratTxt = `${s.strategyTag || ''} ${s.planStrategy || ''} ${s.memo || ''}`;
       const isKeyWatch = Boolean(
         s.ignitionMeta ||

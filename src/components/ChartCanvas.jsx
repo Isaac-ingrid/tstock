@@ -314,7 +314,7 @@ export default function ChartCanvas({
     const ptsSig = (sig?.points || [])
       .map((pt) => `${pt.t}:${pt.type}:${pt.confirmed ? 1 : 0}:${f2(pt.px)}`)
       .join(',');
-    const key = `${stock.code}:${curPeriod}:${ptsLen}:${f2(lastPx)}:${ptsSig}:${sig?.actualMarkers?.length || 0}:${f2(z.buyHi || 0)}:${f2(z.sellLo || 0)}:${stock._distRadar?.badge || ''}`;
+    const key = `${stock.code}:${curPeriod}:${ptsLen}:${f2(lastPx)}:${ptsSig}:${sig?.actualMarkers?.length || 0}:${f2(z.buyHi || 0)}:${f2(z.sellLo || 0)}:${z.buyLocked ? 1 : 0}:${stock._distRadar?.badge || ''}`;
     if (key !== lastSigKeyRef.current) {
       lastSigKeyRef.current = key;
       setRtSig(sig ? { ...sig } : null);
@@ -763,6 +763,11 @@ export default function ChartCanvas({
         const actsList = sig.actualMarkers || [];
         const oov = sig.outOfView || [];
         const fmtDist = (d) => d == null ? '' : `(${d >= 0 ? '+' : ''}${d.toFixed(2)}%)`;
+        const curLastPx = +stock.price || 0;
+        const dispStopPx = z.buyLocked && sig.staticAnchors?.stopPx > z.stopPx
+          ? sig.staticAnchors.stopPx
+          : z.stopPx;
+        const stopBrokenNow = dispStopPx > 0 && curLastPx > 0 && curLastPx < dispStopPx;
         return (
           <div className="kline-rt-zone-bar" style={{
             padding: '7px 14px',
@@ -775,21 +780,41 @@ export default function ChartCanvas({
           }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                {z.buyHi > 0 && (
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--up)', flexWrap: 'wrap' }}>
-                    <span>🔴 <b>推荐买区</b></span>
-                    <b style={{ fontFamily: 'monospace' }}>¥{f2(z.buyLo > 0 ? z.buyLo : z.buyHi)}~{f2(z.buyHi)}</b>
-                    <span style={{ color: 'var(--mute)', fontFamily: 'monospace' }}>{fmtDist(sig.distToBuyPct)}</span>
-                    {onOpenQuickT && (
-                      <button type="button" className="mini kline-zone-act" onClick={() => onOpenQuickT(stock, '正T', f2(z.buyHi))} style={{ fontSize: '10.5px', padding: '2px 7px', borderColor: 'var(--up-b)', color: 'var(--up)', background: 'var(--up-bg)', marginLeft: '2px' }}>
-                        ⚡ 按此正T
-                      </button>
-                    )}
+                {z.buyLocked ? (
+                  <span
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '5px',
+                      padding: '2px 8px',
+                      borderRadius: '4px',
+                      background: 'var(--up-bg)',
+                      border: '1px solid var(--up-b)',
+                      color: 'var(--up-d)',
+                      fontWeight: 700,
+                      fontSize: '11px',
+                    }}
+                    title={z.buyLockReason || '当前处于均线反压/破位派发状态，已锁定正T买区与抄底按钮'}
+                  >
+                    🚫 已锁正T买区 · {z.buyLockReason || '均线反压严禁抄底'}
                   </span>
+                ) : (
+                  z.buyHi > 0 && (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--up)', flexWrap: 'wrap' }}>
+                      <span>🔴 <b>推荐买区</b></span>
+                      <b style={{ fontFamily: 'monospace' }}>¥{f2(z.buyLo > 0 ? z.buyLo : z.buyHi)}~{f2(z.buyHi)}</b>
+                      <span style={{ color: 'var(--mute)', fontFamily: 'monospace' }}>{fmtDist(sig.distToBuyPct)}</span>
+                      {onOpenQuickT && (
+                        <button type="button" className="mini kline-zone-act" onClick={() => onOpenQuickT(stock, '正T', f2(z.buyHi))} style={{ fontSize: '10.5px', padding: '2px 7px', borderColor: 'var(--up-b)', color: 'var(--up)', background: 'var(--up-bg)', marginLeft: '2px' }}>
+                          ⚡ 按此正T
+                        </button>
+                      )}
+                    </span>
+                  )
                 )}
                 {z.sellLo > 0 && (
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--down-d)', flexWrap: 'wrap' }}>
-                    <span>🟢 <b>推荐卖区</b></span>
+                    <span>🟢 <b>{z.buyLocked ? '反抽减仓/卖区' : '推荐卖区'}</b></span>
                     <b style={{ fontFamily: 'monospace' }}>¥{f2(z.sellLo)}~{f2(z.sellHi > 0 ? z.sellHi : z.sellLo)}</b>
                     <span style={{ color: 'var(--mute)', fontFamily: 'monospace' }}>{fmtDist(sig.distToSellPct)}</span>
                     {onOpenQuickT && (
@@ -799,9 +824,9 @@ export default function ChartCanvas({
                     )}
                   </span>
                 )}
-                {z.stopPx > 0 && (
-                  <span style={{ color: 'var(--up-d)', fontFamily: 'monospace' }}>
-                    🛡️ 止损 ¥{f2(z.stopPx)}
+                {dispStopPx > 0 && (
+                  <span style={{ color: 'var(--up-d)', fontFamily: 'monospace', fontWeight: stopBrokenNow ? 700 : 400 }}>
+                    🛡️ {stopBrokenNow ? '防守止损(已跌破)' : '止损'} ¥{f2(dispStopPx)}
                   </span>
                 )}
               </div>

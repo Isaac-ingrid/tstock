@@ -59,11 +59,17 @@ export function buildActionSignal(stock, { sentiment = null, noticeRisk = null, 
       badge = '🔒 熔断期 · 暂停新开仓';
       headline = '已触发单日防上头熔断锁，禁止情绪化追单换股，管住手保本金';
       triggerText = `参考观察位 ¥${f2(c.inA)} · 今日仅复盘不新买`;
-    } else if (c.brokenLock || c.bear) {
+    } else if (c.brokenLock || c.bear || c.intradayDistLock) {
       kind = 'stop';
-      badge = '🚫 非买点 · 禁接飞刀';
-      headline = c.brokenLock ? `形态破位（${c.breakDesc || '失守支撑'}），严禁抄底` : '日线空头反压，暂不建仓';
-      triggerText = `观望等重新站稳均线，上方压力 ¥${f2(c.outA)}`;
+      badge = c.intradayDistLock && !c.brokenLock ? '🚨 非买点 · 均线反压派发' : '🚫 非买点 · 禁接飞刀';
+      headline = c.brokenLock
+        ? `形态破位（${c.breakDesc || '失守支撑'}），严禁抄底`
+        : c.intradayDistLock
+        ? '分时均线破位反压（主力派发），严禁盲目接飞刀抄底'
+        : '日线空头反压，暂不建仓';
+      triggerText = c.intradayDistLock
+        ? `观望等放量收回分时均线，上方反压 ¥${f2(+stock.avg || c.outA)}`
+        : `观望等重新站稳均线，上方压力 ¥${f2(c.outA)}`;
     } else if (isRedSentiment || c.mktLevel === 'BAD') {
       kind = 'warn';
       badge = isRedSentiment ? '🔴 非买点 · 情绪红灯熔断' : '⛔ 非买点 · 大盘否决';
@@ -173,13 +179,19 @@ export function buildActionSignal(stock, { sentiment = null, noticeRisk = null, 
       kind = 'sell';
       badge = c.sellGate?.confirmed
         ? '🟢 右侧确认卖点 · 倒T高抛'
+        : c.intradayDistLock
+        ? '🚨 均线反压 · 逢反抽减仓'
         : isNearSell
         ? '🟠 已入卖区 · 等滞涨高抛'
         : '🟠 偏卖点 · 反弹先卖';
-      headline = c.bear
+      headline = c.intradayDistLock
+        ? '分时均线破位反压（主力派发），严禁正T补仓，逢反抽均线/压力区果断倒T减仓'
+        : c.bear
         ? '日线空头压制，反弹到压力区先倒T降仓'
         : (c.sellGate?.desc || '无量拉升/分时顶背离，先高抛再等回落接回');
-      triggerText = `高抛 ¥${f2(c.outA)} / ¥${f2(c.outB)} → 接回 ¥${f2(c.bkA)}`;
+      triggerText = c.intradayDistLock
+        ? `反抽均线 ¥${f2(+stock.avg || c.outA)} / 压力 ¥${f2(c.outA)} 优先减仓 · 严禁接飞刀`
+        : `高抛 ¥${f2(c.outA)} / ¥${f2(c.outB)} → 接回 ¥${f2(c.bkA)}`;
     } else if (activeAnomaly?.type === 'waterfall_down') {
       kind = 'warn';
       badge = '🌊 分时跳水 · 暂禁接飞刀';

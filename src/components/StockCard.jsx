@@ -104,8 +104,9 @@ export default function StockCard({
     return isAShareTradeDay(now) && mins >= 880 && mins < 900;
   })();
 
-  // 做T保本价计算器状态
+  // 做T保本价计算器状态（未手动改价时自动跟随当前标的与正/倒T模式，避免切换标的或深跌后残留过期保本线）
   const [beCalcOpen, setBeCalcOpen] = useState(false);
+  const [beManual, setBeManual] = useState(false);
   const [beMode, setBeMode] = useState(() => (c.mode === 'REV' || c.mode === 'CUT' ? 'REV' : 'BUY'));
   const [beEntryPxStr, setBeEntryPxStr] = useState(() => {
     if (c.mode === 'REV' || c.mode === 'CUT') {
@@ -120,16 +121,21 @@ export default function StockCard({
   const [beHasMin5, setBeHasMin5] = useState(true); // 默认五元起收
   const [beSlippage, setBeSlippage] = useState(0); // 滑点 0 / 1 / 2 分
 
+  useEffect(() => {
+    setBeManual(false);
+  }, [stock.code]);
+
   // 响应行情或建议点位更新计算器开仓默认值（若未手动微调）
   useEffect(() => {
-    if (!beEntryPxStr) {
-      if (beMode === 'REV') {
-        setBeEntryPxStr(c.outA ? String(f2(c.outA)) : (stock.price ? String(f2(stock.price)) : ''));
-      } else {
-        setBeEntryPxStr(c.inA ? String(f2(c.inA)) : (stock.price ? String(f2(stock.price)) : ''));
-      }
+    if (beManual && beEntryPxStr) return;
+    const nextMode = (c.mode === 'REV' || c.mode === 'CUT' || c.intradayDistLock || c.brokenLock) ? 'REV' : 'BUY';
+    setBeMode(nextMode);
+    if (nextMode === 'REV') {
+      setBeEntryPxStr(c.outA ? String(f2(c.outA)) : (stock.price ? String(f2(stock.price)) : ''));
+    } else {
+      setBeEntryPxStr(c.inA ? String(f2(c.inA)) : (stock.price ? String(f2(stock.price)) : ''));
     }
-  }, [c.inA, c.outA, stock.price, beMode]);
+  }, [stock.code, c.mode, c.intradayDistLock, c.brokenLock, c.inA, c.outA, stock.price, beManual]);
 
   const pxNow = +stock.price || 0;
   const beResult = calcTBreakeven({
@@ -285,6 +291,13 @@ export default function StockCard({
 
     const warnings = [];
     const overrideTags = [];
+    if (c.brokenLock) {
+      warnings.push(`技术形态已破位（${c.breakDesc || '失守支撑'}），当前严禁逆势抄底接飞刀`);
+      overrideTags.push('falling_knife_buy');
+    } else if (c.intradayDistLock) {
+      warnings.push(`分时处于均线破位反压/OBV持续派发状态（偏离均线 ${c.vsAvg != null ? c.vsAvg.toFixed(2) : '—'}%），系统已锁定抄底买点，严禁盲目接飞刀`);
+      overrideTags.push('falling_knife_buy');
+    }
     if (oldShares > 0 && channelDisc?.forbidAddPosition) {
       warnings.push(channelDisc.forbidReason);
       overrideTags.push('averaging_down');
@@ -345,6 +358,7 @@ export default function StockCard({
   const floatRate = hasHoldings ? ((pxNow - stock.cost) / stock.cost) * 100 : 0;
   const curMarketVal = (stock.shares || 0) * pxNow;
 
+  const buyLockedNow = Boolean(c.brokenLock || c.intradayDistLock || c.bear);
   const rows = [
     [6, '禁止新开正T区', 'none'],
     [5, '强势区·只减', 'sell'],
@@ -359,17 +373,19 @@ export default function StockCard({
     [-4, '深水区·需缩量企稳', 'none'],
     [-6, '破位·停止做T', 'none']
   ].map(([k, label, act]) => {
+    const effAct = (act === 'buy' && buyLockedNow) ? 'locked' : act;
     const p = c.pc * (1 + k * GRID / 100);
     const isNow = pxNow ? Math.abs(pxNow - p) <= c.pc * GRID / 800 : false;
     const dNow = pxNow ? ((p - pxNow) / pxNow) * 100 : null;
-    const pill = act === 'buy' ? <span className="pill p-buy">买点</span>
-      : act === 'sell' ? <span className="pill p-sell">卖点</span>
-        : <span className="pill p-none">观察</span>;
+    const pill = effAct === 'buy' ? <span className="pill p-buy">买点</span>
+      : effAct === 'sell' ? <span className="pill p-sell">卖点</span>
+        : effAct === 'locked' ? <span className="pill p-none" title="均线反压/破位期间已锁买">锁买</span>
+          : <span className="pill p-none">观察</span>;
 
     return (
-      <tr key={k} className={act === 'buy' ? 'act-buy' : act === 'sell' ? 'act-sell' : ''}>
+      <tr key={k} className={effAct === 'buy' ? 'act-buy' : effAct === 'sell' ? 'act-sell' : ''}>
         <td style={{ color: 'var(--sub)' }}>{k > 0 ? '+' : ''}{(k * GRID).toFixed(2)}%</td>
-        <td style={{ fontFamily: 'ui-monospace,Consolas,monospace', color: act === 'buy' ? 'var(--down)' : act === 'sell' ? 'var(--up)' : 'var(--text)' }}>
+        <td style={{ fontFamily: 'ui-monospace,Consolas,monospace', color: effAct === 'buy' ? 'var(--down)' : effAct === 'sell' ? 'var(--up)' : 'var(--text)' }}>
           {f2(p)}
         </td>
         <td style={{ textAlign: 'right', fontFamily: 'ui-monospace,Consolas,monospace', color: dNow == null ? 'var(--sub)' : dNow > 0 ? 'var(--up)' : dNow < 0 ? 'var(--down)' : 'var(--text)' }}>
@@ -380,11 +396,11 @@ export default function StockCard({
         </td>
         <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
           {pill}
-          {(act === 'buy' || act === 'sell') && (
+          {(effAct === 'buy' || effAct === 'sell') && (
             <button
               className="pill-act"
               title={`以此价格 ${f2(p)} 快速记一笔做T`}
-              onClick={() => onOpenQuickT(stock, act === 'buy' ? '正T' : '倒T', f2(p))}
+              onClick={() => onOpenQuickT(stock, effAct === 'buy' ? '正T' : '倒T', f2(p))}
             >
               ⚡ 记T
             </button>
@@ -428,6 +444,15 @@ export default function StockCard({
             title="技术形态破位防套锁已触发，严禁正T低吸接飞刀"
           >
             ⛔ 破位防套锁
+          </span>
+        )}
+        {!c.brokenLock && c.intradayDistLock && (
+          <span
+            className="snap-tag"
+            style={{ background: 'var(--up-bg)', borderColor: 'var(--up-b)', color: 'var(--up-d)', fontWeight: 700 }}
+            title="分时均线破位反压/OBV持续派发，已锁定正T买入建议，仅允许逢反抽倒T减仓"
+          >
+            🚨 均线反压锁买
           </span>
         )}
         {(stock.strategyTag === '起爆' || stock.planStrategy === 'ignition') && (
@@ -902,6 +927,27 @@ export default function StockCard({
             <div>
               <span>【技术破位防套锁】已{c.breakDesc || '跌破关键技术支撑'}！下方支撑彻底失效转化为强阻力。</span>
               <span style={{ fontWeight: 400, color: 'var(--text)', marginLeft: '6px' }}>已拦截正T买入建议，防止阴跌深套；仅允许反弹抽到均线阻力时做倒T减仓避险。</span>
+            </div>
+          </div>
+        )}
+        {!c.brokenLock && c.intradayDistLock && (
+          <div style={{
+            padding: '9px 14px',
+            borderRadius: '8px',
+            background: 'var(--up-bg)',
+            border: '1px solid var(--up-b)',
+            color: 'var(--up-d)',
+            fontSize: '12.5px',
+            fontWeight: 600,
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            marginBottom: '12px'
+          }}>
+            <span style={{ fontSize: '15px' }}>🚨</span>
+            <div>
+              <span>【分时均线反压防接飞刀锁】股价持续受制于分时均线下方{c.intradayObvBear ? '且OBV同步下沉派发' : ''}！</span>
+              <span style={{ fontWeight: 400, color: 'var(--text)', marginLeft: '6px' }}>已全面锁定正T低吸与倒T盲目接回；仅允许反抽均线 ¥{f2(+stock.avg || c.outA)} 或压力带遇阻时先减仓避险。</span>
             </div>
           </div>
         )}
@@ -1685,7 +1731,11 @@ export default function StockCard({
             </div>
             {(c.buyGate?.desc || c.sellGate?.desc) && (
               <div style={{ fontSize: '11.5px', fontWeight: 600, color: 'var(--text)', marginBottom: '3px' }}>
-                🎯 分时双门禁：{c.buyGate?.desc || c.sellGate?.desc}
+                🎯 分时双门禁：{
+                  c.sellGate?.confirmed
+                    ? (c.buyGate?.desc ? `${c.sellGate.desc} ｜ ${c.buyGate.desc}` : c.sellGate.desc)
+                    : (c.buyGate?.desc && c.sellGate?.desc ? `${c.buyGate.desc} ｜ ${c.sellGate.desc}` : (c.buyGate?.desc || c.sellGate?.desc))
+                }
               </div>
             )}
             {c.detail ? (
@@ -1702,45 +1752,53 @@ export default function StockCard({
 
         {/* 六格价位卡 */}
         <div className="levels">
-          <div className={`lv buy ${c.mode === 'BUY' ? '' : 'off'}`}>
+          <div className={`lv buy ${c.mode === 'BUY' && !buyLockedNow ? '' : 'off'}`}>
             <div className="k">
-              <span>正T 买入区（{c.buyGate?.confirmed ? '已右侧确认' : '到价等拐头'}）</span>
-              <button className="pill-act" onClick={() => onOpenQuickT(stock, '正T', f2(c.inA))}>⚡ 记买</button>
+              <span>正T 买入区（{buyLockedNow ? '🚫 已锁买禁抄底' : (c.buyGate?.confirmed ? '已右侧确认' : '到价等拐头')}）</span>
+              {!buyLockedNow && (
+                <button className="pill-act" onClick={() => onOpenQuickT(stock, '正T', f2(c.inA))}>⚡ 记买</button>
+              )}
             </div>
-            <div className="v">{f2(c.inA)} — {f2(c.inB)}</div>
-            <div className="d">第一份 / 第二份挂单价</div>
+            <div className="v">{buyLockedNow ? '已锁定' : `${f2(c.inA)} — ${f2(c.inB)}`}</div>
+            <div className="d">{buyLockedNow ? '均线反压/破位期间禁止正T低吸' : '第一份 / 第二份挂单价'}</div>
           </div>
-          <div className={`lv sell ${c.mode === 'BUY' ? '' : 'off'}`}>
+          <div className={`lv sell ${c.mode === 'BUY' && !buyLockedNow ? '' : 'off'}`}>
             <div className="k">
               <span>正T 有效止盈（扣税费净利垫）</span>
-              <button className="pill-act" onClick={() => onOpenQuickT(stock, '正T', f2(c.tp1))}>⚡ 记止盈</button>
+              {!buyLockedNow && (
+                <button className="pill-act" onClick={() => onOpenQuickT(stock, '正T', f2(c.tp1))}>⚡ 记止盈</button>
+              )}
             </div>
             <div className="v">{f2(c.tp1)} / {f2(c.tp2)}</div>
             <div className="d">约 +{c.gain1.toFixed(1)}% ~ +{c.gain2.toFixed(1)}%{c.tValidOutPx > 0 ? ` · 保底净赚线 ¥${f2(c.tValidOutPx)}` : ''}</div>
           </div>
-          <div className={`lv stop ${c.mode === 'BUY' ? '' : 'off'}`}>
+          <div className={`lv stop ${c.mode === 'BUY' && !buyLockedNow ? '' : 'off'}`}>
             <div className="k">
               <span>正T 止损（动态ATR防守）</span>
-              <button className="pill-act" onClick={() => onOpenQuickT(stock, '正T', f2(c.slA))}>⚡ 记止损</button>
+              {!buyLockedNow && (
+                <button className="pill-act" onClick={() => onOpenQuickT(stock, '正T', f2(c.slA))}>⚡ 记止损</button>
+              )}
             </div>
             <div className="v">{f2(c.slA)} / {f2(c.slB)}</div>
             <div className="d">对应上面两个买点</div>
           </div>
           <div className={`lv sell ${(c.mode === 'REV' || c.mode === 'CUT') ? '' : 'off'}`}>
             <div className="k">
-              <span>倒T 卖出区（{c.sellGate?.confirmed ? '滞涨确认兑现' : '冲高滞涨再卖'}）</span>
+              <span>{buyLockedNow ? '反抽减仓/卖区' : '倒T 卖出区'}（{c.sellGate?.confirmed ? '滞涨确认兑现' : '反抽遇阻先卖'}）</span>
               <button className="pill-act" onClick={() => onOpenQuickT(stock, '倒T', f2(c.outA))}>⚡ 记卖</button>
             </div>
             <div className="v">{f2(c.outA)} — {f2(c.outB)}</div>
-            <div className="d">无量冲高/破均线减T仓</div>
+            <div className="d">{buyLockedNow ? `反抽分时均线 ¥${f2(+stock.avg || c.outA)} / 压力区优先减仓` : '无量冲高/破均线减T仓'}</div>
           </div>
-          <div className={`lv buy ${(c.mode === 'REV' || c.mode === 'CUT') ? '' : 'off'}`}>
+          <div className={`lv buy ${(c.mode === 'REV' || c.mode === 'CUT') && !buyLockedNow ? '' : 'off'}`}>
             <div className="k">
-              <span>倒T 接回位</span>
-              <button className="pill-act" onClick={() => onOpenQuickT(stock, '倒T', f2(c.bkA))}>⚡ 记接回</button>
+              <span>{buyLockedNow ? '倒T 接回位（🚫 派发期禁盲接）' : '倒T 接回位'}</span>
+              {!buyLockedNow && (
+                <button className="pill-act" onClick={() => onOpenQuickT(stock, '倒T', f2(c.bkA))}>⚡ 记接回</button>
+              )}
             </div>
-            <div className="v">{f2(c.bkA)} / {f2(c.bkB)}</div>
-            <div className="d">回落缩量后再接</div>
+            <div className="v">{buyLockedNow ? '暂不接回' : `${f2(c.bkA)} / ${f2(c.bkB)}`}</div>
+            <div className="d">{buyLockedNow ? '单边派发期只减不接，等放量站回分时均线再看' : '回落缩量后再接'}</div>
           </div>
           <div className={`lv stop ${(c.mode === 'REV' || c.mode === 'CUT') ? '' : 'off'}`}>
             <div className="k">
@@ -1952,6 +2010,7 @@ export default function StockCard({
                   <button
                     type="button"
                     onClick={() => {
+                      setBeManual(true);
                       setBeMode('BUY');
                       if (c.inA) setBeEntryPxStr(String(f2(c.inA)));
                       else if (stock.price) setBeEntryPxStr(String(f2(stock.price)));
@@ -1971,6 +2030,7 @@ export default function StockCard({
                   <button
                     type="button"
                     onClick={() => {
+                      setBeManual(true);
                       setBeMode('REV');
                       if (c.outA) setBeEntryPxStr(String(f2(c.outA)));
                       else if (stock.price) setBeEntryPxStr(String(f2(stock.price)));
@@ -1998,7 +2058,7 @@ export default function StockCard({
                     type="text"
                     inputMode="decimal"
                     value={beEntryPxStr}
-                    onChange={e => setBeEntryPxStr(e.target.value)}
+                    onChange={e => { setBeManual(true); setBeEntryPxStr(e.target.value); }}
                     style={{
                       width: '85px',
                       padding: '3px 7px',

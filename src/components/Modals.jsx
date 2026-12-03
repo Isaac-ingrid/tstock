@@ -56,6 +56,9 @@ function QuickTModalInner({
   const totalHeld = stock.shares || 0;
   const isTiltLocked = Boolean(tiltState?.isLocked);
 
+  let c = null;
+  try { c = calc(stock); } catch (_) {}
+
   const rawInitSell = defaultDir === '直接卖出' || defaultDir === '卖出';
   const rawInitBuy = defaultDir === '直接买入' || defaultDir === '买入' || defaultDir === '买入建仓' || defaultDir === '买入加仓';
 
@@ -65,7 +68,11 @@ function QuickTModalInner({
       return totalHeld > 0 ? '直接卖出' : '倒T';
     }
     if (rawInitBuy) return '直接买入';
-    return defaultDir || '正T';
+    if (defaultDir) return defaultDir;
+    if (c?.intradayDistLock || c?.brokenLock || c?.mode === 'REV' || c?.mode === 'CUT') {
+      return totalHeld > 0 && (c?.intradayDistLock || c?.brokenLock) ? '直接卖出' : '倒T';
+    }
+    return '正T';
   })();
 
   const [dir, setDir] = useState(resolvedInitDir);
@@ -99,8 +106,6 @@ function QuickTModalInner({
         : (isInitBuy && totalHeld > 0 ? 500 : 100)
   );
 
-  let c = null;
-  try { c = calc(stock); } catch (_) {}
   const channelDisc = evaluateChannelHoldingDiscipline(stock, {
     tradeLogs,
     mktLevel: c?.mktLevel || '',
@@ -183,6 +188,13 @@ function QuickTModalInner({
 
       const warnings = [];
       const overrideTags = [];
+      if (c?.brokenLock) {
+        warnings.push(`技术形态已破位（${c.breakDesc || '失守支撑'}），当前严禁逆势抄底接飞刀`);
+        overrideTags.push('falling_knife_buy');
+      } else if (c?.intradayDistLock) {
+        warnings.push(`分时处于均线破位反压/OBV持续派发状态（偏离均线 ${c.vsAvg != null ? c.vsAvg.toFixed(2) : '—'}%），严禁盲目抄底接飞刀`);
+        overrideTags.push('falling_knife_buy');
+      }
       if (totalHeld > 0 && channelDisc?.forbidAddPosition) {
         warnings.push(channelDisc.forbidReason);
         overrideTags.push('averaging_down');
@@ -262,7 +274,7 @@ function QuickTModalInner({
         setRiskGate({ hardErrors, warnings: [], pendingPayload: null });
         return;
       }
-      onConfirm({
+      const tPayload = {
         stock,
         dir,
         action: 't',
@@ -271,7 +283,19 @@ function QuickTModalInner({
         qty: q,
         netDiff: netDiffT,
         newCost: newCostT
-      });
+      };
+      if (dir === '正T' && (c?.brokenLock || c?.intradayDistLock)) {
+        const tWarn = c.brokenLock
+          ? `当前标的已触发【技术破位防套锁】（${c.breakDesc || '失守支撑'}），严禁逆势正T低吸接飞刀`
+          : `当前处于【分时均线破位反压/OBV派发】弱势格局，严禁逆势做正T抄底（建议改做直接卖出或逢反抽倒T减仓）`;
+        setRiskGate({
+          hardErrors: [],
+          warnings: [tWarn],
+          pendingPayload: { ...tPayload, overrideTags: ['falling_knife_buy'] },
+        });
+        return;
+      }
+      onConfirm(tPayload);
     }
   };
 
@@ -304,6 +328,24 @@ function QuickTModalInner({
               <b>🛑 单日防上头熔断保护中：</b>{(tiltState?.reasons || []).join('；')}。
               <br />
               系统已自动锁定「🟢 正T」与「📥 买入」，<b>「📤 卖出(减/清)」与「🔴 倒T高抛」保持畅通</b>。
+            </div>
+          )}
+
+          {!isTiltLocked && (isDirectBuy || dir === '正T') && (c?.intradayDistLock || c?.brokenLock) && (
+            <div style={{
+              padding: '8px 11px',
+              marginBottom: '12px',
+              borderRadius: '7px',
+              background: 'var(--up-bg)',
+              border: '1px solid #f87171',
+              color: 'var(--up-d)',
+              fontSize: '11.5px',
+              lineHeight: 1.55
+            }}>
+              <b>🚨 {c.brokenLock ? '形态破位禁抄底警示：' : '均线破位反压禁抄底警示：'}</b>
+              {c.brokenLock
+                ? `标的已破位（${c.breakDesc || '失守支撑'}），严禁正T或买入接飞刀，建议切至「直接卖出」或「倒T」逢反抽减仓！`
+                : '分时持续受均线反压/OBV派发，严禁盲目正T或低吸接飞刀，建议切至「直接卖出」或「倒T」逢反抽降仓！'}
             </div>
           )}
 

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { computeRtTradeOverlays, clearRtSignalLedger } from '../src/services/chart.js';
+import { computeRtTradeOverlays, clearRtSignalLedger, analyzeIntradayDistribution } from '../src/services/chart.js';
 import {
   calc,
   resetCalcGridHysteresis,
@@ -341,4 +341,285 @@ test('五档集合竞价未匹配量、涨跌停边界、金额口径大单墙�
   assert.equal(isAShareTradingNow(d0920), false);
   assert.equal(isAShareLiveWatchNow(d0910), false);
   assert.equal(isAShareTradingNow(d1000), true);
+});
+
+test('均线破位反压单边阴跌（复现京蓝科技-8%场景）：禁发反抽假买点、准确出反抽/破位卖点且calc锁正T', () => {
+  clearRtSignalLedger();
+  resetCalcGridHysteresis();
+
+  // 构造高波动震荡日K（日均振幅 ~8%，adaptiveGrid 钳位到 2.6%，但日线非空头排列）
+  const ks = [];
+  for (let i = 0; i < 40; i++) {
+    const d = new Date(Date.UTC(2026, 9, 1 + i));
+    const ds = d.toISOString().slice(0, 10);
+    const c = +(4.70 + Math.sin(i / 3) * 0.12).toFixed(2);
+    ks.push({
+      date: ds,
+      open: +(c * 0.99).toFixed(2),
+      close: c,
+      high: +(c * 1.045).toFixed(2),
+      low: +(c * 0.962).toFixed(2),
+      vol: 300000 + i * 1000,
+    });
+  }
+
+  // 复现 000711 低开 4.67 (-0.85%) 后全天均线破位反压阴跌，中途多次反抽均线下方波峰(4.51/4.50/4.47)，午后砸穿 4.41 跌至 4.33 (-8.07%)
+  const prices = [
+    // 09:30~09:39 快速破位下杀（0~9）
+    4.67, 4.64, 4.61, 4.58, 4.55, 4.53, 4.54, 4.52, 4.50, 4.48,
+    // 09:40~09:59 弱势下探至 4.45 后反抽 4.51 停顿微抬 4.51->4.51->4.52 再遇阻回落（10~29）
+    4.47, 4.46, 4.45, 4.45, 4.46, 4.47, 4.48, 4.49, 4.50, 4.51,
+    4.51, 4.52, 4.50, 4.48, 4.47, 4.46, 4.45, 4.44, 4.45, 4.46,
+    // 10:00~10:29 第二轮反抽均线受阻回落（30~59）
+    4.47, 4.48, 4.49, 4.50, 4.50, 4.51, 4.49, 4.47, 4.46, 4.45,
+    4.44, 4.45, 4.46, 4.47, 4.48, 4.49, 4.50, 4.50, 4.48, 4.46,
+    4.45, 4.44, 4.43, 4.44, 4.45, 4.46, 4.47, 4.48, 4.47, 4.45,
+    // 10:30~10:59 午后弱反抽 4.47 后砸穿静态止损 4.41 一路阴跌至 4.33（60~89）
+    4.44, 4.43, 4.42, 4.43, 4.44, 4.45, 4.46, 4.47, 4.47, 4.45,
+    4.43, 4.42, 4.41, 4.40, 4.38, 4.37, 4.36, 4.37, 4.35, 4.34,
+    4.35, 4.34, 4.33, 4.34, 4.33, 4.32, 4.33, 4.33, 4.34, 4.33,
+  ];
+  // 模拟下跌放量、反抽缩量（OBV 单边下沉）
+  const vols = prices.map((px, i) => {
+    if (i === 0) return 3000;
+    return px < prices[i - 1] ? 2400 : 900;
+  });
+  const allPts = makeMinutePts(prices, vols);
+
+  const stock = {
+    code: '000711',
+    name: '京蓝科技',
+    prevClose: 4.71,
+    open: 4.67,
+    high: 4.67,
+    low: 4.32,
+    price: 4.33,
+    avg: allPts[allPts.length - 1].avg,
+    vr: 0.77, // 缩量阴跌！此前 below && !heavy 会误判为「正T」
+    ma5: 4.72,
+    ma10: 4.69,
+    ma20: 4.70,
+    ceiling: 5.18,
+    floor: 4.24,
+    _ks: ks,
+    _rtPts: allPts,
+  };
+
+  // 逐分钟实时推进：验证已锁定历史点永不消失、绝不从卖点翻成买点
+  const lockedSnapshot = new Map();
+  let lastRes = null;
+  for (let end = 10; end <= allPts.length; end++) {
+    const slice = allPts.slice(0, end);
+    const cur = slice[slice.length - 1];
+    stock.price = cur.price;
+    stock.avg = cur.avg;
+    stock.low = Math.min(...slice.map((x) => x.price));
+    stock._rtPts = slice;
+    const res = computeRtTradeOverlays(stock, slice, 4.71, [], {
+      sessionDate: '2026-12-03',
+      isLive: end < allPts.length,
+    });
+    lastRes = res;
+    for (const pt of res.points.filter((x) => x.confirmed)) {
+      if (lockedSnapshot.has(pt.t)) {
+        const prevPt = lockedSnapshot.get(pt.t);
+        assert.equal(pt.type, prevPt.type, `时间点 ${pt.t} 信号方向绝不可翻转(${prevPt.type}->${pt.type})`);
+        assert.equal(pt.px, prevPt.px, `时间点 ${pt.t} 价格不可篡改`);
+      } else {
+        lockedSnapshot.set(pt.t, { ...pt });
+      }
+    }
+    for (const [tKey] of lockedSnapshot) {
+      assert.ok(res.points.some((x) => x.t === tKey && x.confirmed), `已锁定点 ${tKey} 绝不可在后续刷新中消失`);
+    }
+  }
+
+  const confirmedBuys = lastRes.points.filter((p) => p.confirmed && p.type === 'BUY');
+  const confirmedSells = lastRes.points.filter((p) => p.confirmed && p.type === 'SELL');
+  assert.equal(confirmedBuys.length, 0, `均线破位反压单边阴跌全天不应产出假买点，实际产出 ${confirmedBuys.length} 个`);
+  assert.ok(confirmedSells.length >= 2, `均线反压多次反抽受阻+破位应产出卖点提示，实际 ${confirmedSells.length} 个`);
+  assert.ok(
+    confirmedSells.some((p) => p.kind === 'vwap_reject_sell' || String(p.reason).includes('反抽均线受阻')),
+    '应识别反抽均线受阻回落的倒T/减仓卖点'
+  );
+  assert.ok(
+    confirmedSells.some((p) => p.kind === 'stop_sell' || String(p.reason).includes('破位离场')),
+    '跌破静态止损位后应发出一次性破位离场卖点'
+  );
+  assert.equal(lastRes.zones.buyLocked, true, '分时推荐区带在均线反压态下必须锁定买区');
+
+  // 同步核查主决策 calc(stock)：绝不可在 -8.07% + 均线反压下误报「正T」
+  const plan = calc(stock);
+  assert.notEqual(plan.mode, 'BUY', '均线破位反压且深跌 -8% 严禁给出「正T」BUY 模式');
+  assert.equal(plan.mode, 'REV', '均线破位反压应切换为「倒T/减仓」REV 模式');
+  assert.equal(plan.intradayDistLock, true);
+  assert.equal(plan.buyGate.stage, 'DIST_LOCKED');
+  assert.equal(plan.buyGate.confirmed, false);
+});
+
+test('健康震荡做T日：早盘缩量回踩真低谷出买点，随后站上均线冲高卖区回落出卖点', () => {
+  clearRtSignalLedger();
+  resetCalcGridHysteresis();
+
+  const ks = makeDailyKs(40, 10);
+  // 09:30 开盘 10.00，温和缩量回踩至 9.83 后企稳拉起站上均线，冲高至 10.22 滞涨回落
+  const prices = [
+    10.00, 9.98, 9.96, 9.94, 9.92, 9.90, 9.88, 9.86, 9.84, 9.83, 9.87, 9.90,
+    9.93, 9.96, 10.00, 10.04, 10.08, 10.12, 10.16, 10.19, 10.22, 10.18, 10.15,
+  ];
+  const vols = [
+    1200, 1100, 1000, 1000, 950, 900, 850, 800, 700, 450, 600, 900,
+    1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 2600, 1400, 1200,
+  ];
+  const pts = makeMinutePts(prices, vols);
+  const stock = {
+    code: '600890',
+    name: '震荡做T样本',
+    prevClose: 10.0,
+    open: 10.0,
+    high: 10.22,
+    low: 9.83,
+    price: 10.15,
+    avg: pts[pts.length - 1].avg,
+    vr: 1.1,
+    _ks: ks,
+    _rtPts: pts,
+  };
+
+  const res = computeRtTradeOverlays(stock, pts, 10.0, [], { sessionDate: '2026-12-03', isLive: false });
+  const buys = res.points.filter((p) => p.confirmed && p.type === 'BUY');
+  const sells = res.points.filter((p) => p.confirmed && p.type === 'SELL');
+  assert.equal(buys.length, 1, '健康早盘回踩应精准给出 1 个低吸买点');
+  assert.equal(buys[0].px, 9.87);
+  assert.equal(sells.length, 1, '站上均线冲高至静态卖区滞涨回落应精准给出 1 个高抛卖点');
+  assert.equal(sells[0].px, 10.18);
+  assert.equal(res.zones.buyLocked, false, '健康震荡日不应误锁买区');
+});
+
+test('对抗边界1：均线反压期弱反抽贴近均线(bias=-0.25%)绝不解除锁买，calc绝不翻回正T', () => {
+  clearRtSignalLedger();
+  resetCalcGridHysteresis();
+
+  const ks = makeDailyKs(40, 10);
+  // 前 18 分钟持续运行在均线下方(跌至9.73, bias<-1.2%)，最后2分钟弱反抽贴近均线但未站上(bias≈-0.25%)
+  const prices = [
+    10.00, 9.95, 9.91, 9.88, 9.85, 9.82, 9.80, 9.78, 9.76, 9.74,
+    9.73, 9.74, 9.75, 9.76, 9.77, 9.78, 9.79, 9.80, 9.81, 9.81,
+  ];
+  const vols = prices.map((px, i) => (i === 0 ? 2000 : px < prices[i - 1] ? 2200 : 800));
+  const pts = makeMinutePts(prices, vols);
+  const last = pts[pts.length - 1];
+  const lastBias = ((last.price - last.avg) / last.avg) * 100;
+  assert.ok(lastBias < 0 && lastBias > -0.5, `测试样本末根偏离应落在 (-0.5%, 0%)，实际 ${lastBias.toFixed(2)}%`);
+
+  const stock = {
+    code: '600891',
+    prevClose: 10.0,
+    open: 10.0,
+    high: 10.0,
+    low: 9.75,
+    price: last.price,
+    avg: last.avg,
+    vr: 0.75,
+    _ks: ks,
+    _rtPts: pts,
+  };
+
+  const radar = analyzeIntradayDistribution(pts, 10.0, stock);
+  assert.equal(radar.status, 'resistance', '弱反抽贴近均线但未站上均线时，雷达必须维持「均线破位反压」不松口');
+  const plan = calc(stock);
+  assert.equal(plan.intradayDistLock, true, '弱反抽未站上均线时 calc 必须维持锁买');
+  assert.notEqual(plan.mode, 'BUY', '严禁在反抽均线最高点翻回正T');
+  const ov = computeRtTradeOverlays(stock, pts, 10.0, [], { sessionDate: '2026-12-03', isLive: false });
+  assert.equal(ov.zones.buyLocked, true);
+  assert.equal(ov.points.filter((p) => p.type === 'BUY').length, 0, '弱反抽贴线过程不得发出假买点');
+});
+
+test('对抗边界2：高开+4.5%砸破均线(仍在红盘+2%)与早盘15分钟内缓跌均禁发半山腰买点', () => {
+  clearRtSignalLedger();
+  resetCalcGridHysteresis();
+
+  const ks = makeDailyKs(40, 10);
+  // A) 高开 +4.5% (10.45) 后迅速砸破均线到 10.22，微弹 10.25（仍红盘 +2.5%）
+  const highOpenPrices = [10.45, 10.42, 10.38, 10.35, 10.31, 10.28, 10.25, 10.22, 10.25, 10.24];
+  const highOpenVols   = [ 3000,  2200,  2000,  1800,  1800,  1600,  1500,  1400,   900,  1200];
+  const highPts = makeMinutePts(highOpenPrices, highOpenVols);
+  const sHigh = {
+    code: '600892',
+    prevClose: 10.0,
+    open: 10.45,
+    high: 10.45,
+    low: 10.22,
+    price: 10.24,
+    avg: highPts[highPts.length - 1].avg,
+    vr: 1.1,
+    _ks: ks,
+    _rtPts: highPts,
+  };
+  const ovHigh = computeRtTradeOverlays(sHigh, highPts, 10.0, [], { sessionDate: '2026-12-03', isLive: false });
+  assert.equal(ovHigh.points.filter((p) => p.type === 'BUY').length, 0, '高开砸盘在红盘半山腰且位于均线下方时严禁发买点');
+  const planHigh = calc(sHigh);
+  assert.equal(planHigh.intradayDistLock, true, '高开砸破均线回落时主决策也应锁买');
+  assert.notEqual(planHigh.mode, 'BUY');
+
+  // B) 早盘前 12 分钟缓慢破均线阴跌且 OBV 持续为负，微弹 1 分钱（bias < -0.65%）
+  const slowBleedPrices = [10.00, 9.98, 9.96, 9.94, 9.92, 9.90, 9.88, 9.86, 9.84, 9.82, 9.81, 9.82, 9.81];
+  const slowBleedVols   = [ 2000, 1800, 1800, 1700, 1700, 1600, 1600, 1600, 1600, 1600, 1600,  700, 1500];
+  const slowPts = makeMinutePts(slowBleedPrices, slowBleedVols);
+  const sSlow = {
+    code: '600893',
+    prevClose: 10.0,
+    open: 10.0,
+    high: 10.0,
+    low: 9.81,
+    price: 9.81,
+    avg: slowPts[slowPts.length - 1].avg,
+    vr: 0.85,
+    _ks: ks,
+    _rtPts: slowPts,
+  };
+  const ovSlow = computeRtTradeOverlays(sSlow, slowPts, 10.0, [], { sessionDate: '2026-12-03', isLive: false });
+  assert.equal(ovSlow.points.filter((p) => p.type === 'BUY').length, 0, '早盘持续破均线缓跌且OBV为负时，无力微弹不应触发假买点');
+});
+
+test('对抗边界3：日K异步加载竞态不污染账本，日K到达后立即切回真实ATR锚点', () => {
+  clearRtSignalLedger();
+  resetCalcGridHysteresis();
+
+  // 先在 _ks 未到达时调用（默认步长 1.33%，staticBuyHi = 9.87），9.86 处若按默认步长会触发买点
+  const prices = [10.00, 9.98, 9.96, 9.94, 9.92, 9.90, 9.89, 9.88, 9.87, 9.86, 9.89, 9.90];
+  const vols   = [ 1200, 1100, 1000, 1000,  950,  900,  850,  800,  700,  450,  600,  750];
+  const pts = makeMinutePts(prices, vols);
+  const stockNoKs = {
+    code: '600894',
+    prevClose: 10.0,
+    open: 10.0,
+    high: 10.0,
+    low: 9.86,
+    price: 9.90,
+    avg: pts[pts.length - 1].avg,
+    vr: 1.0,
+    _ks: [],
+  };
+  const resBefore = computeRtTradeOverlays(stockNoKs, pts, 10.0, [], { sessionDate: '2026-12-03', isLive: false });
+  assert.equal(resBefore.staticAnchors.buyHi, 9.87);
+
+  // 随后高波动日K（日均振幅 ~8%，真实 ATR 步长 2.60%，staticBuyHi = 9.74）加载完成
+  const highVolKs = [];
+  for (let i = 0; i < 40; i++) {
+    const d = new Date(Date.UTC(2026, 9, 1 + i));
+    const c = +(10.0 + Math.sin(i / 3) * 0.25).toFixed(2);
+    highVolKs.push({
+      date: d.toISOString().slice(0, 10),
+      open: +(c * 0.99).toFixed(2),
+      close: c,
+      high: +(c * 1.045).toFixed(2),
+      low: +(c * 0.962).toFixed(2),
+      vol: 200000,
+    });
+  }
+  const stockWithKs = { ...stockNoKs, _ks: highVolKs };
+  const resAfter = computeRtTradeOverlays(stockWithKs, pts, 10.0, [], { sessionDate: '2026-12-03', isLive: false });
+  assert.equal(resAfter.staticAnchors.buyHi, 9.74, '日K加载完成后应切换至真实 ATR 静态买区 9.74');
+  assert.equal(resAfter.points.filter((p) => p.type === 'BUY').length, 0, '不应沿用日K到达前由 1.33% 脏账本锁定的 9.89 假买点');
 });
