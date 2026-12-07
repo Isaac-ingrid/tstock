@@ -9,7 +9,10 @@
  * 尾盘专用（供 tail.js 用，收盘选股不读）：high / closeStrength / tailVolShare / tailTimeShare / tailIntensity
  *   tailIntensity = 14:00 后成交占比 ÷ 14:00 后分钟数占比，>1 表示尾盘放量，无 14:00 后数据时为 null
  */
-const API_BASE = process.env.STOCK_API_BASE || 'http://127.0.0.1:18765';
+const { isLoopbackHttpUrl, getInternalProxyToken } = require('../timing_task/tasks/common');
+
+const DEFAULT_API_BASE = 'http://127.0.0.1:18765';
+const FALLBACK_LOOPBACK_BASE = 'http://127.0.0.1:8000';
 const TENCENT = (code) => `https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=${code}`;
 const EM = (secid, ndays = 1) =>
   `https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=${secid}` +
@@ -36,8 +39,9 @@ const secid = (code) => {
 };
 
 let localGatewayDownUntil = 0;
+const blockedProxyBases = new Map();
 
-async function getJson(url, retry = 2, timeoutMs = 6000) {
+async function getJson(url, retry = 2, timeoutMs = 6000, extraHeaders = {}, { noRedirect = false } = {}) {
   let err;
   for (let i = 0; i < retry; i++) {
     try {
@@ -51,12 +55,23 @@ async function getJson(url, retry = 2, timeoutMs = 6000) {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
           Referer: referer,
           Accept: 'application/json, text/plain, */*',
+          ...extraHeaders,
         },
+        redirect: noRedirect ? 'manual' : 'follow',
         signal: AbortSignal.timeout(timeoutMs),
       });
+      if (noRedirect && res.status >= 300 && res.status < 400) {
+        const redirErr = new Error(`Unexpected redirect HTTP ${res.status}`);
+        redirErr.status = res.status;
+        redirErr.noRetry = true;
+        throw redirErr;
+      }
       if (!res.ok) {
         const statusErr = new Error(`HTTP ${res.status}`);
-        if (res.status === 501 || res.status === 403) statusErr.noRetry = true;
+        statusErr.status = res.status;
+        const hasProxyCacheHdr = Boolean(res.headers.get('x-tstock-cache'));
+        statusErr.isLocalAuthBlock = res.status === 401 || (res.status === 403 && !hasProxyCacheHdr);
+        if (res.status === 401 || res.status === 403 || res.status === 501) statusErr.noRetry = true;
         throw statusErr;
       }
       const txt = new TextDecoder('utf-8').decode(Buffer.from(await res.arrayBuffer()));
@@ -72,21 +87,51 @@ async function getJson(url, retry = 2, timeoutMs = 6000) {
 
 let activeLocalBase = null;
 
+function resolveLocalBackendCandidates() {
+  const configured = (process.env.STOCK_API_BASE || '').trim().replace(/\/$/, '');
+  if (configured) {
+    return [configured];
+  }
+  const defaults = [DEFAULT_API_BASE, FALLBACK_LOOPBACK_BASE];
+  if (activeLocalBase && defaults.includes(activeLocalBase)) {
+    return [activeLocalBase, ...defaults.filter((b) => b !== activeLocalBase)];
+  }
+  return defaults;
+}
+
 async function callLocalBackend(relPath, timeoutMs = 6000) {
   if (Date.now() < localGatewayDownUntil) return null;
-  const altBase = API_BASE.includes(':18765') ? API_BASE.replace(':18765', ':8000') : null;
-  const bases = activeLocalBase
-    ? [activeLocalBase]
-    : [API_BASE, altBase].filter(Boolean);
+  const isProxyPath = relPath.startsWith('/api/proxy');
+  const candidates = resolveLocalBackendCandidates();
   let allRefused = true;
-  for (const base of bases) {
+
+  for (const base of candidates) {
+    if (isProxyPath) {
+      const blockedUntil = blockedProxyBases.get(base) || 0;
+      if (Date.now() < blockedUntil) {
+        allRefused = false;
+        continue;
+      }
+    }
+    // 仅向本机回环 /api/proxy 发送独立作用域子凭据，禁止随 /api/stock/klines、外部主机或重定向外传
+    const allowProxyCred = isProxyPath && isLoopbackHttpUrl(base);
+    const proxyTok = allowProxyCred ? getInternalProxyToken() : '';
+    const extraHeaders = proxyTok ? { 'X-Internal-Proxy-Token': proxyTok } : {};
     try {
-      const data = await getJson(`${base}${relPath}`, 1, timeoutMs);
+      const data = await getJson(`${base}${relPath}`, 1, timeoutMs, extraHeaders, { noRedirect: allowProxyCred });
       activeLocalBase = base;
       return data;
     } catch (e) {
       const refused = e && (e.code === 'ECONNREFUSED' || String(e.cause?.code || '').includes('ECONNREFUSED'));
       if (!refused) allRefused = false;
+      if (isProxyPath && e?.isLocalAuthBlock) {
+        blockedProxyBases.set(base, Date.now() + 10 * 60 * 1000);
+        continue;
+      }
+      if (isProxyPath && e?.status === 403 && !e?.isLocalAuthBlock) {
+        // 上游通过 /api/proxy 透传 403：本轮上游受限，不封禁本地代理端口
+        return null;
+      }
     }
   }
   if (allRefused) {
@@ -259,8 +304,37 @@ async function fetchDailyKline(code, count = 90) {
     }
   }
 
-  // ② 离线独立运行备源：东财短超时 + 连续 3 次失败熔断（杜绝 300s 挂死）
+  // ② 离线独立运行备源1：腾讯免 WAF 前复权接口（非指数标的严格只读 qfqday，防止不复权 day 污染收益口径）
   const isIdx = isIndexCode(tcode);
+  if (!tcode.startsWith('bj')) {
+    try {
+      const qqUrl = `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param=${tcode},day,,,${reqN},qfq`;
+      const qqJson = await getJson(qqUrl, 1, 3500);
+      const node = qqJson?.data?.[tcode];
+      const rawArr = isIdx ? (node?.qfqday || node?.day) : node?.qfqday;
+      if (Array.isArray(rawArr) && rawArr.length) {
+        const bars = rawArr
+          .map((row) => ({
+            date: String(row[0] || '').slice(0, 10),
+            open: +row[1],
+            close: +row[2],
+            high: +row[3],
+            low: +row[4],
+            vol: +(row[5] || 0),
+            amount: 0,
+          }))
+          .filter((b) => b.date && Number.isFinite(b.close) && b.close > 0);
+        if (bars.length) {
+          if (bars.length >= Math.min(20, reqN)) {
+            dailyCache.set(tcode, { reqCount: Math.min(reqN, bars.length), bars });
+          }
+          return bars.slice(-reqN);
+        }
+      }
+    } catch {}
+  }
+
+  // ③ 离线独立运行备源2：东财短超时 + 连续 3 次失败熔断（杜绝 300s 挂死）
   if (Date.now() >= emKlinePausedUntil) {
     try {
       const emUrl =
@@ -326,9 +400,19 @@ async function fetchMinuteKline(code, period = 'm30', count = 800) {
   return null;
 }
 
+function resetVwapStateForTests() {
+  dailyCache.clear();
+  blockedProxyBases.clear();
+  localGatewayDownUntil = 0;
+  activeLocalBase = null;
+  emKlineFailStreak = 0;
+  emKlinePausedUntil = 0;
+}
+
 module.exports = {
   vwapCheck,
   fetchDailyKline,
   fetchDailyKlineRows,
   fetchMinuteKline,
+  resetVwapStateForTests,
 };

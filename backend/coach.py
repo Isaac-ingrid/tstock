@@ -23,31 +23,7 @@ except ImportError:  # pragma: no cover
     httpx = None  # type: ignore
 
 
-# 尝试自动从项目根目录及 backend/ 加载 .env
-def _load_env_files() -> None:
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    root_dir = os.path.dirname(current_dir)
-    env_paths = [
-        os.path.join(root_dir, ".env"),
-        os.path.join(root_dir, ".env.local"),
-        os.path.join(current_dir, ".env"),
-    ]
-    for p in env_paths:
-        if os.path.isfile(p):
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line or line.startswith("#"):
-                            continue
-                        if "=" in line:
-                            k, v = line.split("=", 1)
-                            k = k.strip()
-                            v = v.strip().strip("'").strip('"')
-                            if k and k not in os.environ:
-                                os.environ[k] = v
-            except Exception:
-                pass
+from backend.internal_auth import load_project_env_files as _load_env_files
 
 
 _load_env_files()

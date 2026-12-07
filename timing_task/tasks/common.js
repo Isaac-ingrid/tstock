@@ -5,7 +5,14 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn, spawnSync } = require('child_process');
+const { execFileSync, spawn, spawnSync } = require('child_process');
+const {
+  getInternalCronToken,
+  deriveInternalProxyToken,
+  getInternalProxyToken,
+  isLoopbackHttpUrl,
+  notifyStrategySnapshot,
+} = require('./internal_auth');
 
 // 统一路径定义（动态适配服务器与本地）
 const TASKS_DIR = __dirname;
@@ -130,6 +137,36 @@ function runScript(scriptName, args = [], options = {}) {
   };
 }
 
+const ACTIVE_ASYNC_CHILDREN = new Set();
+
+function terminatePidTreeSync(pid) {
+  if (!pid || pid <= 0) return;
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      return;
+    } catch (_) {}
+  } else {
+    try {
+      process.kill(-pid, 'SIGKILL');
+      return;
+    } catch (_) {}
+  }
+  try { process.kill(pid, 'SIGKILL'); } catch (_) {}
+}
+
+function killActiveAsyncChildren() {
+  for (const child of [...ACTIVE_ASYNC_CHILDREN]) {
+    if (child && child.pid) {
+      terminatePidTreeSync(child.pid);
+    }
+  }
+  ACTIVE_ASYNC_CHILDREN.clear();
+}
+
 /**
  * 异步非阻塞执行 Node.js 脚本（专供常驻调度器使用，避免阻塞事件循环与信号响应）
  */
@@ -153,9 +190,11 @@ function runScriptAsync(scriptName, args = [], options = {}) {
     const child = spawn(process.execPath, [scriptPath, ...args], {
       cwd: options.cwd || ENGINE_DIR,
       env: cleanEnv(options.env || {}),
+      detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: options.silent ? 'pipe' : 'inherit',
     });
+    ACTIVE_ASYNC_CHILDREN.add(child);
 
     if (options.silent && child.stdout) {
       child.stdout.on('data', (chunk) => {
@@ -170,16 +209,14 @@ function runScriptAsync(scriptName, args = [], options = {}) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      log(`⏱ 执行超时 (${Math.round(timeoutMs / 1000)}s)，正在终止子进程: ${scriptName}`, 'ERROR');
-      try { child.kill('SIGTERM'); } catch (_) {}
-      setTimeout(() => {
-        try { if (!child.killed) child.kill('SIGKILL'); } catch (_) {}
-      }, 3000).unref();
+      log(`⏱ 执行超时 (${Math.round(timeoutMs / 1000)}s)，正在终止子进程树: ${scriptName}`, 'ERROR');
+      if (child.pid) terminatePidTreeSync(child.pid);
     }, timeoutMs);
 
     const finish = (fn) => {
       if (settled) return;
       settled = true;
+      ACTIVE_ASYNC_CHILDREN.delete(child);
       clearTimeout(timer);
       fn();
     };
@@ -231,6 +268,12 @@ module.exports = {
   isLastTradeDayOfWeek,
   probeLiveExchangeTradeDay,
   cleanEnv,
+  getInternalCronToken,
+  deriveInternalProxyToken,
+  getInternalProxyToken,
+  isLoopbackHttpUrl,
+  notifyStrategySnapshot,
+  killActiveAsyncChildren,
   log,
   runScript,
   runScriptAsync

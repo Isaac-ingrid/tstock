@@ -12,10 +12,15 @@ if %ERRORLEVEL% neq 0 (
   exit /b 1
 )
 
-node "%~dp0scripts\local-service.mjs" start %*
+set "FIRST_ARG=%~1"
+if "%FIRST_ARG%"=="" (
+  node "%~dp0scripts\local-service.mjs" start
+) else (
+  node "%~dp0scripts\local-service.mjs" %*
+)
 if %ERRORLEVEL% neq 0 (
   echo.
-  echo [HINT] Startup did not finish. Check logs above or in .\logs\
+  echo [HINT] Command did not succeed. Check output above or logs in .\logs\
   echo(%* | findstr /i "no-pause" >nul 2>nul || pause
   exit /b 1
 )

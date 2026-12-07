@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { fetchLimitUpPool } from '../services/api.js';
 import { isAShareLiveWatchNow } from '../services/calendar.js';
 
@@ -15,28 +15,45 @@ export default function MarketSentimentBar({
   const [coverage, setCoverage] = useState(null);
   const [loading, setLoading] = useState(false);
   const [detailOpen, setDetailOpen] = useState(false);
+  const onSentimentChangeRef = useRef(onSentimentChange);
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
 
-  const loadSentiment = useCallback(
-    async (silent = false) => {
-      if (!silent) setLoading(true);
-      try {
-        const res = await fetchLimitUpPool();
-        if (res && res.ok && res.sentiment) {
-          setSentiment(res.sentiment);
-          setCoverage(res.evaluationCoverage || null);
-          if (onSentimentChange) onSentimentChange(res.sentiment);
-        }
-      } catch (_) {}
-      if (!silent) setLoading(false);
-    },
-    [onSentimentChange]
-  );
+  useEffect(() => {
+    onSentimentChangeRef.current = onSentimentChange;
+  }, [onSentimentChange]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadSentiment = useCallback(async (silent = false) => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    if (!silent && mountedRef.current) setLoading(true);
+    try {
+      const res = await fetchLimitUpPool();
+      if (!mountedRef.current) return;
+      if (res && res.ok && res.sentiment) {
+        setSentiment(res.sentiment);
+        setCoverage(res.evaluationCoverage || null);
+        if (onSentimentChangeRef.current) onSentimentChangeRef.current(res.sentiment);
+      }
+    } catch (_) {
+    } finally {
+      inFlightRef.current = false;
+      if (!silent && mountedRef.current) setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (externalSentiment) {
       setSentiment(externalSentiment);
-      if (onSentimentChange) onSentimentChange(externalSentiment);
-      return;
+      if (onSentimentChangeRef.current) onSentimentChangeRef.current(externalSentiment);
+      return undefined;
     }
     loadSentiment(true);
     const timer = setInterval(() => {
@@ -45,7 +62,7 @@ export default function MarketSentimentBar({
       loadSentiment(true);
     }, 60000);
     return () => clearInterval(timer);
-  }, [externalSentiment, loadSentiment, onSentimentChange]);
+  }, [externalSentiment, loadSentiment]);
 
   if (!sentiment) {
     return (

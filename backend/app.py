@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-import hmac
 import json
 import os
 import time
@@ -45,11 +44,18 @@ from backend.ignition import (
     get_ignition_tracking_pool,
     mutate_ignition_tracking,
 )
+from backend.internal_auth import (
+    is_valid_internal_cron_request,
+    is_valid_internal_proxy_request,
+    resolve_internal_cron_token,
+)
 from backend.limitup import get_limitup_pool, invalidate_limitup_cache
 from backend.market_data import build_tencent_fqkline_payload, fetch_em_klines, to_em_secid
 from backend.meme_radar import get_meme_radar_overview, diagnose_stock_meme
+from backend.storage import resolve_data_dir
 from backend.strategy_ledger import get_strategy_performance, snapshot_strategies
 from backend.strong_herd import mutate_herd_pool
+from backend.subprocess_utils import run_subprocess_capture
 from backend.trade_calendar import cn_now_str, cn_today, get_market_calendar_snapshot
 from backend.user_vault import load_user_vault, save_user_vault
 
@@ -75,7 +81,8 @@ _cache: dict[str, CacheEntry] = {}
 _cache_lock = asyncio.Lock()
 _PROXY_MAX_ENTRIES = 1000
 _PROXY_MAX_TOTAL_BYTES = 24 * 1024 * 1024  # 24MB 代理响应缓存总字节上限
-_PROXY_RATE_LIMIT_MAX = 240  # 单 IP 每 60 秒最多 240 次代理请求
+_PROXY_RATE_LIMIT_MAX = 240  # 普通单 IP 每 60 秒最多 240 次代理请求
+_INTERNAL_PROXY_RATE_LIMIT_MAX = 1200  # 内部作用域回环代理每 60 秒有限配额
 _PROXY_RATE_WINDOW = 60.0
 _proxy_rate_hits: dict[str, deque[float]] = {}
 
@@ -92,12 +99,12 @@ def _evict_proxy_cache_unlocked(now: float) -> None:
             total_bytes -= len(removed.content)
 
 
-def _check_proxy_rate_limit(client_ip: str) -> None:
+def _check_proxy_rate_limit(client_key: str, max_hits: int = _PROXY_RATE_LIMIT_MAX) -> None:
     now = time.monotonic()
-    q = _proxy_rate_hits.setdefault(client_ip, deque())
+    q = _proxy_rate_hits.setdefault(client_key, deque())
     while q and now - q[0] > _PROXY_RATE_WINDOW:
         q.popleft()
-    if len(q) >= _PROXY_RATE_LIMIT_MAX:
+    if len(q) >= max_hits:
         raise HTTPException(status_code=429, detail="行情代理请求过于频繁，请稍候重试")
     q.append(now)
     if len(_proxy_rate_hits) > 2048:
@@ -148,6 +155,7 @@ def _cache_ttl(url: str) -> int:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await asyncio.to_thread(resolve_internal_cron_token, create_if_missing=True)
     timeout = float(os.getenv("STOCK_API_TIMEOUT_SECONDS", "15"))
     limits_cls = getattr(httpx, "Limits", None)
     http_kwargs: dict[str, object] = {}
@@ -677,16 +685,15 @@ async def stock_strategy_perf(
 @app.post("/api/stock/strategy_snapshot")
 async def stock_strategy_snapshot(request: Request) -> dict[str, object]:
     """触发一次全策略建档快照并更新 data/strategy_ledger.json（仅允许携带内部密钥头的定时任务或已登录用户）"""
-    internal_secret = os.getenv("TSTOCK_INTERNAL_CRON_TOKEN", "").strip()
-    provided_secret = (request.headers.get("X-Internal-Cron-Token") or "").strip()
-    is_valid_cron = bool(internal_secret) and bool(provided_secret) and hmac.compare_digest(internal_secret, provided_secret)
-    if not is_valid_cron:
+    has_cron_hdr = bool((request.headers.get("X-Internal-Cron-Token") or "").strip())
+    is_internal_cron = has_cron_hdr and await asyncio.to_thread(is_valid_internal_cron_request, request)
+    if not is_internal_cron:
         await _require_user(request)
     try:
         http_client = getattr(request.app.state, "http", None)
         return await snapshot_strategies(http_client=http_client)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"策略建档失败: {exc}") from exc
+        raise HTTPException(status_code=500, detail=f"策略建档失败: {exc or type(exc).__name__}") from exc
 
 
 @app.get("/api/stock/klines")
@@ -835,25 +842,16 @@ async def run_tail_scan_api(request: Request, force: bool = Query(default=True))
         if force:
             cmd.append("--force")
 
-        proc = None
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=project_root,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
-            out_str = stdout.decode("utf-8", errors="replace")
-            err_str = stderr.decode("utf-8", errors="replace")
+            returncode, out_str, err_str = await run_subprocess_capture(cmd, cwd=project_root, timeout=60.0)
 
-            if proc.returncode != 0:
+            if returncode != 0:
                 raise HTTPException(
                     status_code=500,
-                    detail=f"尾盘扫描执行失败 (code {proc.returncode}): {err_str or out_str}",
+                    detail=f"尾盘扫描执行失败 (code {returncode}): {err_str or out_str}",
                 )
 
-            latest_file = os.path.join(project_root, "data", "latest.json")
+            latest_file = os.path.join(resolve_data_dir(), "latest.json")
             tail_data = []
             tail_meta = None
             if os.path.exists(latest_file):
@@ -884,20 +882,12 @@ async def run_tail_scan_api(request: Request, force: bool = Query(default=True))
                 "tail": tail_data,
                 "logs": [line.strip() for line in out_str.strip().splitlines() if line.strip()][-12:],
             }
-        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
-            if proc is not None and proc.returncode is None:
-                try:
-                    proc.kill()
-                    await proc.wait()
-                except Exception:
-                    pass
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+        except asyncio.TimeoutError:
             raise HTTPException(status_code=504, detail="尾盘黑马全市场扫描超时 (60s)，已终止后台扫描进程")
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"触发尾盘扫描异常: {exc}") from exc
+            raise HTTPException(status_code=500, detail=f"触发尾盘扫描异常: {exc or type(exc).__name__}") from exc
 
 
 class CoachTestReq(BaseModel):
@@ -999,9 +989,15 @@ async def coach_review_api(request: Request, req: CoachReviewReq) -> dict[str, A
 
 @app.get("/api/proxy")
 async def proxy(request: Request, url: str = Query(min_length=12)) -> Response:
-    if not await asyncio.to_thread(is_setup_needed):
-        await _require_user(request)
-    _check_proxy_rate_limit(_client_ip(request))
+    has_proxy_hdr = bool((request.headers.get("X-Internal-Proxy-Token") or "").strip())
+    is_internal = has_proxy_hdr and await asyncio.to_thread(is_valid_internal_proxy_request, request)
+    client_ip = _client_ip(request)
+    if is_internal:
+        _check_proxy_rate_limit(f"internal:{client_ip}", max_hits=_INTERNAL_PROXY_RATE_LIMIT_MAX)
+    else:
+        if not await asyncio.to_thread(is_setup_needed):
+            await _require_user(request)
+        _check_proxy_rate_limit(client_ip, max_hits=_PROXY_RATE_LIMIT_MAX)
     upstream = _validate_upstream(url)
     now = time.monotonic()
 

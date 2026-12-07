@@ -29,6 +29,7 @@ const {
   probeLiveExchangeTradeDay,
   log,
   runScriptAsync,
+  killActiveAsyncChildren,
 } = require('./tasks/common');
 
 const PID_FILE = path.join(TIMING_ROOT, 'scheduler.pid');
@@ -190,6 +191,7 @@ function startSchedulerLoop() {
 
   const cleanup = () => {
     log('🛑 收到退出信号，正在停止定时调度器...');
+    killActiveAsyncChildren();
     try { if (fs.existsSync(PID_FILE)) fs.unlinkSync(PID_FILE); } catch (_) {}
     process.exit(0);
   };

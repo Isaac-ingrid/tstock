@@ -5,6 +5,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 
 const TIMING_ROOT = __dirname;
 const PID_FILE = path.join(TIMING_ROOT, 'scheduler.pid');
@@ -37,13 +38,33 @@ if (!isProcessRunning(pid)) {
 }
 
 try {
-  console.log(`🛑 正在终止调度器进程 (PID: ${pid})...`);
-  process.kill(pid, 'SIGTERM');
-  
+  console.log(`🛑 正在终止调度器进程树 (PID: ${pid})...`);
+  let killedByTree = false;
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/F', '/T', '/PID', String(pid)], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killedByTree = true;
+    } catch (_) {}
+  } else {
+    try {
+      process.kill(-pid, 'SIGTERM');
+      killedByTree = true;
+    } catch (_) {}
+  }
+  if (!killedByTree) {
+    process.kill(pid, 'SIGTERM');
+  }
+
   // 稍等确认进程退出
   setTimeout(() => {
     if (isProcessRunning(pid)) {
       console.log(`进程仍在运行，强制杀进程 (SIGKILL)...`);
+      if (process.platform !== 'win32') {
+        try { process.kill(-pid, 'SIGKILL'); } catch (_) {}
+      }
       try { process.kill(pid, 'SIGKILL'); } catch (_) {}
     }
     try { if (fs.existsSync(PID_FILE)) fs.unlinkSync(PID_FILE); } catch (_) {}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { fetchBatchNoticeRisk, computeAuctionSignalLead } from '../services/api.js';
 import { getAuctionTier } from '../services/auction.js';
 import { f2 } from '../services/utils.js';
@@ -29,6 +29,20 @@ export default function PreMarketPanel({
   const [noticeData, setNoticeData] = useState(null);
   const [noticeErr, setNoticeErr] = useState('');
   const [calVer, setCalVer] = useState(0);
+  const onNoticeRisksChangeRef = useRef(onNoticeRisksChange);
+  const reqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    onNoticeRisksChangeRef.current = onNoticeRisksChange;
+  }, [onNoticeRisksChange]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     syncRemoteTradeCalendar().then(() => setCalVer((v) => v + 1));
@@ -70,21 +84,32 @@ export default function PreMarketPanel({
   );
 
   const loadNotices = useCallback(async () => {
-    if (!codesKey) return;
+    const seq = ++reqSeqRef.current;
+    if (!codesKey) {
+      setNoticeLoading(false);
+      setNoticeErr('');
+      setNoticeData(null);
+      if (onNoticeRisksChangeRef.current) onNoticeRisksChangeRef.current({});
+      return;
+    }
     setNoticeLoading(true);
     setNoticeErr('');
     try {
       const res = await fetchBatchNoticeRisk(codesKey.split(','));
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       if (res && res.ok) {
         setNoticeData(res);
-        if (onNoticeRisksChange) onNoticeRisksChange(res.items || {});
+        if (onNoticeRisksChangeRef.current) onNoticeRisksChangeRef.current(res.items || {});
       }
     } catch (err) {
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       setNoticeErr(err?.message || '盘前公告排雷暂不可用');
     } finally {
-      setNoticeLoading(false);
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setNoticeLoading(false);
+      }
     }
-  }, [codesKey, onNoticeRisksChange]);
+  }, [codesKey]);
 
   useEffect(() => {
     loadNotices();
@@ -327,7 +352,8 @@ export default function PreMarketPanel({
             <tbody>
               {auctionRows.map((r) => {
                 const gapCls = r.gapPct > 0 ? 'up' : r.gapPct < 0 ? 'down' : '';
-                const rk = r.nInfo?.riskLevel || '安全';
+                const rk = r.nInfo ? (r.nInfo.riskLevel || '安全') : '未核验';
+                const isUnchecked = !r.nInfo || r.nInfo.noticeUnchecked || rk === '未核验';
                 return (
                   <tr key={r.code6}>
                     <td>
@@ -384,6 +410,8 @@ export default function PreMarketPanel({
                         <span className="pm-rk danger">🚨 {r.nInfo.redFlags?.[0]?.tag || '利空'}</span>
                       ) : rk === '留意' ? (
                         <span className="pm-rk warn">⚠️ {r.nInfo.yellowAlerts?.[0]?.tag || '留意'}</span>
+                      ) : isUnchecked ? (
+                        <span className="pm-rk warn">{noticeLoading && !r.nInfo ? '⏳ 核验中' : '⏳ 未核验'}</span>
                       ) : (
                         <span className="pm-rk safe">🟢 安全</span>
                       )}

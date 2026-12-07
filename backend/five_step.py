@@ -174,6 +174,7 @@ def build_five_step_review(
     red_flags: List[dict],
     yellow_alerts: List[dict],
     data_dir: Optional[Path] = None,
+    notice_unchecked: bool = False,
 ) -> dict:
     """
     将五步交易系统（「1.顺天时 → 2.抓主线 → 3.五星游龙/起爆六维 → 4.严执行硬止损」）
@@ -249,7 +250,12 @@ def build_five_step_review(
                 cur_price=cur_px,
                 day_chg=day_chg,
                 lookback_days=60,
-                notice={"riskLevel": risk_level, "redFlags": red_flags, "yellowAlerts": yellow_alerts},
+                notice={
+                    "riskLevel": risk_level,
+                    "redFlags": red_flags,
+                    "yellowAlerts": yellow_alerts,
+                    "noticeUnchecked": notice_unchecked,
+                },
                 name=str(quote_data.get("name") or code),
                 float_cap_yi=float(quote_data.get("cap") or 0.0),
                 turnover_pct=float(quote_data.get("turnover") or 0.0),

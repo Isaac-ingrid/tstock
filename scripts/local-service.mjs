@@ -20,15 +20,15 @@ const SERVICES = {
     port: 18765,
     pidFile: path.join(LOGS_DIR, 'backend.pid'),
     logFile: path.join(LOGS_DIR, 'backend.log'),
-    cmdPattern: /backend\.app:app/i,
+    cmdPattern: /backend\.app:app|local-service\.mjs["']?\s+__bg\s+backend/i,
     probe: probeBackend,
     prepare: () => resolvePythonExe(),
     buildLaunchSpec: () => ({
       cwd: ROOT,
       command: resolvePythonExe(),
-      args: ['-m', 'uvicorn', 'backend.app:app', '--host', '127.0.0.1', '--port', '18765', '--reload'],
+      args: ['-m', 'uvicorn', 'backend.app:app', '--host', '127.0.0.1', '--port', '18765'],
     }),
-    readyTimeoutMs: 20000,
+    readyTimeoutMs: 25000,
   },
   frontend: {
     key: 'frontend',
@@ -36,7 +36,7 @@ const SERVICES = {
     port: 3000,
     pidFile: path.join(LOGS_DIR, 'frontend.pid'),
     logFile: path.join(LOGS_DIR, 'frontend.log'),
-    cmdPattern: /next[/\\]dist[/\\]bin[/\\]next|tstock.*next/i,
+    cmdPattern: /next[/\\]dist[/\\](bin[/\\]next|server[/\\]lib[/\\]start-server)|local-service\.mjs["']?\s+__bg\s+frontend/i,
     probe: probeFrontend,
     prepare: () => ensureFrontendPrereqs(),
     buildLaunchSpec: () => ({
@@ -44,7 +44,7 @@ const SERVICES = {
       command: process.execPath,
       args: [resolveNextBin(), 'dev', '--hostname', '0.0.0.0'],
     }),
-    readyTimeoutMs: 30000,
+    readyTimeoutMs: 45000,
   },
 };
 
@@ -147,11 +147,15 @@ async function probeBackend() {
   }
 }
 
-async function probeFrontend() {
-  const res = await httpGetLocal(3000, '/', 3000);
-  if (!res.ok) return { healthy: false };
-  const isTstock = /做T执行台|七格箱体|智策战情室|tstock/i.test(res.body) || res.status === 200;
+function probeFrontendResponse(res) {
+  if (!res?.ok) return { healthy: false };
+  const isTstock = /做T执行台|七格箱体|智策战情室|tstock/i.test(String(res.body || ''));
   return { healthy: isTstock, foreign: !isTstock };
+}
+
+async function probeFrontend() {
+  const res = await httpGetLocal(3000, '/', 5000);
+  return probeFrontendResponse(res);
 }
 
 function resolvePythonExe() {
@@ -232,22 +236,93 @@ function findListeningPids(port) {
 }
 
 function getProcessInfo(pid) {
-  if (!IS_WIN) return { commandLine: '', parentPid: null };
+  if (!IS_WIN) {
+    try {
+      const out = execFileSync('ps', ['-o', 'ppid=,args=', '-p', String(pid)], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      if (!out) return { pid, commandLine: '', parentPid: null };
+      const m = out.match(/^\s*(\d+)\s+(.*)$/);
+      if (!m) return { pid, commandLine: '', parentPid: null };
+      const ppid = Number.parseInt(m[1], 10);
+      return {
+        pid,
+        commandLine: m[2] || '',
+        parentPid: Number.isInteger(ppid) && ppid > 0 ? ppid : null,
+      };
+    } catch {
+      return { pid, commandLine: '', parentPid: null };
+    }
+  }
   try {
     const psCmd = `Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue | Select-Object ParentProcessId,CommandLine | ConvertTo-Json -Compress`;
     const raw = execFileSync('powershell.exe', ['-NoProfile', '-Command', psCmd], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
-    if (!raw) return { commandLine: '', parentPid: null };
+    if (!raw) return { pid, commandLine: '', parentPid: null };
     const info = JSON.parse(raw);
     return {
+      pid,
       commandLine: String(info.CommandLine || ''),
       parentPid: Number.isInteger(info.ParentProcessId) ? info.ParentProcessId : null,
     };
   } catch {
-    return { commandLine: '', parentPid: null };
+    return { pid, commandLine: '', parentPid: null };
   }
+}
+
+function getAncestorChain(pid, maxDepth = 4) {
+  const chain = [];
+  const seen = new Set();
+  let cur = pid;
+  for (let i = 0; i < maxDepth && Number.isInteger(cur) && cur > 0 && !seen.has(cur); i += 1) {
+    seen.add(cur);
+    const info = getProcessInfo(cur);
+    chain.push(info);
+    if (!info.commandLine && !info.parentPid) break;
+    cur = info.parentPid;
+  }
+  return chain;
+}
+
+function containsRepoRoot(cmdLine, rootDir = ROOT) {
+  if (!cmdLine) return false;
+  const raw = String(cmdLine);
+  const absRoot = path.resolve(rootDir);
+  if (IS_WIN || raw.includes('\\')) {
+    const normCmd = raw.replace(/\//g, '\\').toLowerCase();
+    const normRoot = absRoot.replace(/\//g, '\\').toLowerCase();
+    if (normCmd.includes(normRoot)) return true;
+  }
+  const posixCmd = raw.replace(/\\/g, '/');
+  const posixRoot = absRoot.replace(/\\/g, '/');
+  return IS_WIN ? posixCmd.toLowerCase().includes(posixRoot.toLowerCase()) : posixCmd.includes(posixRoot);
+}
+
+function isOwnedCommandLine(svc, cmdLine, rootDir = ROOT) {
+  if (!cmdLine || !svc?.cmdPattern) return false;
+  return containsRepoRoot(cmdLine, rootDir) && svc.cmdPattern.test(cmdLine);
+}
+
+function isOwnedAncestorChain(svc, chain, rootDir = ROOT) {
+  return [...(chain || [])].reverse().find((item) => isOwnedCommandLine(svc, item.commandLine, rootDir)) || null;
+}
+
+function evaluateStopTargets(svc, portPids, getChainFn = (pid) => getAncestorChain(pid, 4), rootDir = ROOT) {
+  const killTargets = [];
+  const skippedPids = [];
+  for (const pid of portPids) {
+    const chain = getChainFn(pid);
+    const matched = isOwnedAncestorChain(svc, chain, rootDir);
+    if (matched) {
+      killTargets.push({ listeningPid: pid, targetPid: matched.pid, commandLine: matched.commandLine });
+    } else {
+      skippedPids.push({ listeningPid: pid, chain });
+    }
+  }
+  return { killTargets, skippedPids };
 }
 
 function killProcessTree(pid) {
@@ -260,6 +335,13 @@ function killProcessTree(pid) {
       return;
     } catch {
       // 回退到 Node 原生 kill
+    }
+  } else {
+    try {
+      process.kill(-pid, 'SIGTERM');
+      return;
+    } catch {
+      // 非进程组首进程则退回单 PID
     }
   }
   try {
@@ -472,37 +554,43 @@ async function startScheduler() {
 
 async function stopService(svc) {
   let stoppedAny = false;
+  let hadPortConflict = false;
   const savedPid = readPid(svc.pidFile);
   if (savedPid && isPidAlive(savedPid)) {
-    console.log(`🛑 正在停止 ${svc.name} (PID: ${savedPid})...`);
-    killProcessTree(savedPid);
-    stoppedAny = true;
+    const savedChain = getAncestorChain(savedPid, 4);
+    if (isOwnedAncestorChain(svc, savedChain)) {
+      console.log(`🛑 正在停止 ${svc.name} (PID: ${savedPid})...`);
+      killProcessTree(savedPid);
+      stoppedAny = true;
+    } else {
+      console.warn(`⚠️ PID 文件记录的 PID ${savedPid} 不属于当前仓库 ${svc.name}，跳过终止以免误杀。`);
+    }
   }
   removeQuiet(svc.pidFile);
 
-  // 处理手动启动或 uvicorn/next 子进程残留占端口的情况
+  // 处理本仓库手动启动或残留子进程占端口的情况（仅当命令行归属当前仓库才允许终止，绝不凭 HTTP 200 误杀其他项目）
   const portPids = findListeningPids(svc.port);
-  for (const pid of portPids) {
-    const info = getProcessInfo(pid);
-    const parentInfo = info.parentPid ? getProcessInfo(info.parentPid) : { commandLine: '' };
-    const probe = await svc.probe();
-    const matchParent = parentInfo.commandLine && svc.cmdPattern.test(parentInfo.commandLine);
-    const matchSelf = info.commandLine && svc.cmdPattern.test(info.commandLine);
-    if (probe.healthy || matchSelf || matchParent) {
-      const targetPid = matchParent ? info.parentPid : pid;
-      console.log(`🛑 清理端口 ${svc.port} 关联进程树 (PID: ${targetPid})...`);
-      killProcessTree(targetPid);
+  if (portPids.length > 0) {
+    const { killTargets, skippedPids } = evaluateStopTargets(svc, portPids);
+    for (const item of killTargets) {
+      console.log(`🛑 清理端口 ${svc.port} 关联本仓库进程树 (PID: ${item.targetPid})...`);
+      killProcessTree(item.targetPid);
+      if (item.targetPid !== item.listeningPid) killProcessTree(item.listeningPid);
       stoppedAny = true;
+    }
+    for (const skipped of skippedPids) {
+      hadPortConflict = true;
+      console.warn(`⚠️ 端口 ${svc.port} 存在无法确认归属本仓库的进程 (PID: ${skipped.listeningPid})，仅报冲突不予终止。`);
     }
   }
 
   if (stoppedAny) {
-    for (let i = 0; i < 15; i += 1) {
+    for (let i = 0; i < 25; i += 1) {
       if (!(await checkTcpPort(svc.port, '127.0.0.1', 200))) break;
       await sleep(200);
     }
     console.log(`✅ ${svc.name} 已停止`);
-  } else {
+  } else if (!hadPortConflict) {
     console.log(`⚪ ${svc.name} 当前未运行`);
   }
 }
@@ -549,6 +637,22 @@ async function printStatus() {
   });
 }
 
+function parseCliArgs(args) {
+  const VERBS = new Set(['start', 'stop', 'restart', 'status']);
+  const nonFlags = args.filter((a) => !a.startsWith('-'));
+  let action = nonFlags.find((a) => a !== 'start' && VERBS.has(a)) || nonFlags[0] || 'start';
+  const flags = new Set(args.filter((a) => a.startsWith('-')));
+  if (flags.has('--restart') || flags.has('-r')) {
+    action = 'restart';
+  }
+  return {
+    action,
+    valid: VERBS.has(action),
+    noOpen: flags.has('--no-open'),
+    noTimer: flags.has('--no-timer'),
+  };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args[0] === '__bg') {
@@ -556,13 +660,7 @@ async function main() {
     return;
   }
 
-  let action = args.find((a) => !a.startsWith('-')) || 'start';
-  const flags = new Set(args.filter((a) => a.startsWith('-')));
-  if (flags.has('--restart') || flags.has('-r')) {
-    action = 'restart';
-  }
-  const noOpen = flags.has('--no-open');
-  const noTimer = flags.has('--no-timer');
+  const { action, noOpen, noTimer } = parseCliArgs(args);
 
   if (action === 'status') {
     await printStatus();
@@ -605,7 +703,20 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`\n❌ 启动失败: ${err.message}`);
-  process.exit(1);
-});
+export {
+  SERVICES,
+  parseCliArgs,
+  containsRepoRoot,
+  isOwnedCommandLine,
+  isOwnedAncestorChain,
+  probeFrontendResponse,
+  evaluateStopTargets,
+};
+
+const isEntrypoint = Boolean(process.argv[1] && path.resolve(process.argv[1]) === path.resolve(THIS_FILE));
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error(`\n❌ 操作失败: ${err.message}`);
+    process.exit(1);
+  });
+}

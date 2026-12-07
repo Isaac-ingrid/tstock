@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useCallback } from 'react';
 import SelectionSection from '../components/SelectionSection.jsx';
 import ConsoleSection from '../components/ConsoleSection.jsx';
 import MarketSentimentBar from '../components/MarketSentimentBar.jsx';
@@ -56,6 +56,14 @@ export default function TradePage({
   const activeStockCode = externalActiveCode !== undefined ? externalActiveCode : internalActiveCode;
   const handleSelectStock = externalSelectStock || setInternalActiveCode;
 
+  const handleSentimentChange = useCallback(
+    (s) => {
+      setSentiment(s);
+      if (onSentimentChange) onSentimentChange(s);
+    },
+    [onSentimentChange]
+  );
+
   const handleReasonClick = (st, have) => {
     if (have && st.code) {
       handleSelectStock(String(st.code).padStart(6, '0'));
@@ -71,10 +79,7 @@ export default function TradePage({
       <div className="trade-telemetry-row">
         <MarketSentimentBar
           compact
-          onSentimentChange={(s) => {
-            setSentiment(s);
-            if (onSentimentChange) onSentimentChange(s);
-          }}
+          onSentimentChange={handleSentimentChange}
         />
 
         <PreMarketPanel

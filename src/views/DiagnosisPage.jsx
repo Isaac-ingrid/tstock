@@ -1434,6 +1434,8 @@ export default function DiagnosisPage({
                       ? `近30天检测到 ${report.redFlags.length} 条高危公告，存在潜在雷区，切忌逆势盲目补仓！`
                       : report.yellowAlerts?.length > 0
                       ? `近期存在 ${report.yellowAlerts.length} 条关注类公告（如质押/异动），需留意主力动态。`
+                      : report.noticeUnchecked || report.riskLevel === '未核验'
+                      ? '近期公告数据源受限或超时，减持、立案调查与退市风险尚未完成核验，请实盘前前往东财/交易所公告页人工复核。'
                       : '近30天未排查到重大减持、立案调查、违规警示或退市风险，公告面雷达处于安全区。'}
                   </span>
                 </div>

@@ -15,7 +15,7 @@ from .five_step import (
     normalize_bars_for_ignition as _normalize_bars_for_ignition,
 )
 from .limitup import get_limitup_pool
-from .market_data import BoundedTTLCache, fetch_em_klines, fetch_kline_rows
+from .market_data import BoundedTTLCache, em_safe_get, fetch_em_klines, fetch_kline_rows
 from .patterns import analyze_kline_patterns
 from .trade_calendar import cn_today, cn_today_iso, get_market_calendar_snapshot
 
@@ -447,6 +447,7 @@ def build_comprehensive_decision(
     kline_patterns: Optional[dict] = None,
     trade_calendar: Optional[dict] = None,
     five_step_review: Optional[dict] = None,
+    notice_unchecked: bool = False,
 ) -> dict:
     """
     结合公告排雷、技术均线趋势、筹码位置、日内分时VWAP与板块/大盘情绪，
@@ -464,6 +465,9 @@ def build_comprehensive_decision(
     if green_catalysts:
         fund_score += 3
         positive_points.append(f"近期存在利好催化公告（{green_catalysts[0]['tag']}：{green_catalysts[0]['title'][:20]}）")
+    elif notice_unchecked and not red_flags:
+        fund_score = 13
+        risk_points.append("⚠️ 公告数据源受限或超时，近30天减持/立案/退市公告未核验（实盘前请人工核对）")
     else:
         positive_points.append("近30天未排查到减持、立案调查或退市类高危利空公告")
 
@@ -480,7 +484,15 @@ def build_comprehensive_decision(
         fund_score -= 1
         risk_points.append(f"当前市盈率偏高（PE {pe:.1f}），估值安全边际较薄")
     fund_score = max(0, min(20, fund_score))
-    fund_desc = "存在严重利空雷区" if red_flags else ("有催化且无重大雷区" if green_catalysts else "基本面公告整体平稳")
+    fund_desc = (
+        "存在严重利空雷区"
+        if red_flags
+        else (
+            "公告面未核验（数据源受限）"
+            if notice_unchecked
+            else ("有催化且无重大雷区" if green_catalysts else "基本面公告整体平稳")
+        )
+    )
 
     # ---- 维度2：技术趋势与均线安全 (满分 25) ----
     trend_status = technicals.get("trendStatus", "均线交织整理")
@@ -819,11 +831,16 @@ def build_comprehensive_decision(
         can_buy_verdict = "🔥 综合评优 · 具备较高介入价值"
         is_buy_point_now = True
         timing_headline = "✅ 当前正处于高胜率买点窗口"
+        notice_clause = "公告暂未核验（接入前请核对公告）" if notice_unchecked else "无公告地雷"
         timing_analysis = (
-            f"多方维度综合得分 {total_score} 分：无公告地雷，日线趋势稳健，筹码位置合理，且日内分时站稳黄线承接良好（主动买盘占比 {buy_ratio:.0f}%）。可依托理想区间分批低吸介入。"
+            f"多方维度综合得分 {total_score} 分：{notice_clause}，日线趋势稳健，筹码位置合理，且日内分时站稳黄线承接良好（主动买盘占比 {buy_ratio:.0f}%）。可依托理想区间分批低吸介入。"
         )
-        risk_rating = "中低风险" if risk_valve == "GREEN" else "中等风险"
-        risk_color = "green"
+        if notice_unchecked:
+            risk_rating = "中等风险（公告未核验）"
+            risk_color = "yellow"
+        else:
+            risk_rating = "中低风险" if risk_valve == "GREEN" else "中等风险"
+            risk_color = "green"
         suggested_position = "20% ~ 30% (分批介入，严守单票≤30%红线与止损)" if risk_valve == "GREEN" else "15% ~ 25% (轻仓试错)"
     elif total_score >= 60:
         if dip_tot >= 6 and dip_win_rate <= 35:
@@ -844,10 +861,12 @@ def build_comprehensive_decision(
             is_buy_point_now = True
             timing_headline = "✅ 具备分时回踩低吸试错条件"
             timing_analysis = (
-                f"综合评分 {total_score} 分（合格偏强），未见严重破位与主力出货信号。建议不要市价急躁追高，挂单在分时均线与箱体支撑交汇区间轻仓试错。"
+                f"综合评分 {total_score} 分（合格偏强），未见严重破位与主力出货信号。"
+                + ("公告暂未核验，挂单前请人工排查近期公告。" if notice_unchecked else "")
+                + "建议不要市价急躁追高，挂单在分时均线与箱体支撑交汇区间轻仓试错。"
             )
-            risk_rating = "中等风险"
-            risk_color = "green"
+            risk_rating = "中等风险（公告未核验）" if notice_unchecked else "中等风险"
+            risk_color = "yellow" if notice_unchecked else "green"
             suggested_position = "20% ~ 30% (轻仓低吸试错)"
     else:
         can_buy_level = "WAIT" if total_score >= 45 else "NO_BUY"
@@ -1075,6 +1094,8 @@ def build_wechat_summary(diag: dict) -> str:
         lines.append("  ⚠️ 近期利空预警:")
         for rf in diag["redFlags"][:2]:
             lines.append(f"   · [{rf['date']}] {rf['title'][:26]}")
+    elif diag.get("noticeUnchecked") or diag.get("riskLevel") == "未核验":
+        lines.append("  ⚠️ 公告数据源受限或超时，近30天减持/立案/退市风险未核验，实盘前请人工核对。")
     elif diag.get("riskLevel") == "安全":
         lines.append("  🟢 近30天无重大立案、减持违规或退市风险。")
 
@@ -1167,15 +1188,15 @@ async def get_stock_diagnosis(
         ind_url = f"https://push2.eastmoney.com/api/qt/stock/get?secid={em_secid}&fields=f57,f58,f127,f128"
 
         reqs = [
-            client.get(q_url),
-            client.get(ann_url),
-            client.get(concept_url, headers={"Referer": "https://data.eastmoney.com/"}),
-            client.get(survey_url, headers={"Referer": "https://emweb.securities.eastmoney.com/"}),
-            client.get(hot_bk_url, headers={"Referer": "https://quote.eastmoney.com/"}),
+            client.get(q_url, timeout=4.0),
+            em_safe_get(client, ann_url, headers={"Referer": "https://data.eastmoney.com/"}, timeout=2.2),
+            em_safe_get(client, concept_url, headers={"Referer": "https://data.eastmoney.com/"}, timeout=2.2),
+            em_safe_get(client, survey_url, headers={"Referer": "https://emweb.securities.eastmoney.com/"}, timeout=2.2),
+            em_safe_get(client, hot_bk_url, headers={"Referer": "https://quote.eastmoney.com/"}, timeout=2.2),
             _fetch_diag_kline_days(client, tcode, em_secid, 210),
-            client.get(min_url),
+            client.get(min_url, timeout=4.0),
             get_limitup_pool(http_client=client),
-            client.get(ind_url, headers={"Referer": "https://quote.eastmoney.com/"}),
+            em_safe_get(client, ind_url, headers={"Referer": "https://quote.eastmoney.com/"}, timeout=2.2),
         ]
 
         resps = await asyncio.gather(*reqs, return_exceptions=True)
@@ -1212,7 +1233,7 @@ async def get_stock_diagnosis(
         "vr": 1.0,
         "amtWan": 0.0,
     }
-    if not isinstance(q_resp, Exception) and q_resp.status_code == 200:
+    if q_resp is not None and not isinstance(q_resp, Exception) and q_resp.status_code == 200:
         parts = q_resp.text.split("~")
         if len(parts) > 45:
             outer_v = _sf(parts[7])
@@ -1246,46 +1267,52 @@ async def get_stock_diagnosis(
     red_flags = []
     yellow_alerts = []
     green_catalysts = []
-    if not isinstance(ann_resp, Exception) and ann_resp.status_code == 200:
+    ann_checked = False
+    if ann_resp is not None and not isinstance(ann_resp, Exception) and ann_resp.status_code == 200:
         try:
             ann_json = ann_resp.json()
-            raw_list = (ann_json.get("data") or {}).get("list", [])
-            today_dt = cn_today()
-            for item in raw_list:
-                title = item.get("title", "")
-                n_date_str = item.get("notice_date", "")[:10]
-                is_recent_30d = False
-                try:
-                    n_dt = datetime.date.fromisoformat(n_date_str)
-                    is_recent_30d = (today_dt - n_dt).days <= 35
-                except Exception:
-                    is_recent_30d = False
+            if isinstance(ann_json, dict) and isinstance(ann_json.get("data"), dict):
+                raw_list = ann_json["data"].get("list")
+                if raw_list is None:
+                    raw_list = []
+                if isinstance(raw_list, list):
+                    ann_checked = True
+                    today_dt = cn_today()
+                    for item in raw_list:
+                        title = item.get("title", "")
+                        n_date_str = item.get("notice_date", "")[:10]
+                        is_recent_30d = False
+                        try:
+                            n_dt = datetime.date.fromisoformat(n_date_str)
+                            is_recent_30d = (today_dt - n_dt).days <= 35
+                        except Exception:
+                            is_recent_30d = False
 
-                level, tag = classify_announcement(title)
-                entry = {
-                    "date": n_date_str,
-                    "title": title,
-                    "level": level,
-                    "tag": tag,
-                    "isRecent": is_recent_30d,
-                    "art_code": item.get("art_code", ""),
-                }
-                announcements.append(entry)
-                if is_recent_30d:
-                    if level == "red":
-                        red_flags.append(entry)
-                    elif level == "yellow":
-                        yellow_alerts.append(entry)
-                    elif level == "green":
-                        green_catalysts.append(entry)
+                        level, tag = classify_announcement(title)
+                        entry = {
+                            "date": n_date_str,
+                            "title": title,
+                            "level": level,
+                            "tag": tag,
+                            "isRecent": is_recent_30d,
+                            "art_code": item.get("art_code", ""),
+                        }
+                        announcements.append(entry)
+                        if is_recent_30d:
+                            if level == "red":
+                                red_flags.append(entry)
+                            elif level == "yellow":
+                                yellow_alerts.append(entry)
+                            elif level == "green":
+                                green_catalysts.append(entry)
         except Exception:
-            pass
+            ann_checked = False
 
     # 3. 概念与板块
     concept_resp = resps[2]
     all_concepts = []
     precise_concepts = []
-    if not isinstance(concept_resp, Exception) and concept_resp.status_code == 200:
+    if concept_resp is not None and not isinstance(concept_resp, Exception) and concept_resp.status_code == 200:
         try:
             c_json = concept_resp.json()
             c_items = (c_json.get("result") or {}).get("data", []) or []
@@ -1317,7 +1344,7 @@ async def get_stock_diagnosis(
         "summary": "暂无资料",
         "businessScope": "—",
     }
-    if not isinstance(survey_resp, Exception) and survey_resp.status_code == 200:
+    if survey_resp is not None and not isinstance(survey_resp, Exception) and survey_resp.status_code == 200:
         try:
             s_json = survey_resp.json()
             jb = s_json.get("jbzl") or {}
@@ -1346,7 +1373,7 @@ async def get_stock_diagnosis(
     matched_hot_themes = []
     sector_ecology = {}
 
-    if not isinstance(hot_resp, Exception) and hot_resp.status_code == 200:
+    if hot_resp is not None and not isinstance(hot_resp, Exception) and hot_resp.status_code == 200:
         try:
             h_json = hot_resp.json()
             diff = (h_json.get("data") or {}).get("diff", []) or []
@@ -1711,7 +1738,7 @@ async def get_stock_diagnosis(
     cal_snapshot = get_market_calendar_snapshot()
     min_resp = resps[6]
     intraday_data = {}
-    if not isinstance(min_resp, Exception) and min_resp.status_code == 200:
+    if min_resp is not None and not isinstance(min_resp, Exception) and min_resp.status_code == 200:
         try:
             m_json = min_resp.json()
             min_node = m_json.get("data", {}).get(tcode, {}).get("data", {}) or {}
@@ -1794,14 +1821,19 @@ async def get_stock_diagnosis(
             pass
 
     # 8. 综合评级与【做T自救新版处方】
-    risk_level = "安全"
-    risk_color = "green"
+    notice_unchecked = not ann_checked
     if red_flags:
         risk_level = "高危利空警示"
         risk_color = "red"
     elif yellow_alerts:
         risk_level = "存在需关注事项"
         risk_color = "yellow"
+    elif notice_unchecked:
+        risk_level = "未核验"
+        risk_color = "yellow"
+    else:
+        risk_level = "安全"
+        risk_color = "green"
 
     theme_status = "一般题材 / 未在今日风口"
     if matched_hot_themes:
@@ -1924,6 +1956,7 @@ async def get_stock_diagnosis(
         risk_level=risk_level,
         red_flags=red_flags,
         yellow_alerts=yellow_alerts,
+        notice_unchecked=notice_unchecked,
     )
 
     decision_data = build_comprehensive_decision(
@@ -1943,6 +1976,7 @@ async def get_stock_diagnosis(
         kline_patterns=kline_patterns,
         trade_calendar=cal_snapshot,
         five_step_review=five_step_system,
+        notice_unchecked=notice_unchecked,
     )
 
     tp_final = decision_data.get("tradePlan") or {}
@@ -1984,6 +2018,7 @@ async def get_stock_diagnosis(
         "decision": decision_data,
         "riskLevel": risk_level,
         "riskColor": risk_color,
+        "noticeUnchecked": notice_unchecked,
         "themeStatus": theme_status,
         "prescriptions": prescriptions,
     }
@@ -1991,7 +2026,7 @@ async def get_stock_diagnosis(
     # 微信复制文本
     diag_result["wechatSummary"] = build_wechat_summary(diag_result)
 
-    # 写入带容量上限缓存
-    await _DIAGNOSIS_CACHE.set(code, diag_result, ttl=CACHE_TTL_SECONDS)
+    # 写入带容量上限缓存（未核验结果仅做 5s 短暂防抖，恢复后立即重验）
+    await _DIAGNOSIS_CACHE.set(code, diag_result, ttl=5.0 if notice_unchecked else CACHE_TTL_SECONDS)
 
     return diag_result
