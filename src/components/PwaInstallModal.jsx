@@ -139,7 +139,7 @@ export function PwaInstallBanner({ visible, canNativePrompt, onInstall, onDismis
   return (
     <div className="pwa-install-banner">
       <div className="pib-left" onClick={onInstall} role="button" tabIndex={0}>
-        <img src="/apple-touch-icon.png" alt="T-Stock" className="pib-icon" />
+        <img src="/favicon.svg" alt="T-Stock" className="pib-icon" />
         <div className="pib-txt">
           <b>添加到主屏幕 · 全屏盯盘</b>
           <span>隐藏浏览器地址栏，点图标 0 秒直达今日作战台</span>
@@ -189,7 +189,7 @@ export default function PwaInstallModal({
         <div className="modal-bd" style={{ fontSize: '13px', lineHeight: 1.65 }}>
           {/* 图标与收益亮点 */}
           <div className="pwa-hero-card">
-            <img src="/apple-touch-icon.png" alt="智策战情室" className="pwa-hero-icon" />
+            <img src="/favicon.svg" alt="智策战情室" className="pwa-hero-icon" />
             <div>
               <div style={{ fontWeight: 800, fontSize: '15px', color: 'var(--text)' }}>
                 智策战情室 · 独立全屏终端
