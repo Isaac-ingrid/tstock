@@ -616,6 +616,126 @@ export default function PositionRiskBar({
                 </button>
               </label>
             </div>
+
+            <div className="pr-sec-title" style={{ marginTop: '10px' }}>
+              <span>🎯 双引擎实战阈值（起爆潜伏 · 尾盘隔夜 · 能力圈账单，默认已按实战预调）</span>
+            </div>
+            <div className="pr-rule-grid">
+              <label>
+                <span>⚡ 尾盘预留弹药(%)</span>
+                <DirectMoneyInput
+                  value={posRules.tailReservePct ?? DEFAULT_POS_RULES.tailReservePct}
+                  onCommit={(v) => updateField('tailReservePct', v)}
+                  min={0}
+                  max={40}
+                  allowZero={true}
+                  formatThousand={false}
+                  prefix=""
+                  suffix="%"
+                  size="rule"
+                  ariaLabel="尾盘预留弹药比例"
+                />
+              </label>
+              <label>
+                <span>⏰ 起爆潜伏时限(日)</span>
+                <DirectMoneyInput
+                  value={posRules.ignitionMaxHoldDays ?? DEFAULT_POS_RULES.ignitionMaxHoldDays}
+                  onCommit={(v) => updateField('ignitionMaxHoldDays', Math.round(v))}
+                  min={2}
+                  max={15}
+                  allowZero={false}
+                  formatThousand={false}
+                  prefix=""
+                  suffix="日"
+                  size="rule"
+                  ariaLabel="起爆潜伏最大持有交易日"
+                />
+              </label>
+              <label>
+                <span>🚀 潜伏起爆达标(%)</span>
+                <DirectMoneyInput
+                  value={posRules.ignitionTimeStopGainPct ?? DEFAULT_POS_RULES.ignitionTimeStopGainPct}
+                  onCommit={(v) => updateField('ignitionTimeStopGainPct', v)}
+                  min={0}
+                  max={15}
+                  allowZero={true}
+                  formatThousand={false}
+                  prefix=""
+                  suffix="%"
+                  size="rule"
+                  ariaLabel="起爆时间止损浮盈豁免线"
+                />
+              </label>
+              <label>
+                <span>🔔 隔夜兑现截止</span>
+                <select
+                  aria-label="尾盘隔夜次日兑现截止时间"
+                  value={posRules.tailExitCutoffMins ?? DEFAULT_POS_RULES.tailExitCutoffMins}
+                  onChange={(e) => updateField('tailExitCutoffMins', Number(e.target.value))}
+                  style={{
+                    height: 29,
+                    padding: '0 8px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--line2)',
+                    background: 'var(--card)',
+                    color: 'var(--text)',
+                    fontSize: '12px',
+                    fontFamily: 'var(--font-mono)',
+                    fontWeight: 700,
+                  }}
+                >
+                  <option value={585}>09:45</option>
+                  <option value={600}>10:00</option>
+                  <option value={615}>10:15</option>
+                  <option value={630}>10:30 (默认)</option>
+                  <option value={660}>11:00</option>
+                  <option value={690}>11:30 午盘</option>
+                  <option value={870}>14:30 尾盘前</option>
+                </select>
+              </label>
+              <label>
+                <span>📊 账单缩量窗口(笔)</span>
+                <DirectMoneyInput
+                  value={posRules.scorecardFreezeWindow ?? DEFAULT_POS_RULES.scorecardFreezeWindow}
+                  onCommit={(v) => updateField('scorecardFreezeWindow', Math.round(v))}
+                  min={3}
+                  max={15}
+                  allowZero={false}
+                  formatThousand={false}
+                  prefix=""
+                  suffix="笔"
+                  size="rule"
+                  ariaLabel="能力圈账单缩量预警窗口笔数"
+                />
+              </label>
+              <label>
+                <span>❄️ 缩量期望红线(R)</span>
+                <select
+                  aria-label="能力圈账单缩量预警均值R红线"
+                  value={posRules.scorecardFreezeAvgR ?? DEFAULT_POS_RULES.scorecardFreezeAvgR}
+                  onChange={(e) => updateField('scorecardFreezeAvgR', Number(e.target.value))}
+                  style={{
+                    height: 29,
+                    padding: '0 8px',
+                    borderRadius: '6px',
+                    border: '1px solid var(--line2)',
+                    background: 'var(--card)',
+                    color: 'var(--text)',
+                    fontSize: '12px',
+                    fontFamily: 'var(--font-mono)',
+                    fontWeight: 700,
+                  }}
+                >
+                  <option value={0}>0.0R (严格)</option>
+                  <option value={-0.1}>-0.1R</option>
+                  <option value={-0.2}>-0.2R (默认)</option>
+                  <option value={-0.3}>-0.3R</option>
+                  <option value={-0.5}>-0.5R</option>
+                  <option value={-0.8}>-0.8R</option>
+                  <option value={-1}>-1.0R</option>
+                </select>
+              </label>
+            </div>
             {valve && (
               <div className="pr-rule-tip">
                 当前情绪总阀为 <b>{sentiment?.valveLabel || '🟢 绿灯'}</b>，动态总仓红线锁定 <b>{capPct}%</b>

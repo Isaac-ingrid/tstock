@@ -27,7 +27,7 @@ async function loadFrontendModules() {
     fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
     fs.mkdirSync(path.join(tmpDir, 'services'), { recursive: true });
     fs.mkdirSync(path.join(tmpDir, 'data'), { recursive: true });
-    for (const fname of ['calendar.js', 'utils.js', 'risk.js', 'ledger.js', 'eod.js']) {
+    for (const fname of ['calendar.js', 'utils.js', 'risk.js', 'positionSizing.js', 'tradingLifecycle.js', 'tradingSystem.js', 'ledger.js', 'eod.js']) {
       fs.copyFileSync(path.join(svcDir, fname), path.join(tmpDir, 'services', fname));
     }
     fs.writeFileSync(

@@ -46,6 +46,7 @@ export default function TradePage({
   onCopySinglePlan,
   onJumpDiagnosis,
   onJumpIgnition,
+  onJumpTail,
   onSentimentChange = null,
   fastRefresh = true,
   onToggleFastRefresh,
@@ -126,6 +127,7 @@ export default function TradePage({
         onCopySinglePlan={onCopySinglePlan}
         onJumpDiagnosis={onJumpDiagnosis}
         onJumpIgnition={onJumpIgnition}
+        onJumpTail={onJumpTail}
         fastRefresh={fastRefresh}
         onToggleFastRefresh={onToggleFastRefresh}
       />

@@ -1649,7 +1649,7 @@ export default function App() {
   };
 
   const handleRemoveStock = (indexOrCode, options = {}) => {
-    const { skipConfirm = false } = options || {};
+    const { skipConfirm = false, silentToast = false } = options || {};
     const curList = poolRef.current || pool || [];
     const idx =
       typeof indexOrCode === 'number'
@@ -1657,14 +1657,15 @@ export default function App() {
         : curList.findIndex(st => String(st.code || '').padStart(6, '0') === String(indexOrCode || '').padStart(6, '0'));
     const s = idx >= 0 ? curList[idx] : null;
     if (!s) return;
-    if (skipConfirm || window.confirm(`确定要将 ${s.name} (${s.code}) 从自选池移除吗？`)) {
+    const holdWarning = +s.shares > 0 ? `（当前仍有 ${s.shares} 股实盘持仓记录）` : '';
+    if (skipConfirm || window.confirm(`确定要将 ${s.name} (${s.code}) 从自选池移除吗？${holdWarning}`)) {
       const code6 = String(s.code || '').padStart(6, '0');
       setPool(prev => {
         const next = prev.filter(item => String(item.code || '').padStart(6, '0') !== code6);
         poolRef.current = next;
         return next;
       });
-      if (!skipConfirm) toast('标的已从自选池移除', 'info');
+      if (!silentToast) toast(`✓ 已将 ${s.name || code6} (${code6}) 移出自选池`, 'info');
     }
   };
 
@@ -1714,6 +1715,8 @@ export default function App() {
               return {
                 ...st,
                 ...(nextStopPx > 0 ? { stopPrice: nextStopPx } : {}),
+                ...(meta?.targetPrice > 0 ? { tp1: Number((+meta.targetPrice).toFixed(2)) } : {}),
+                ...(meta?.targetPrice2 > 0 ? { tp2: Number((+meta.targetPrice2).toFixed(2)) } : {}),
                 ...(meta?.strategyTag ? { strategyTag: meta.strategyTag } : {}),
                 ...(meta?.strategy ? { planStrategy: meta.strategy } : {}),
                 ignitionMeta: { ...(st.ignitionMeta || {}), ...(meta || {}) },
@@ -1753,11 +1756,13 @@ export default function App() {
         cost: 0,
         cap: 0,
         ...(nextStopPx > 0 ? { stopPrice: nextStopPx } : {}),
+        ...(meta?.targetPrice > 0 ? { tp1: Number((+meta.targetPrice).toFixed(2)) } : {}),
+        ...(meta?.targetPrice2 > 0 ? { tp2: Number((+meta.targetPrice2).toFixed(2)) } : {}),
         tier: meta?.tier || 'short',
         p: 'day',
         ...(meta?.strategyTag ? { strategyTag: meta.strategyTag } : {}),
         ...(meta?.strategy ? { planStrategy: meta.strategy } : {}),
-        ...(meta && (meta.strategy === 'ignition' || meta.refPrice || meta.stopPrice) ? { ignitionMeta: meta } : {}),
+        ...(meta && (meta.strategy === 'ignition' || meta.strategy === 'bottom' || meta.refPrice || meta.stopPrice) ? { ignitionMeta: meta } : {}),
       };
 
       const optimisticNext = [...curList, newStock];
@@ -1794,6 +1799,10 @@ export default function App() {
                 cost: st.cost ?? working.cost,
                 cap: st.cap ?? working.cap,
                 stopPrice: st.stopPrice || working.stopPrice || 0,
+                tp1: st.tp1 || working.tp1 || 0,
+                tp2: st.tp2 || working.tp2 || 0,
+                entryDate: st.entryDate || working.entryDate || '',
+                initialCost: st.initialCost || working.initialCost || 0,
                 tier: st.tier || working.tier,
                 poolTag: st.poolTag || working.poolTag,
                 strategyTag: st.strategyTag || working.strategyTag,
@@ -1875,6 +1884,7 @@ export default function App() {
     stock,
     qty,
     buy,
+    stopPriceOverride = 0,
     isCalibration = false,
     newCostOverride,
     newSharesOverride,
@@ -1883,13 +1893,22 @@ export default function App() {
   }) => {
     if (!stock) return false;
 
+    const code6 = String(stock.code || '').padStart(6, '0');
+    const liveStock = (poolRef.current || []).find((s) => String(s.code || '').padStart(6, '0') === code6) || stock;
+
     if (isCalibration) {
       const sVal = parseInt(newSharesOverride, 10);
       const cVal = parseFloat(newCostOverride);
       const newShares = isNaN(sVal) || sVal < 0 ? 0 : sVal;
       const newCost = isNaN(cVal) || cVal < 0 ? 0 : Math.round(cVal * 100) / 100;
-      handleUpdateStock({ ...stock, shares: newShares, cost: newCost });
-      toastOk(`✅ 已成功校准【${stock.name}】底仓：${newShares} 股，成本均价 ¥${f2(newCost)}（底仓校准不扣减可用现金）`);
+      const prevShares = +liveStock.shares || 0;
+      const lifecyclePatch = newShares === 0
+        ? { entryDate: '', initialCost: 0, unclosedTQty: 0 }
+        : prevShares === 0
+          ? { entryDate: liveStock.entryDate || todayStr(), initialCost: newCost }
+          : {};
+      handleUpdateStock({ ...liveStock, shares: newShares, cost: newCost, ...lifecyclePatch });
+      toastOk(`✅ 已成功校准【${liveStock.name}】底仓：${newShares} 股，成本均价 ¥${f2(newCost)}（底仓校准不扣减可用现金）`);
       return true;
     }
 
@@ -1898,8 +1917,8 @@ export default function App() {
       return false;
     }
 
-    const oldShares = stock.shares || 0;
-    const oldCost = stock.cost || 0;
+    const oldShares = liveStock.shares || 0;
+    const oldCost = liveStock.cost || 0;
     const buyQty = Math.max(0, parseInt(qty, 10) || 0);
     const buyPx = Math.max(0, parseFloat(buy) || 0);
 
@@ -1921,15 +1940,18 @@ export default function App() {
     }
 
     let calcStop = 0;
-    try { calcStop = calc(stock)?.stop || 0; } catch (_) {}
+    try { calcStop = calc(liveStock)?.slA || 0; } catch (_) {}
+    const lockedStopPx = Math.round(
+      (+(stopPriceOverride || liveStock.stopPrice || liveStock.manual?.stop || liveStock.ignitionMeta?.stopPrice || calcStop || 0)) * 100
+    ) / 100;
     const discGuard = evaluatePreTradeDisciplineGuard({
-      stock,
+      stock: liveStock,
       buyAmt,
       totalAssets,
       currentMktVal: marketValue,
       allowedCapPct: appAllowedCapPct,
       posRules,
-      stopPrice: calcStop,
+      stopPrice: lockedStopPx,
     });
     if (!overrideConfirmed && discGuard.needsConfirm) {
       if (!window.confirm(discGuard.confirmText)) {
@@ -1947,8 +1969,8 @@ export default function App() {
     const dirName = isInitial ? '买入建仓' : '买入加仓';
 
     const audit = auditTradeExecution({
-      stock,
-      code: stock.code,
+      stock: liveStock,
+      code: liveStock.code,
       dir: dirName,
       buy: buyPx,
       sell: 0,
@@ -1970,12 +1992,13 @@ export default function App() {
         ? ` [🏮节前超限: 买后仓位 ${audit.postBuyPosPct}% > 上限 ${audit.holidayCapPct}%]`
         : '';
 
+    const frozenOneR = Math.round(Math.max(100, (Number(totalAssets) || 100000) * ((posRules?.riskPerTradePct || 1.5) / 100)) * 100) / 100;
     const newLog = {
       id: Date.now(),
       date: todayStr(),
       time: nowTimeHHMM(),
-      code: String(stock.code || '').padStart(6, '0'),
-      stock: `${stock.name} (${stock.code})`,
+      code: code6,
+      stock: `${liveStock.name} (${liveStock.code})`,
       track: audit.track,
       dir: dirName,
       buy: buyPx,
@@ -1984,6 +2007,7 @@ export default function App() {
       gross: 0,
       fee,
       net: -fee,
+      oneRAmount: frozenOneR,
       plan: audit.plan,
       basis: audit.basis,
       mistakeTags: audit.mistakeTags,
@@ -2001,23 +2025,51 @@ export default function App() {
     };
 
     setTradeLogs(prev => [newLog, ...prev]);
-    handleUpdateStock({ ...stock, shares: newShares, cost: newCost });
+    const prevInitBase = +(liveStock.initialCost || oldCost || 0);
+    const nextInitialCost = isInitial
+      ? newCost
+      : Math.round(((oldShares * prevInitBase + buyAmt + fee) / newShares) * 100) / 100;
+    handleUpdateStock({
+      ...liveStock,
+      shares: newShares,
+      cost: newCost,
+      entryDate: isInitial ? todayStr() : (liveStock.entryDate || todayStr()),
+      initialCost: nextInitialCost,
+      ...(lockedStopPx > 0 ? { stopPrice: lockedStopPx } : {}),
+    });
 
     if (isInitial) {
-      toastOk(`🎯 【${stock.name}】建仓成功！买入 ${buyQty} 股，扣减现金 ¥${money(totalOutflow)}`);
+      toastOk(`🎯 【${liveStock.name}】建仓成功！买入 ${buyQty} 股，扣减现金 ¥${money(totalOutflow)}`);
     } else {
-      toastOk(`🚀 【${stock.name}】加仓成功！总持仓 ${newShares} 股，最新均价 ¥${f2(newCost)}`);
+      toastOk(`🚀 【${liveStock.name}】加仓成功！总持仓 ${newShares} 股，最新均价 ¥${f2(newCost)}`);
     }
     return true;
   };
 
   /* 快捷记T提交 */
-  const handleConfirmQuickT = ({ stock, dir, action, buy, sell, qty, remainingShares, overrideTags = [] }) => {
+  const handleConfirmQuickT = ({ stock, dir, action, buy, sell, qty, remainingShares, stopPriceOverride = 0, overrideTags = [] }) => {
     const isDirectSell = action === 'sell' || dir === '直接卖出' || dir === '清仓卖出';
     const isDirectBuy = action === 'buy' || dir === '直接买入' || dir === '买入建仓' || dir === '买入加仓';
+    const qNum = Math.max(0, parseInt(qty, 10) || 0);
+    const buyPx = Math.max(0, Number(buy) || 0);
+    const sellPx = Math.max(0, Number(sell) || 0);
+
+    if (stock?.isTailActive && !stock?.inPool && !isDirectSell) {
+      toastErr('🚫 尾盘隔夜快刀独立仓仅支持直接卖出兑现，禁止正T/倒T/加仓串味');
+      return;
+    }
+
+    if (isDirectSell && stock?.isTailActive && stock?.tailActiveId) {
+      const hitAct = (tailActives || []).find(t => t && t.id === stock.tailActiveId);
+      if (hitAct) {
+        handleExecTailExit(hitAct, sellPx, qNum);
+        setQuickTModal({ open: false, stock: null });
+        return;
+      }
+    }
 
     if (isDirectBuy) {
-      const ok = handleBuyStock({ stock, qty, buy, overrideConfirmed: true, extraMistakeTags: overrideTags });
+      const ok = handleBuyStock({ stock, qty, buy, stopPriceOverride, overrideConfirmed: true, extraMistakeTags: overrideTags });
       if (ok !== false) {
         setQuickTModal({ open: false, stock: null });
       }
@@ -2029,13 +2081,12 @@ export default function App() {
       return;
     }
 
-    const qNum = Math.max(0, parseInt(qty, 10) || 0);
-    const buyPx = Math.max(0, Number(buy) || 0);
-    const sellPx = Math.max(0, Number(sell) || 0);
-    const todayTCheck = getTodayTStatus(stock, tradeLogs);
+    const code6 = String(stock.code || '').padStart(6, '0');
+    const liveStock = (poolRef.current || []).find((s) => String(s.code || '').padStart(6, '0') === code6) || stock;
+    const todayTCheck = getTodayTStatus(liveStock, tradeLogs);
 
     if (isDirectSell) {
-      if ((stock.shares || 0) > 0 && (todayTCheck.sellableShares <= 0 || qNum > todayTCheck.sellableShares)) {
+      if ((liveStock.shares || 0) > 0 && (todayTCheck.sellableShares <= 0 || qNum > todayTCheck.sellableShares)) {
         toastErr(`❌ 受 A 股 T+1 交易制度硬约束，今日可用可卖底仓仅 ${todayTCheck.sellableShares} 股`);
         return;
       }
@@ -2056,31 +2107,33 @@ export default function App() {
     const finalFee = isDirectSell ? sellFee : roundFee;
     const gross = Math.round(((sellPx - buyPx) * qNum) * 100) / 100;
     const finalNet = Math.round((gross - finalFee) * 100) / 100;
-    const updatedCostT = !isDirectSell && (stock.shares || 0) > 0
-      ? Math.round((((stock.cost * stock.shares) - finalNet) / stock.shares) * 100) / 100
+    const updatedCostT = !isDirectSell && (liveStock.shares || 0) > 0
+      ? Math.round((((liveStock.cost * liveStock.shares) - finalNet) / liveStock.shares) * 100) / 100
       : 0;
 
     const audit = auditTradeExecution({
-      stock,
-      code: stock.code,
+      stock: liveStock,
+      code: liveStock.code,
       dir,
       buy: buyPx,
       sell: sellPx,
       qty: qNum,
       net: finalNet,
       plan: '自动判定',
+      extraMistakeTags: overrideTags,
       prevLogs: tradeLogs,
       wbLatest,
       poolList: pool,
       totalAssets,
     });
 
+    const frozenOneR = Math.round(Math.max(100, (Number(totalAssets) || 100000) * ((posRules?.riskPerTradePct || 1.5) / 100)) * 100) / 100;
     const newLog = {
       id: Date.now(),
       date: todayStr(),
       time: nowTimeHHMM(),
-      code: String(stock.code || '').padStart(6, '0'),
-      stock: `${stock.name} (${stock.code})`,
+      code: code6,
+      stock: `${liveStock.name} (${liveStock.code})`,
       track: audit.track,
       dir,
       buy: buyPx,
@@ -2089,6 +2142,7 @@ export default function App() {
       gross,
       fee: finalFee,
       net: finalNet,
+      oneRAmount: frozenOneR,
       plan: audit.plan,
       basis: audit.basis,
       mistakeTags: audit.mistakeTags,
@@ -2108,14 +2162,19 @@ export default function App() {
       const proceeds = Math.round((sellPx * qNum - sellFee) * 100) / 100;
       setAvailableCash(prev => Math.round((prev + proceeds) * 100) / 100);
 
-      const rem = remainingShares !== undefined ? remainingShares : Math.max(0, (stock.shares || 0) - qNum);
-      const updatedCost = rem === 0 ? 0 : stock.cost;
-      handleUpdateStock({ ...stock, shares: rem, cost: updatedCost });
+      const rem = remainingShares !== undefined ? remainingShares : Math.max(0, (liveStock.shares || 0) - qNum);
+      const updatedCost = rem === 0 ? 0 : liveStock.cost;
+      handleUpdateStock({
+        ...liveStock,
+        shares: rem,
+        cost: updatedCost,
+        ...(rem === 0 ? { entryDate: '', initialCost: 0, unclosedTQty: 0 } : {}),
+      });
       toastOk(`✓ 卖出成功：回笼现金 ¥${money(proceeds)}，净盈亏 ${finalNet >= 0 ? '+' : ''}¥${finalNet.toFixed(2)}，剩余 ${rem} 股`);
     } else {
       setAvailableCash(prev => Math.max(0, Math.round((prev + finalNet) * 100) / 100));
-      if (stock.shares > 0 && updatedCostT > 0) {
-        handleUpdateStock({ ...stock, cost: updatedCostT });
+      if (liveStock.shares > 0 && updatedCostT > 0) {
+        handleUpdateStock({ ...liveStock, cost: updatedCostT });
       }
       toastOk(`✓ 做T记录已入账（纪律 ${audit.disciplineScore}分）！净套利 ${finalNet >= 0 ? '+' : ''}¥${finalNet.toFixed(2)} 已计入可用现金`);
     }
@@ -2208,6 +2267,7 @@ export default function App() {
         ? ` [🏮节前超限: 买后仓位 ${audit.postBuyPosPct}% > 上限 ${audit.holidayCapPct}%]`
         : '';
 
+    const tailFrozenOneR = Math.round(Math.max(100, (Number(totalAssets) || 100000) * ((posRules?.riskPerTradePct || 1.5) / 100)) * 100) / 100;
     const newLog = {
       id: Date.now(),
       date: todayStr(),
@@ -2222,6 +2282,7 @@ export default function App() {
       gross: 0,
       fee: buyFee,
       net: -buyFee,
+      oneRAmount: tailFrozenOneR,
       plan: audit.plan,
       basis: audit.plan === '计划外' && audit.mistakeTags?.includes('pre_holiday_overcap') ? '节前尾盘博弈' : '尾盘SOP信号',
       mistakeTags: audit.mistakeTags,
@@ -2240,19 +2301,37 @@ export default function App() {
     toastOk(`🚀 【${cand.name}】尾盘建仓 ${qty} 股（扣减现金 ¥${money(totalOutflow)}），次日 09:30~10:00 冲高兑现`);
   };
 
-  /* 尾盘平仓出局 */
-  const handleExecTailExit = (act, sellPx) => {
+  /* 尾盘平仓出局（支持全部清仓与部分分批减仓） */
+  const handleExecTailExit = (act, sellPx, sellQty = null) => {
     const px = Math.max(0, +sellPx || +act.price || +act.cost || 0);
-    const sh = Math.max(0, +act.shares || 0);
+    const totalSh = Math.max(0, parseInt(act.shares, 10) || 0);
+    if (totalSh <= 0) return;
+    const reqSh = sellQty !== null && sellQty !== undefined && Number(sellQty) > 0
+      ? parseInt(sellQty, 10)
+      : totalSh;
+    const sh = Math.min(totalSh, Math.max(1, reqSh));
+    const remSh = Math.max(0, totalSh - sh);
     const sellFee = calculateAShareFees({ side: 'sell', sellAmt: px * sh }).sellFee;
-    const buyFee = act.buyFee != null ? +act.buyFee : calculateAShareFees({ side: 'buy', buyAmt: (+act.cost || 0) * sh }).buyFee;
+    const fullBuyFee = act.buyFee != null
+      ? +act.buyFee
+      : calculateAShareFees({ side: 'buy', buyAmt: (+act.cost || 0) * totalSh }).buyFee;
+    const buyFee = remSh === 0
+      ? fullBuyFee
+      : Math.round((fullBuyFee * (sh / totalSh)) * 100) / 100;
+    const remBuyFee = Math.max(0, Math.round((fullBuyFee - buyFee) * 100) / 100);
     const proceeds = Math.round((px * sh - sellFee) * 100) / 100;
     const pnl = Math.round(((px - act.cost) * sh) * 100) / 100;
     const totalFee = Math.round((buyFee + sellFee) * 100) / 100;
     const net = Math.round((pnl - totalFee) * 100) / 100;
 
     setAvailableCash(prev => Math.round((prev + proceeds) * 100) / 100);
-    setTailActives(prev => prev.filter(x => x.id !== act.id));
+    if (remSh > 0) {
+      setTailActives(prev =>
+        prev.map(x => (x.id === act.id ? { ...x, shares: remSh, buyFee: remBuyFee } : x))
+      );
+    } else {
+      setTailActives(prev => prev.filter(x => x.id !== act.id));
+    }
 
     const code6 = String(act.code || '').padStart(6, '0');
     const audit = auditTradeExecution({
@@ -2271,6 +2350,7 @@ export default function App() {
       totalAssets,
     });
 
+    const tailExitOneR = Math.round(Math.max(100, (Number(totalAssets) || 100000) * ((posRules?.riskPerTradePct || 1.5) / 100)) * 100) / 100;
     const newLog = {
       id: Date.now(),
       date: todayStr(),
@@ -2285,6 +2365,7 @@ export default function App() {
       gross: pnl,
       fee: totalFee,
       net,
+      oneRAmount: tailExitOneR,
       plan: audit.plan,
       basis: '尾盘次日交割',
       mistakeTags: audit.mistakeTags,
@@ -2293,11 +2374,17 @@ export default function App() {
       buyDevPct: audit.buyDevPct,
       sellDevPct: audit.sellDevPct,
       disciplineScore: audit.disciplineScore,
-      note: `隔夜黑马平仓回笼 ¥${money(proceeds)}，闭环净收益 ${net >= 0 ? '+' : ''}¥${net.toFixed(2)}`
+      note: remSh > 0
+        ? `隔夜黑马分批兑现 ${sh} 股（剩余 ${remSh} 股），回笼 ¥${money(proceeds)}，本批净收益 ${net >= 0 ? '+' : ''}¥${net.toFixed(2)}`
+        : `隔夜黑马平仓回笼 ¥${money(proceeds)}，闭环净收益 ${net >= 0 ? '+' : ''}¥${net.toFixed(2)}`
     };
 
     setTradeLogs(prev => [newLog, ...prev]);
-    toastOk(`✓ 【${act.name}】平仓回笼现金 ¥${money(proceeds)}，隔夜净收益 ${net >= 0 ? '+' : ''}¥${net.toFixed(2)}`);
+    toastOk(
+      remSh > 0
+        ? `✓ 【${act.name}】部分兑现 ${sh} 股（剩 ${remSh} 股），回笼 ¥${money(proceeds)}，净收益 ${net >= 0 ? '+' : ''}¥${net.toFixed(2)}`
+        : `✓ 【${act.name}】平仓回笼现金 ¥${money(proceeds)}，隔夜净收益 ${net >= 0 ? '+' : ''}¥${net.toFixed(2)}`
+    );
   };
 
   /* 券商持仓一键对齐底仓（支持新增入池、批量校准股数与成本、可选归零未上榜旧持仓与同步现金） */
@@ -2320,20 +2407,27 @@ export default function App() {
       seen.add(c6);
       const hit = itemByCode.get(c6);
       if (hit) {
-        if ((+s.shares || 0) !== hit.shares || Math.abs((+s.cost || 0) - hit.cost) >= 0.005) {
+        const prevSh = +s.shares || 0;
+        if (prevSh !== hit.shares || Math.abs((+s.cost || 0) - hit.cost) >= 0.005) {
           updatedCnt += 1;
         }
+        const lifecyclePatch = hit.shares === 0
+          ? { entryDate: '', initialCost: 0, unclosedTQty: 0 }
+          : prevSh === 0 && hit.shares > 0
+            ? { entryDate: s.entryDate || todayStr(), initialCost: hit.cost }
+            : {};
         return {
           ...s,
           name: hit.name && hit.name !== c6 ? hit.name : s.name,
           shares: hit.shares,
           cost: hit.cost,
           price: hit.price > 0 ? hit.price : s.price,
+          ...lifecyclePatch,
         };
       }
       if (zeroMissingHoldings && (+s.shares || 0) > 0) {
         zeroedCnt += 1;
-        return { ...s, shares: 0, cost: 0 };
+        return { ...s, shares: 0, cost: 0, entryDate: '', initialCost: 0, unclosedTQty: 0 };
       }
       return s;
     });
@@ -2359,6 +2453,8 @@ export default function App() {
         ma20: px,
         shares: it.shares,
         cost: it.cost,
+        entryDate: it.shares > 0 ? todayStr() : '',
+        initialCost: it.shares > 0 ? it.cost : 0,
         cap: 0,
         tier: 'long',
         poolTag: '稳健',
@@ -2707,9 +2803,9 @@ export default function App() {
             maxWidth: '1280px',
             padding: '8px 14px',
             borderRadius: '8px',
-            background: '#fef2f2',
-            border: '1px solid #ef4444',
-            color: '#991b1b',
+            background: 'var(--risk-bg)',
+            border: '1px solid var(--risk-b)',
+            color: 'var(--risk-d)',
             fontSize: '12.5px',
             fontWeight: 700,
             display: 'flex',
@@ -2723,7 +2819,7 @@ export default function App() {
             type="button"
             className="mini"
             onClick={() => handleRefresh(false)}
-            style={{ background: '#fff', borderColor: '#ef4444', color: '#991b1b' }}
+            style={{ background: 'var(--card)', borderColor: 'var(--risk-b)', color: 'var(--risk-d)' }}
           >
             重试同步
           </button>
@@ -2757,7 +2853,7 @@ export default function App() {
 
       <main className="main-content">
         {(activeTab === 'tabConsole' || visitedTabs.has('tabConsole')) && (
-          <div style={{ display: activeTab === 'tabConsole' ? 'block' : 'none' }}>
+          <div className={activeTab === 'tabConsole' ? 'tab-panel-active' : undefined} style={{ display: activeTab === 'tabConsole' ? 'block' : 'none' }}>
           <TradePage
             pool={pool}
             tailActives={tailActives}
@@ -2814,13 +2910,14 @@ export default function App() {
             onCopySinglePlan={handleCopySinglePlan}
             onJumpDiagnosis={handleJumpDiagnosis}
             onJumpIgnition={handleJumpIgnition}
+            onJumpTail={() => navigate('/tail')}
             onSentimentChange={setLiveSentiment}
           />
           </div>
         )}
 
         {(activeTab === 'tabIgnition' || visitedTabs.has('tabIgnition')) && (
-          <div style={{ display: activeTab === 'tabIgnition' ? 'block' : 'none' }}>
+          <div className={activeTab === 'tabIgnition' ? 'tab-panel-active' : undefined} style={{ display: activeTab === 'tabIgnition' ? 'block' : 'none' }}>
           <IgnitionPage
             pool={pool}
             initialCode={query?.code || ''}
@@ -2834,7 +2931,7 @@ export default function App() {
         )}
 
         {(activeTab === 'tabBoard' || visitedTabs.has('tabBoard')) && (
-          <div style={{ display: activeTab === 'tabBoard' ? 'block' : 'none' }}>
+          <div className={activeTab === 'tabBoard' ? 'tab-panel-active' : undefined} style={{ display: activeTab === 'tabBoard' ? 'block' : 'none' }}>
           <BoardPage
             pool={pool}
             isActive={activeTab === 'tabBoard'}
@@ -2847,13 +2944,14 @@ export default function App() {
         )}
 
         {(activeTab === 'tabTail' || visitedTabs.has('tabTail')) && (
-          <div style={{ display: activeTab === 'tabTail' ? 'block' : 'none' }}>
+          <div className={activeTab === 'tabTail' ? 'tab-panel-active' : undefined} style={{ display: activeTab === 'tabTail' ? 'block' : 'none' }}>
           <TailPage
             pool={pool}
             totalAssets={totalAssets}
             cash={cash}
             currentMktVal={marketValue}
             allowedCapPct={appAllowedCapPct}
+            posRules={posRules}
             actives={tailActives}
             wbLatest={wbLatest}
             tiltState={tiltState}
@@ -2871,7 +2969,7 @@ export default function App() {
         )}
 
         {(activeTab === 'tabDiagnosis' || visitedTabs.has('tabDiagnosis')) && (
-          <div style={{ display: activeTab === 'tabDiagnosis' ? 'block' : 'none' }}>
+          <div className={activeTab === 'tabDiagnosis' ? 'tab-panel-active' : undefined} style={{ display: activeTab === 'tabDiagnosis' ? 'block' : 'none' }}>
           <DiagnosisPage
             pool={pool}
             tailActives={tailActives}
@@ -2888,6 +2986,7 @@ export default function App() {
         )}
 
         {activeTab === 'tabPerf' && (
+          <div className="tab-panel-active">
           <PerfPage
             tradeLogs={tradeLogs}
             pool={pool}
@@ -2896,9 +2995,11 @@ export default function App() {
             onJumpIgnition={handleJumpIgnition}
             onTabChange={navigate}
           />
+          </div>
         )}
 
         {activeTab === 'tabAccount' && (
+          <div className="tab-panel-active">
           <AccountPage
             totalAssets={totalAssets}
             initialCapital={initialCapital}
@@ -2932,13 +3033,16 @@ export default function App() {
             onUpdateInitialCapital={handleUpdateInitialCapital}
             onOpenBrokerImport={(tabName = 'positions') => setBrokerImportModal({ open: true, defaultTab: tabName })}
           />
+          </div>
         )}
 
         {activeTab === 'tabLedger' && (
+          <div className="tab-panel-active">
           <LedgerPage
             logs={tradeLogs}
             wbLatest={wbLatest}
             totalAssets={totalAssets}
+            posRules={posRules}
             vaultStatus={vaultStatus}
             onForceSyncVault={(force = false) => performVaultSync(force, true)}
             onRestoreVault={handleRestoreFromVault}
@@ -2968,10 +3072,13 @@ export default function App() {
             onSelectStock={handleSelectStock}
             onJumpDiagnosis={handleJumpDiagnosis}
           />
+          </div>
         )}
 
         {activeTab === 'tabRules' && (
-          <RulesPage onTabChange={navigate} />
+          <div className="tab-panel-active">
+            <RulesPage onTabChange={navigate} />
+          </div>
         )}
       </main>
 

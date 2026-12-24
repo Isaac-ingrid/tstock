@@ -443,13 +443,15 @@ export function getTodayTStatus(stock, tradeLogs) {
     };
   }
   const today = todayStr();
-  const codeStr = String(stock.code || '');
+  const codeStr = String(stock.code || '').trim();
+  const code6 = codeStr ? codeStr.padStart(6, '0') : '';
   const nameStr = String(stock.name || '');
 
   const logs = (tradeLogs || []).filter(l => {
     if (l.date !== today) return false;
+    const lCode6 = l.code ? String(l.code).trim().padStart(6, '0') : '';
     const st = String(l.stock || '');
-    return (codeStr && st.includes(codeStr)) || (nameStr && st.includes(nameStr));
+    return (code6 && lCode6 === code6) || (codeStr && st.includes(codeStr)) || (nameStr && st.includes(nameStr));
   });
 
   let initBoughtQty = 0;   // 今日首日建仓（买入建仓，当日全部 T+1 锁定不可卖）
@@ -513,4 +515,108 @@ export function getTodayTStatus(stock, tradeLogs) {
     isIgnoredToday
   };
 }
+
+export const STOCK_CATEGORIES = ['long', 'short', 'tail'];
+
+export const CATEGORY_META = {
+  long: {
+    key: 'long',
+    label: '长线',
+    badge: '长线',
+    poolLabel: '长线 · 稳健底仓做T',
+    desc: '稳健底仓与波段高抛低吸（70%底仓资金区）',
+  },
+  short: {
+    key: 'short',
+    label: '短线',
+    badge: '短线',
+    poolLabel: '短线 · 主线题材与起爆',
+    desc: '强趋势接力、连板与试盘起爆（30%机动资金区）',
+  },
+  tail: {
+    key: 'tail',
+    label: '尾盘',
+    badge: '尾盘',
+    poolLabel: '尾盘 · 14:30 黑马潜伏',
+    desc: '尾盘筛选入池与次日早盘兑现（30%机动资金区）',
+  },
+};
+
+export function resolveStockCategory(stock) {
+  if (!stock || typeof stock !== 'object') return 'short';
+  const stratTag = String(stock.strategyTag || '').trim();
+  const planStrat = String(stock.planStrategy || stock.strategy || '').trim();
+  const ignStrat = String(stock.ignitionMeta?.strategy || '').trim();
+  const poolTag = String(stock.poolTag || '').trim();
+
+  if (
+    stock.isTailActive ||
+    stock.tier === 'tail' ||
+    poolTag === '尾盘' ||
+    planStrat === 'tail' ||
+    planStrat === 'tail_watch' ||
+    ignStrat === 'tail' ||
+    stratTag.includes('尾盘')
+  ) {
+    return 'tail';
+  }
+
+  if (
+    stock.tier === 'long' ||
+    poolTag === '稳健' ||
+    poolTag === '长线' ||
+    stratTag.includes('长线') ||
+    stratTag.includes('稳健')
+  ) {
+    return 'long';
+  }
+
+  return 'short';
+}
+
+export function resolveStockTier(stock) {
+  return resolveStockCategory(stock) === 'long' ? 'long' : 'short';
+}
+
+export function applyStockCategory(stock, nextCategory) {
+  const cat = STOCK_CATEGORIES.includes(nextCategory) ? nextCategory : 'short';
+  if (!stock || typeof stock !== 'object') return stock;
+  const curStratTag = String(stock.strategyTag || '').trim();
+  const curPlanStrat = String(stock.planStrategy || '').trim();
+  const nextIgnMeta =
+    cat !== 'tail' && stock.ignitionMeta?.strategy === 'tail'
+      ? { ...stock.ignitionMeta, strategy: cat }
+      : stock.ignitionMeta;
+
+  if (cat === 'long') {
+    return {
+      ...stock,
+      tier: 'long',
+      poolTag: '长线',
+      planStrategy: curPlanStrat === 'tail' || curPlanStrat === 'tail_watch' ? 'long' : stock.planStrategy,
+      strategyTag: curStratTag.includes('尾盘') ? '' : stock.strategyTag,
+      ...(nextIgnMeta ? { ignitionMeta: nextIgnMeta } : {}),
+    };
+  }
+
+  if (cat === 'tail') {
+    return {
+      ...stock,
+      tier: 'short',
+      poolTag: '尾盘',
+      planStrategy: 'tail',
+      strategyTag: curStratTag && !curStratTag.includes('尾盘') ? curStratTag : '尾盘',
+    };
+  }
+
+  return {
+    ...stock,
+    tier: 'short',
+    poolTag: '短线',
+    planStrategy: curPlanStrat === 'tail' || curPlanStrat === 'tail_watch' ? 'short' : stock.planStrategy,
+    strategyTag: curStratTag.includes('尾盘') ? '' : stock.strategyTag,
+    ...(nextIgnMeta ? { ignitionMeta: nextIgnMeta } : {}),
+  };
+}
+
 

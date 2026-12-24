@@ -1,8 +1,19 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { calc, posCalc, computeLeadingMomentum } from '../services/api.js';
-import { f2, money, getTodayTStatus, copyPlain, toastWarn } from '../services/utils.js';
+import {
+  f2,
+  money,
+  getTodayTStatus,
+  copyPlain,
+  toastWarn,
+  STOCK_CATEGORIES,
+  CATEGORY_META,
+  resolveStockCategory,
+  applyStockCategory,
+} from '../services/utils.js';
 import { getUpcomingHolidayReminder } from '../services/calendar.js';
 import { evaluateChannelHoldingDiscipline, evaluatePreTradeHolidayGuard } from '../services/risk.js';
+import { evaluateHoldingLifecycle, computeOneRSizing } from '../services/tradingSystem.js';
 
 /**
  * 根据「自选观察」vs「实盘持仓」分别生成清晰、直白的买卖点判定结论：
@@ -361,37 +372,21 @@ function OrderSizingCalc({
     stockName: stock.name,
   });
 
-  // 以损定仓：引入隔夜跳空风险下限 max(止损距离%, 0.5*ATR14%, 3.0%)，并受单票30%及总仓上限双重截断
+  // 以损定仓：统一复用 positionSizing.js 的 computeOneRSizing，避免多套公式漂移
   const applyRiskSizing = (riskPct) => {
-    const rps = eNum - sNum;
-    if (rps <= 0.005 || eNum <= 0) return;
-    let atrPct = 0;
-    const ks = Array.isArray(stock?._ks) ? stock._ks : [];
-    if (ks.length >= 6) {
-      const sl = ks.slice(-15);
-      let sSum = 0;
-      let sCnt = 0;
-      for (let i = 1; i < sl.length; i++) {
-        const pc = +sl[i - 1]?.close || +sl[i]?.open || 0;
-        const hi = +sl[i]?.high || 0;
-        const lo = +sl[i]?.low || 0;
-        if (pc > 0 && hi > 0 && lo > 0) {
-          sSum += (Math.max(hi - lo, Math.abs(hi - pc), Math.abs(lo - pc)) / pc) * 100;
-          sCnt += 1;
-        }
-      }
-      if (sCnt > 0) atrPct = sSum / sCnt;
-    }
-    const stopDistPct = (rps / eNum) * 100;
-    const effRiskDistPct = Math.max(stopDistPct, atrPct * 0.5, 3.0);
-    const effRps = eNum * (effRiskDistPct / 100);
-    const maxRiskAmt = (assets * riskPct) / 100;
-    const riskBudget = Math.floor(maxRiskAmt / effRps / 100) * 100 * eNum;
-    const remSingleAmt = Math.max(0, (assets * singleMaxPct) / 100 - curSingleMkt);
-    const remTotalAmt = Math.max(0, (assets * allowedCapPct) / 100 - totalMktVal);
-    const cappedAmt = Math.min(riskBudget, remSingleAmt, remTotalAmt);
-    const finalShares = Math.floor(cappedAmt / eNum / 100) * 100;
-    const nextBudget = Math.max(0, Math.round(finalShares * eNum));
+    if (eNum - sNum <= 0.005 || eNum <= 0) return;
+    const res = computeOneRSizing({
+      stock,
+      calcSnap: c,
+      entryPrice: eNum,
+      stopPrice: sNum,
+      totalAssets: assets,
+      currentMktVal: totalMktVal,
+      allowedCapPct,
+      posRules,
+      riskPctOverride: riskPct,
+    });
+    const nextBudget = Math.max(0, Math.round((res.recommendedShares || 0) * eNum));
     setBudget(String(nextBudget));
   };
 
@@ -412,7 +407,7 @@ function OrderSizingCalc({
     <div className="bc-calc-box" onClick={(e) => e.stopPropagation()}>
       <div className="bcc-head">
         <span>🧮 下单手数 &amp; 以损定仓试算（100股整手）</span>
-        <button type="button" className="bcc-close" onClick={onClose}>✕</button>
+        <button type="button" className="bcc-close" onClick={onClose} aria-label="关闭手数计算器">✕</button>
       </div>
 
       <div className="bcc-presets">
@@ -549,408 +544,535 @@ function OrderSizingCalc({
   );
 }
 
-export default function BattleCardGrid({
-  stocks = [],
-  tradeLogs = [],
-  totalAssets = 100000,
-  sentiment = null,
-  noticeRisks = {},
-  posRules = null,
-  tiltState = null,
-  totalMktVal = 0,
-  allowedCapPct = 80,
-  holidayReminder = undefined,
-  activeStockCode = '',
-  expandedCode = '',
+function BattleCardItem({
+  stock: s,
+  tradeLogs,
+  totalAssets,
+  sentiment,
+  noticeRisks,
+  posRules,
+  tiltState,
+  totalMktVal,
+  allowedCapPct,
+  effHolidayReminder,
+  activeCode6,
+  expandedCode,
+  isInlineExpanded,
+  onToggleInline,
+  editingMemoCode,
+  setEditingMemoCode,
+  memoDraft,
+  setMemoDraft,
+  onSaveMemo,
+  editingStopCode,
+  setEditingStopCode,
+  stopDraft,
+  setStopDraft,
+  onSaveCustomStop,
+  calcOpenCode,
+  setCalcOpenCode,
   onToggleExpand,
   onUpdateStock,
+  onRemoveStock,
   onOpenQuickT,
   onJumpDiagnosis,
   onJumpIgnition,
+  onJumpTail,
   onMoveToReclaim,
-  emptyTitle = '当前分组暂无标的',
-  emptyHint = '可在上方输入框添加 6 位代码或股票名称，或从起爆挖掘 / 连板天梯一键加入。',
 }) {
-  const [editingMemoCode, setEditingMemoCode] = useState('');
-  const [memoDraft, setMemoDraft] = useState('');
-  const [editingStopCode, setEditingStopCode] = useState('');
-  const [stopDraft, setStopDraft] = useState('');
-  const [calcOpenCode, setCalcOpenCode] = useState('');
-  const effHolidayReminder = useMemo(
-    () => (holidayReminder !== undefined ? holidayReminder : getUpcomingHolidayReminder(new Date())),
-    [holidayReminder]
-  );
+  const code6 = String(s.code || '').padStart(6, '0');
+  const cardKey = s.tailActiveId ? `tail_${s.tailActiveId}` : code6;
+  const isVirtualTail = Boolean(s.isTailActive && !s.inPool);
+  const category = resolveStockCategory(s);
+  const catMeta = CATEGORY_META[category] || CATEGORY_META.short;
+  const nextCategory = STOCK_CATEGORIES[(STOCK_CATEGORIES.indexOf(category) + 1) % STOCK_CATEGORIES.length];
+  const nextCatMeta = CATEGORY_META[nextCategory] || CATEGORY_META.short;
+  const isDetailOpen = !isVirtualTail && expandedCode === code6;
+  const isFocused = !isVirtualTail && activeCode6 === code6;
+  const noticeRisk = noticeRisks?.[code6] || null;
+  const sig = buildActionSignal(s, { sentiment, noticeRisk, tiltState, tradeLogs });
+  const { c, pos, chg, px, hasPos, activeAnomaly, isTiltLocked, channelDisc, leadMom } = sig;
+  const chgCls = chg > 0 ? 'up' : chg < 0 ? 'down' : '';
+  const prevPxRef = useRef(px);
+  const [tickDir, setTickDir] = useState('');
 
-  if (!stocks.length) {
-    return (
-      <div className="battle-empty">
-        <div className="battle-empty-title">{emptyTitle}</div>
-        <div className="battle-empty-hint">{emptyHint}</div>
-      </div>
-    );
-  }
+  useEffect(() => {
+    const prev = prevPxRef.current;
+    prevPxRef.current = px;
+    if (!(prev > 0 && px > 0 && px !== prev)) return undefined;
+    setTickDir(px > prev ? 'up' : 'down');
+    const timer = setTimeout(() => setTickDir(''), 850);
+    return () => clearTimeout(timer);
+  }, [px]);
+  const tStatus = hasPos && !isVirtualTail ? getTodayTStatus(s, tradeLogs) : null;
+  const lifecycle = hasPos ? evaluateHoldingLifecycle(s, { tradeLogs, calcSnap: c, posRules }) : null;
+  const isEditingMemo = editingMemoCode === code6;
+  const isCalcOpen = calcOpenCode === code6;
+  const inlinePanelId = `bcInline_${cardKey}`;
 
-  const saveMemo = (stock) => {
-    if (onUpdateStock) {
-      onUpdateStock({ ...stock, memo: memoDraft.trim() });
+  const rawStratTag = String(s.strategyTag || '').trim();
+  const showStratTag = Boolean(rawStratTag && !(category === 'tail' && rawStratTag === '尾盘'));
+
+  const minLotHoliday = !hasPos && !isVirtualTail
+    ? evaluatePreTradeHolidayGuard({
+        currentMkt: totalMktVal,
+        buyAmt: Math.max(100 * (px || 1), 1),
+        unitPrice: px,
+        totalAssets,
+        emotionCapPct: allowedCapPct,
+        holidayReminder: effHolidayReminder,
+        stockName: s.name,
+      })
+    : null;
+  const warnWatchHoliday = Boolean(!hasPos && !isVirtualTail && !isTiltLocked && minLotHoliday?.willExceedCap);
+
+  const handleOpenDetail = () => {
+    if (isVirtualTail) {
+      if (onJumpTail) onJumpTail(code6);
+      return;
     }
-    setEditingMemoCode('');
+    if (onToggleExpand) onToggleExpand(code6);
   };
-
-  const saveCustomStop = (stock) => {
-    if (onUpdateStock) {
-      const num = parseFloat(stopDraft);
-      onUpdateStock({
-        ...stock,
-        stopPrice: Number.isFinite(num) && num > 0 ? Number(num.toFixed(2)) : 0,
-      });
-    }
-    setEditingStopCode('');
-  };
-
-  const activeCode6 = activeStockCode ? String(activeStockCode).padStart(6, '0') : '';
 
   return (
-    <div className="battle-grid">
-      {stocks.map((s) => {
-        const code6 = String(s.code || '').padStart(6, '0');
-        const isExpanded = expandedCode === code6;
-        const isFocused = activeCode6 === code6;
-        const isShort = s.tier === 'short' || s.poolTag === '短线';
-        const noticeRisk = noticeRisks?.[code6] || null;
-        const sig = buildActionSignal(s, { sentiment, noticeRisk, tiltState, tradeLogs });
-        const { c, pos, chg, px, hasPos, activeAnomaly, isTiltLocked, channelDisc, leadMom } = sig;
-        const chgCls = chg > 0 ? 'up' : chg < 0 ? 'down' : '';
-        const tStatus = hasPos ? getTodayTStatus(s, tradeLogs) : null;
-        const isEditingMemo = editingMemoCode === code6;
-        const isCalcOpen = calcOpenCode === code6;
+    <article
+      id={`battleCard_${cardKey}`}
+      data-category={category}
+      className={`battle-card kind-${sig.kind} ${isDetailOpen ? 'is-expanded' : ''} ${isInlineExpanded ? 'is-inline-open' : ''} ${isFocused ? 'is-focused' : ''}`}
+    >
+      {/* 覆盖整张卡片底部的独立可聚焦按钮，点击卡片任意非控件区域直接进入详情（避免按钮嵌套按钮） */}
+      <button
+        type="button"
+        className="bc-card-surface-btn"
+        onClick={handleOpenDetail}
+        aria-label={
+          isVirtualTail
+            ? `前往尾盘黑马查看 ${s.name || code6} (${code6}) 平仓详情`
+            : isDetailOpen
+            ? `收起 ${s.name || code6} (${code6}) 完整详情面板`
+            : `点击卡片进入 ${s.name || code6} (${code6}) 完整详情面板`
+        }
+        title={
+          isVirtualTail
+            ? '点击前往尾盘黑马页面管理平仓'
+            : isDetailOpen
+            ? '点击收起下方完整做T详情面板'
+            : '点击卡片进入完整做T详情面板（含K线、分时与交易指令）'
+        }
+      />
 
-        return (
-          <div
-            key={code6}
-            id={`battleCard_${code6}`}
-            className={`battle-card kind-${sig.kind} ${isExpanded ? 'is-expanded' : ''} ${isFocused ? 'is-focused' : ''}`}
-            onClick={() => onToggleExpand && onToggleExpand(code6)}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                if (onToggleExpand) onToggleExpand(code6);
-              }
-            }}
-            title={isExpanded ? '点击收起完整做T面板' : '点击展开完整K线、分时与挂单面板'}
-          >
-            {/* 头部：标的名称 + 持仓/自选标签 + 实时价 */}
-            <div className="bc-top">
-              <div className="bc-ident">
-                <div className="bc-name-row">
-                  <span className="bc-name">{s.name || code6}</span>
-                  <span className="bc-code">{code6}</span>
-                </div>
-                <div className="bc-tags">
-                  <span className={`bc-role ${hasPos ? 'is-pos' : 'is-watch'}`}>
-                    {hasPos ? `📦 持仓 ${pos.sh}股` : '👀 自选观察'}
-                  </span>
-                  <span className={`bc-tier ${isShort ? 'is-short' : 'is-long'}`}>
-                    {isShort ? '⚡ 短线' : '🛡️ 稳健'}
-                  </span>
-                  {s.strategyTag && <span className="bc-strat">{s.strategyTag}</span>}
-                </div>
-              </div>
-
-              <div className="bc-price-box">
-                <div className={`bc-price ${chgCls}`}>¥{f2(px)}</div>
-                <div className={`bc-chg ${chgCls}`}>
-                  {chg >= 0 ? '+' : ''}{chg.toFixed(2)}%
-                </div>
-              </div>
-            </div>
-
-            {/* 持仓专属：T+1 今日可卖 / 锁定股数条 */}
-            {hasPos && tStatus && (
-              <div className="bc-t1-row">
-                <span className={`bc-t1-pill ${tStatus.sellableShares > 0 ? 'ok' : 'lock'}`}>
-                  {tStatus.isFirstDayLocked
-                    ? `🔒 T+1 首日锁仓（今日可卖 0 股）`
-                    : `🔓 今日可卖 ${tStatus.sellableShares} 股`}
-                </span>
-                {tStatus.t1LockedShares > 0 && !tStatus.isFirstDayLocked && (
-                  <span className="bc-t1-lock">今日新买锁定 {tStatus.t1LockedShares} 股</span>
-                )}
-              </div>
-            )}
-
-            {/* 上升/下跌双通道持仓纪律实时告警条（浮亏禁补 / T+1收绿砍 / 连红3天减 / 首阴清仓 / 顺势格局） */}
-            {hasPos && channelDisc?.alert && (
-              <div
-                style={{
-                  margin: '5px 0',
-                  padding: '5px 8px',
-                  borderRadius: '6px',
-                  fontSize: '11.5px',
-                  lineHeight: 1.45,
-                  background:
-                    channelDisc.alert.kind === 'danger'
-                      ? 'var(--up-bg)'
-                      : channelDisc.alert.kind === 'warn'
-                      ? 'var(--warn-bg)'
-                      : channelDisc.alert.kind === 'ok'
-                      ? 'var(--down-bg)'
-                      : 'var(--surface)',
-                  border: `1px solid ${
-                    channelDisc.alert.kind === 'danger'
-                      ? 'var(--up-b)'
-                      : channelDisc.alert.kind === 'warn'
-                      ? 'var(--warn-b)'
-                      : channelDisc.alert.kind === 'ok'
-                      ? 'var(--down-b)'
-                      : 'var(--line2)'
-                  }`,
-                  color:
-                    channelDisc.alert.kind === 'danger'
-                      ? 'var(--up-d)'
-                      : channelDisc.alert.kind === 'warn'
-                      ? '#9a3412'
-                      : channelDisc.alert.kind === 'ok'
-                      ? 'var(--down-d)'
-                      : 'var(--sub)',
+      {/* 默认极简顶部：名称代码 + 分类/持仓标签 + 现价涨跌 + 右上角 × 移除 */}
+      <div className="bc-top bc-layer">
+        <div className="bc-ident">
+          <div className="bc-name-row">
+            <span className="bc-name">{s.name || code6}</span>
+            <span className="bc-code num-mono">{code6}</span>
+          </div>
+          <div className="bc-tags">
+            <span className={`bc-role ${hasPos ? 'is-pos' : 'is-watch'}`}>
+              {isVirtualTail ? `尾盘隔夜 ${pos.sh}股` : hasPos ? `持仓 ${pos.sh}股` : '自选观察'}
+            </span>
+            {isVirtualTail ? (
+              <span className={`bc-tier cat-${category}`}>{catMeta.label}</span>
+            ) : (
+              <button
+                type="button"
+                className={`bc-cat-btn bc-interactive cat-${category}`}
+                aria-label={`当前分类：${catMeta.label}，点击将 ${s.name || code6} 切换为${nextCatMeta.label}`}
+                title={`当前：${catMeta.poolLabel} · 点击切换为「${nextCatMeta.label}」`}
+                onClick={() => {
+                  if (onUpdateStock) {
+                    onUpdateStock(applyStockCategory(s, nextCategory));
+                  }
                 }}
               >
-                <b>{channelDisc.alert.badge}：</b>
-                <span>{channelDisc.alert.text}</span>
-              </div>
+                {catMeta.label} ⇄
+              </button>
             )}
+            {showStratTag && <span className="bc-strat">{rawStratTag}</span>}
+          </div>
+        </div>
 
-            {/* 日线/分时 MACD 顶底背离 + 布林通道共振实时买卖提示条 */}
-            {c.divSignal && (
-              <div
-                style={{
-                  margin: '5px 0',
-                  padding: '5px 8px',
-                  borderRadius: '6px',
-                  fontSize: '11.5px',
-                  lineHeight: 1.45,
-                  background: c.divSignal.type === 'top' ? 'var(--warn-bg)' : 'var(--down-bg)',
-                  border: `1px solid ${c.divSignal.type === 'top' ? 'var(--warn-b)' : 'var(--down-b)'}`,
-                  color: c.divSignal.type === 'top' ? 'var(--warn-d)' : 'var(--down-d)',
-                }}
-              >
-                <b>{c.divSignal.badge}：</b>
-                <span>{c.divSignal.desc}</span>
-              </div>
-            )}
-
-            {/* 盘中分时放量急拉 / 跳水 / 冲板回落实时异动雷达条 */}
-            {activeAnomaly && (
-              <div className={`bc-anomaly-bar ${activeAnomaly.level === 'surge' ? 'surge' : 'danger'}`}>
-                <span className="bc-anomaly-badge">{activeAnomaly.badge}</span>
-                <span className="bc-anomaly-txt">
-                  {activeAnomaly.deltaPct > 0 ? '+' : ''}{activeAnomaly.deltaPct}%
-                  {activeAnomaly.volBurst ? ` · 量能${activeAnomaly.volBurst}×` : ''}
-                  {activeAnomaly.time ? ` (${activeAnomaly.time.slice(0, 5)})` : ''}
-                </span>
-              </div>
-            )}
-
-            {/* 主力先导动能条（压单暗吸/托单诱多 × 分时窄幅横盘OBV先行） */}
-            {leadMom?.ready && (
-              <div className={`bc-lead-mom lv-${leadMom.level}`} title={leadMom.summary}>
-                <div className="bc-lm-row">
-                  <span className="bc-lm-lbl">⚡ 先导</span>
-                  <span className={`bc-lm-pill lv-${leadMom.level}`}>{leadMom.shortTag}</span>
-                  <div className="lm-track">
-                    {leadMom.score < 0 && (
-                      <div
-                        className="lm-fill-neg"
-                        style={{ width: `${Math.min(50, Math.abs(leadMom.score) / 2)}%` }}
-                      />
-                    )}
-                    {leadMom.score > 0 && (
-                      <div
-                        className="lm-fill-pos"
-                        style={{ width: `${Math.min(50, leadMom.score / 2)}%` }}
-                      />
-                    )}
-                    <i className="lm-zero" />
-                  </div>
-                  <b className={`bc-lm-val lv-${leadMom.level}`}>{leadMom.scoreTxt}</b>
-                </div>
-                {Array.isArray(leadMom.tags) && leadMom.tags.length > 1 && (
-                  <div className="bc-lm-tags">
-                    {leadMom.tags.map((tg) => (
-                      <span key={tg} className="bc-lm-subtag">{tg}</span>
-                    ))}
-                  </div>
-                )}
-                {leadMom.hasNotableSignal && (
-                  <div className="bc-lm-desc">{leadMom.summary}</div>
-                )}
-              </div>
-            )}
-
-            {/* 核心买卖点判定条 */}
-            <div className={`bc-verdict kind-${sig.kind}`}>
-              <div className="bc-v-head">
-                <span className="bc-v-badge">{sig.badge}</span>
-                <span className="bc-v-trend">日线{c.trend} · {c.grid.toFixed(1)}格</span>
-              </div>
-              <div className="bc-v-line">{sig.headline}</div>
+        <div className="bc-head-right">
+          <div className="bc-price-box">
+            <div className={`bc-price num-mono ${chgCls} ${tickDir === 'up' ? 'anim-flash-up' : tickDir === 'down' ? 'anim-flash-dn' : ''}`}>¥{px > 0 ? f2(px) : '—'}</div>
+            <div className={`bc-chg num-mono ${chgCls}`}>
+              {chg >= 0 ? '+' : ''}{chg.toFixed(2)}%
             </div>
+          </div>
 
-            {/* 买入 / 观察逻辑备忘锚点（就地编辑，防盘中情绪化乱操作） */}
-            <div className="bc-memo-wrap" onClick={(e) => e.stopPropagation()}>
-              {isEditingMemo ? (
-                <div className="bc-memo-edit">
-                  <input
-                    type="text"
-                    autoFocus
-                    placeholder="记一句逻辑锚：如「回踩20日线博二波，破18.2认错」"
-                    value={memoDraft}
-                    onChange={(e) => setMemoDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') saveMemo(s);
-                      if (e.key === 'Escape') setEditingMemoCode('');
-                    }}
-                  />
-                  <button type="button" className="bc-memo-save" onClick={() => saveMemo(s)}>
-                    保存
+          {!isVirtualTail && onRemoveStock && (
+            <button
+              type="button"
+              className="bc-remove-btn bc-interactive"
+              onClick={() => onRemoveStock(code6, { skipConfirm: !hasPos })}
+              aria-label={hasPos ? `移除 ${s.name || code6}（${code6}，持仓需确认）` : `移除 ${s.name || code6}（${code6}）`}
+              title={hasPos ? '移除该标的（实盘持仓需二次确认）' : '直接从自选池移除'}
+            >
+              <span aria-hidden="true">✕</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 默认极简核心信号（仅 1 行徽标 + 结论） */}
+      <div className={`bc-verdict is-compact kind-${sig.kind} bc-layer`}>
+        <div className="bc-v-head">
+          <span className="bc-v-badge">{sig.badge}</span>
+          <span className="bc-v-trend num-mono">
+            {isVirtualTail ? '次日早盘兑现' : `日线${c.trend} · ${c.grid.toFixed(1)}格`}
+          </span>
+        </div>
+        <div className="bc-v-line">{sig.headline}</div>
+      </div>
+
+      {/* 默认极简 3 关键数字条（一眼看买/卖/止损或浮盈） */}
+      <div className="bc-mini-kpis bc-layer num-mono">
+        {hasPos ? (
+          <>
+            <div className="bc-mk-item">
+              <span className="k">浮盈</span>
+              <b className={`v ${pos.floatPL > 0 ? 'up' : pos.floatPL < 0 ? 'down' : ''}`}>
+                {pos.floatPct != null ? `${pos.floatPct >= 0 ? '+' : ''}${pos.floatPct.toFixed(1)}%` : '—'}
+              </b>
+            </div>
+            <div className="bc-mk-item">
+              <span className="k">{isVirtualTail ? '目标一' : '高抛卖点'}</span>
+              <b className="v up">¥{f2(isVirtualTail && s.tp1 ? s.tp1 : c.outA)}</b>
+            </div>
+            <div className="bc-mk-item">
+              <span className="k">{c.customStopPx > 0 ? '硬止损' : '止损位'}</span>
+              <b className="v warn">¥{f2(isVirtualTail && s.stop ? s.stop : c.slA)}</b>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="bc-mk-item">
+              <span className="k">低吸买点</span>
+              <b className="v down">¥{f2(c.inA)}</b>
+            </div>
+            <div className="bc-mk-item">
+              <span className="k">压力止盈</span>
+              <b className="v up">¥{f2(c.tp1)}</b>
+            </div>
+            <div className="bc-mk-item">
+              <span className="k">{c.customStopPx > 0 ? '已划止损' : '止损位'}</span>
+              <b className="v warn">¥{f2(c.slA)}</b>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* 双引擎生命周期纪律条：持仓看「隔夜兑现窗 / 潜伏D/5日 / 做T零风险垫」，观察看「入池契约锚点」 */}
+      {hasPos && lifecycle ? (
+        <div className={`bc-lifecycle-strip tone-${lifecycle.tone} bc-layer num-mono`} title={lifecycle.text}>
+          <span className="bcls-badge">{lifecycle.badge}</span>
+          <span className="bcls-txt">{lifecycle.text}</span>
+        </div>
+      ) : !hasPos && (s.ignitionMeta?.stageLabel || s.stopPrice > 0) ? (
+        <div className="bc-lifecycle-strip tone-neutral bc-layer num-mono">
+          <span className="bcls-badge">{s.ignitionMeta?.stageLabel || s.strategyTag || '建仓契约'}</span>
+          <span className="bcls-txt">
+            {s.ignitionMeta?.refPrice > 0 ? `锚点 ¥${f2(s.ignitionMeta.refPrice)} · ` : ''}
+            硬防守 ¥{f2(s.stopPrice || c.slA)}
+            {s.tp1 > 0 ? ` · T1 ¥${f2(s.tp1)}` : ''}
+          </span>
+        </div>
+      ) : null}
+
+      {/* 卡片就地展开区（默认折叠：按需展开 T+1 / 通道纪律 / 背离异动先导 / 备忘 / 三宫格详价 / 工具按钮） */}
+      {isInlineExpanded && (
+        <div id={inlinePanelId} className="bc-inline-body bc-interactive">
+          {isVirtualTail ? (
+            <div className="bc-tail-expand-box">
+              <div className="bc-metrics num-mono">
+                <div className="bc-m">
+                  <span className="k">尾盘成本 / 盈亏</span>
+                  <span className={`v ${pos.floatPL >= 0 ? 'up' : 'down'}`}>¥{f2(pos.cost)}</span>
+                  <span className="d">浮盈 {pos.floatPL >= 0 ? '+' : ''}¥{money(pos.floatPL)}</span>
+                </div>
+                <div className="bc-m">
+                  <span className="k">次日止盈目标</span>
+                  <span className="v up">¥{f2(s.tp1 || c.tp1)}</span>
+                  <span className="d">二标 ¥{f2(s.tp2 || c.outB)}</span>
+                </div>
+                <div className="bc-m">
+                  <span className="k">防守止损</span>
+                  <span className="v warn">¥{f2(s.stop || c.slA)}</span>
+                  <span className="d">持仓 {pos.sh} 股</span>
+                </div>
+              </div>
+              {onJumpTail && (
+                <div className="bc-expanded-tools">
+                  <button
+                    type="button"
+                    className="bc-act-btn primary-t is-pos-t"
+                    onClick={() => onJumpTail(code6)}
+                  >
+                    前往尾盘黑马交割平仓 →
                   </button>
                 </div>
-              ) : (
-                <button
-                  type="button"
-                  className={`bc-memo-btn ${s.memo ? 'has-memo' : ''}`}
-                  onClick={() => {
-                    setMemoDraft(s.memo || '');
-                    setEditingMemoCode(code6);
-                  }}
-                  title="点击编辑一句话买入/观察逻辑锚"
-                >
-                  <span className="bc-memo-ico">📝</span>
-                  <span className="bc-memo-txt">
-                    {s.memo || '记一句买入/观察逻辑（如：缩量回踩20日线低吸，破位认错）'}
-                  </span>
-                </button>
               )}
             </div>
-
-            {/* 关键价位三宫格 */}
-            {hasPos ? (
-              <div className="bc-metrics">
-                <div className="bc-m">
-                  <span className="k">成本 / 浮盈</span>
-                  <span className={`v ${pos.floatPL > 0 ? 'up' : pos.floatPL < 0 ? 'down' : ''}`}>
-                    {pos.floatPct != null ? `${pos.floatPct >= 0 ? '+' : ''}${pos.floatPct.toFixed(1)}%` : '—'}
-                  </span>
-                  <span className="d">成本 ¥{f2(pos.cost)} · {pos.floatPL >= 0 ? '+' : ''}¥{money(pos.floatPL)}</span>
-                </div>
-                <div className="bc-m">
-                  <span className="k">高抛/卖点</span>
-                  <span className="v up">¥{f2(c.outA)}</span>
-                  <span className="d">二卖 ¥{f2(c.outB)}</span>
-                </div>
-                <div
-                  className="bc-m"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (editingStopCode !== code6) {
-                      setEditingStopCode(code6);
-                      setStopDraft(c.slA > 0 ? String(f2(c.slA)) : '');
-                    }
-                  }}
-                  title="第四步：点击设定或修改硬止损线（填 0 恢复系统自动止损）"
-                  style={{ cursor: 'pointer' }}
-                >
-                  <span className="k">{c.customStopPx > 0 ? '🛡️ 硬止损 ✎' : '低吸 / 划止损 ✎'}</span>
-                  {editingStopCode === code6 ? (
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={stopDraft}
-                      autoFocus
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) => setStopDraft(e.target.value)}
-                      onBlur={() => saveCustomStop(s)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') saveCustomStop(s);
-                        if (e.key === 'Escape') setEditingStopCode('');
+          ) : (
+            <>
+              {/* 策略分类直选条（长线 / 短线 / 尾盘） */}
+              <div className="bc-cat-switcher" role="group" aria-label={`设置 ${s.name || code6} 策略分类`}>
+                <span className="bc-cat-sw-lbl">分类</span>
+                <div className="bc-cat-sw-pills">
+                  {STOCK_CATEGORIES.map((catKey) => (
+                    <button
+                      key={catKey}
+                      type="button"
+                      className={`bc-cat-sw-btn cat-${catKey} ${category === catKey ? 'active' : ''}`}
+                      aria-pressed={category === catKey}
+                      onClick={() => {
+                        if (onUpdateStock && category !== catKey) {
+                          onUpdateStock(applyStockCategory(s, catKey));
+                        }
                       }}
-                      style={{ width: '100%', padding: '2px 4px', fontSize: '12px', borderRadius: '4px', border: '1px solid var(--accent)', background: 'var(--bg)', color: 'var(--text)' }}
+                    >
+                      {CATEGORY_META[catKey].label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* T+1 可卖 / 锁仓状态 */}
+              {hasPos && tStatus && (
+                <div className="bc-t1-row">
+                  <span className={`bc-t1-pill ${tStatus.sellableShares > 0 ? 'ok' : 'lock'}`}>
+                    {tStatus.isFirstDayLocked
+                      ? '🔒 T+1 首日锁仓（今日可卖 0 股）'
+                      : `🔓 今日可卖 ${tStatus.sellableShares} 股`}
+                  </span>
+                  {tStatus.t1LockedShares > 0 && !tStatus.isFirstDayLocked && (
+                    <span className="bc-t1-lock">今日新买锁定 {tStatus.t1LockedShares} 股</span>
+                  )}
+                </div>
+              )}
+
+              {/* 上升/下跌双通道持仓纪律实时告警条 */}
+              {hasPos && channelDisc?.alert && (
+                <div className={`bc-inline-alert tone-${channelDisc.alert.kind || 'neutral'}`}>
+                  <b>{channelDisc.alert.badge}：</b>
+                  <span>{channelDisc.alert.text}</span>
+                </div>
+              )}
+
+              {/* MACD 顶底背离 + 布林通道提示条 */}
+              {c.divSignal && (
+                <div className={`bc-inline-alert tone-${c.divSignal.type === 'top' ? 'warn' : 'ok'}`}>
+                  <b>{c.divSignal.badge}：</b>
+                  <span>{c.divSignal.desc}</span>
+                </div>
+              )}
+
+              {/* 盘中分时异动雷达条 */}
+              {activeAnomaly && (
+                <div className={`bc-anomaly-bar ${activeAnomaly.level === 'surge' ? 'surge' : 'danger'}`}>
+                  <span className="bc-anomaly-badge">{activeAnomaly.badge}</span>
+                  <span className="bc-anomaly-txt">
+                    {activeAnomaly.deltaPct > 0 ? '+' : ''}{activeAnomaly.deltaPct}%
+                    {activeAnomaly.volBurst ? ` · 量能${activeAnomaly.volBurst}×` : ''}
+                    {activeAnomaly.time ? ` (${activeAnomaly.time.slice(0, 5)})` : ''}
+                  </span>
+                </div>
+              )}
+
+              {/* 主力先导动能条 */}
+              {leadMom?.ready && (
+                <div className={`bc-lead-mom lv-${leadMom.level}`} title={leadMom.summary}>
+                  <div className="bc-lm-row">
+                    <span className="bc-lm-lbl">⚡ 先导</span>
+                    <span className={`bc-lm-pill lv-${leadMom.level}`}>{leadMom.shortTag}</span>
+                    <div className="lm-track">
+                      {leadMom.score < 0 && (
+                        <div
+                          className="lm-fill-neg"
+                          style={{ width: `${Math.min(50, Math.abs(leadMom.score) / 2)}%` }}
+                        />
+                      )}
+                      {leadMom.score > 0 && (
+                        <div
+                          className="lm-fill-pos"
+                          style={{ width: `${Math.min(50, leadMom.score / 2)}%` }}
+                        />
+                      )}
+                      <i className="lm-zero" />
+                    </div>
+                    <b className={`bc-lm-val lv-${leadMom.level}`}>{leadMom.scoreTxt}</b>
+                  </div>
+                  {Array.isArray(leadMom.tags) && leadMom.tags.length > 1 && (
+                    <div className="bc-lm-tags">
+                      {leadMom.tags.map((tg) => (
+                        <span key={tg} className="bc-lm-subtag">{tg}</span>
+                      ))}
+                    </div>
+                  )}
+                  {leadMom.hasNotableSignal && (
+                    <div className="bc-lm-desc">{leadMom.summary}</div>
+                  )}
+                </div>
+              )}
+
+              {/* 买入/观察逻辑备忘锚点 */}
+              <div className="bc-memo-wrap">
+                {isEditingMemo ? (
+                  <div className="bc-memo-edit">
+                    <input
+                      type="text"
+                      autoFocus
+                      aria-label={`编辑 ${s.name || code6} 逻辑备忘`}
+                      placeholder="记一句逻辑锚：如「回踩20日线博二波，破18.2认错」"
+                      value={memoDraft}
+                      onChange={(e) => setMemoDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') onSaveMemo(s);
+                        if (e.key === 'Escape') setEditingMemoCode('');
+                      }}
                     />
-                  ) : (
+                    <button type="button" className="bc-memo-save" onClick={() => onSaveMemo(s)}>
+                      保存
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className={`bc-memo-btn ${s.memo ? 'has-memo' : ''}`}
+                    onClick={() => {
+                      setMemoDraft(s.memo || '');
+                      setEditingMemoCode(code6);
+                    }}
+                    title="点击编辑一句话买入/观察逻辑锚"
+                  >
+                    <span className="bc-memo-ico">📝</span>
+                    <span className="bc-memo-txt">
+                      {s.memo || '记一句买入/观察逻辑（如：缩量回踩20日线低吸，破位认错）'}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {/* 详细三宫格关键价位 + 可编辑自定义止损 */}
+              {hasPos ? (
+                <div className="bc-metrics">
+                  <div className="bc-m">
+                    <span className="k">成本 / 浮盈</span>
+                    <span className={`v ${pos.floatPL > 0 ? 'up' : pos.floatPL < 0 ? 'down' : ''}`}>
+                      {pos.floatPct != null ? `${pos.floatPct >= 0 ? '+' : ''}${pos.floatPct.toFixed(1)}%` : '—'}
+                    </span>
+                    <span className="d">成本 ¥{f2(pos.cost)} · {pos.floatPL >= 0 ? '+' : ''}¥{money(pos.floatPL)}</span>
+                  </div>
+                  <div className="bc-m">
+                    <span className="k">高抛 / 二卖</span>
+                    <span className="v up">¥{f2(c.outA)}</span>
+                    <span className="d">二卖 ¥{f2(c.outB)}</span>
+                  </div>
+                  <div className="bc-m">
+                    {editingStopCode === code6 ? (
+                      <>
+                        <span className="k">{c.customStopPx > 0 ? '🛡️ 硬止损' : '✏️ 设定止损'}</span>
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={stopDraft}
+                          autoFocus
+                          aria-label={`输入 ${s.name || code6} 自定义止损价`}
+                          onChange={(e) => setStopDraft(e.target.value)}
+                          onBlur={() => onSaveCustomStop(s)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') onSaveCustomStop(s);
+                            if (e.key === 'Escape') setEditingStopCode('');
+                          }}
+                          className="bc-stop-input"
+                        />
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="bc-stop-edit-btn"
+                        onClick={() => {
+                          setEditingStopCode(code6);
+                          setStopDraft(c.slA > 0 ? String(f2(c.slA)) : '');
+                        }}
+                        title="点击设定或修改硬止损线（填 0 恢复系统自动止损）"
+                      >
+                        <span className="k">{c.customStopPx > 0 ? '🛡️ 硬止损 ✎' : '低吸 / 划止损 ✎'}</span>
+                        <span className="v down">¥{f2(c.inA)}</span>
+                      </button>
+                    )}
+                    <span className="d" style={c.customStopPx > 0 ? { color: 'var(--up)', fontWeight: 700 } : undefined}>
+                      {c.customStopPx > 0 ? `硬止损 ¥${f2(c.slA)}` : `止损 ¥${f2(c.slA)}`}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="bc-metrics">
+                  <div className="bc-m">
+                    <span className="k">低吸 / 二买</span>
                     <span className="v down">¥{f2(c.inA)}</span>
-                  )}
-                  <span className="d" style={c.customStopPx > 0 ? { color: 'var(--up)', fontWeight: 700 } : undefined}>
-                    {c.customStopPx > 0 ? `硬止损 ¥${f2(c.slA)}` : `止损 ¥${f2(c.slA)}`}
-                  </span>
+                    <span className="d">二买 ¥{f2(c.inB)}</span>
+                  </div>
+                  <div className="bc-m">
+                    <span className="k">压力 / 止盈</span>
+                    <span className="v up">¥{f2(c.tp1)}</span>
+                    <span className="d">{c.bollInfo?.up ? `BOLL压 ¥${f2(c.bollInfo.up)}` : `上沿 ¥${f2(c.outA)}`}</span>
+                  </div>
+                  <div className="bc-m">
+                    {editingStopCode === code6 ? (
+                      <>
+                        <span className="k">{c.customStopPx > 0 ? '🛡️ 已划止损' : '✏️ 先划止损'}</span>
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={stopDraft}
+                          autoFocus
+                          aria-label={`输入 ${s.name || code6} 自定义止损价`}
+                          onChange={(e) => setStopDraft(e.target.value)}
+                          onBlur={() => onSaveCustomStop(s)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') onSaveCustomStop(s);
+                            if (e.key === 'Escape') setEditingStopCode('');
+                          }}
+                          className="bc-stop-input"
+                        />
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="bc-stop-edit-btn"
+                        onClick={() => {
+                          setEditingStopCode(code6);
+                          setStopDraft(c.slA > 0 ? String(f2(c.slA)) : '');
+                        }}
+                        title="入场前先划止损线（点击输入自定义止损价，填 0 恢复默认）"
+                      >
+                        <span className="k">{c.customStopPx > 0 ? '🛡️ 已划止损 ✎' : '✏️ 先划止损'}</span>
+                        <span className="v warn">¥{f2(c.slA)}</span>
+                      </button>
+                    )}
+                    <span className="d">{c.bollInfo?.dn ? `BOLL撑 ¥${f2(c.bollInfo.dn)}` : `量比 ${f2(c.vr)}`}</span>
+                  </div>
                 </div>
-              </div>
-            ) : (
-              <div className="bc-metrics">
-                <div className="bc-m">
-                  <span className="k">低吸买点</span>
-                  <span className="v down">¥{f2(c.inA)}</span>
-                  <span className="d">二买 ¥{f2(c.inB)}</span>
-                </div>
-                <div className="bc-m">
-                  <span className="k">压力/止盈</span>
-                  <span className="v up">¥{f2(c.tp1)}</span>
-                  <span className="d">{c.bollInfo?.up ? `BOLL压 ¥${f2(c.bollInfo.up)}` : `上沿 ¥${f2(c.outA)}`}</span>
-                </div>
-                <div
-                  className="bc-m"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (editingStopCode !== code6) {
-                      setEditingStopCode(code6);
-                      setStopDraft(c.slA > 0 ? String(f2(c.slA)) : '');
-                    }
-                  }}
-                  title="第四步：入场前第一件事先划止损线（点击输入自定义止损价，填 0 恢复默认）"
-                  style={{ cursor: 'pointer' }}
-                >
-                  <span className="k">{c.customStopPx > 0 ? '🛡️ 已划止损 ✎' : '✏️ 先划止损'}</span>
-                  {editingStopCode === code6 ? (
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={stopDraft}
-                      autoFocus
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) => setStopDraft(e.target.value)}
-                      onBlur={() => saveCustomStop(s)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') saveCustomStop(s);
-                        if (e.key === 'Escape') setEditingStopCode('');
-                      }}
-                      style={{ width: '100%', padding: '2px 4px', fontSize: '12px', borderRadius: '4px', border: '1px solid var(--accent)', background: 'var(--bg)', color: 'var(--text)' }}
-                    />
-                  ) : (
-                    <span className="v warn">¥{f2(c.slA)}</span>
-                  )}
-                  <span className="d">{c.bollInfo?.dn ? `BOLL撑 ¥${f2(c.bollInfo.dn)}` : `量比 ${f2(c.vr)}`}</span>
-                </div>
-              </div>
-            )}
+              )}
 
-            {/* 内置一键下单手数 & 盈亏比计算器（点击底部 🧮 算手数 展开） */}
-            {isCalcOpen && (
-              <OrderSizingCalc
-                stock={s}
-                sig={sig}
-                totalAssets={totalAssets}
-                posRules={posRules}
-                totalMktVal={totalMktVal}
-                allowedCapPct={allowedCapPct}
-                holidayReminder={effHolidayReminder}
-                onClose={() => setCalcOpenCode('')}
-              />
-            )}
+              {/* 手数 & 盈亏比计算器 */}
+              {isCalcOpen && (
+                <OrderSizingCalc
+                  stock={s}
+                  sig={sig}
+                  totalAssets={totalAssets}
+                  posRules={posRules}
+                  totalMktVal={totalMktVal}
+                  allowedCapPct={allowedCapPct}
+                  holidayReminder={effHolidayReminder}
+                  onClose={() => setCalcOpenCode('')}
+                />
+              )}
 
-            {/* 底部联动操作条 */}
-            <div className="bc-foot" onClick={(e) => e.stopPropagation()}>
-              <div className="bc-links">
+              {/* 展开后的联动工具条 */}
+              <div className="bc-expanded-tools">
                 <button
                   type="button"
                   className="bc-act-btn"
@@ -978,79 +1100,235 @@ export default function BattleCardGrid({
                 {onMoveToReclaim && ((px > 0 && c.slA > 0 && px <= c.slA) || c.brokenLock) && (
                   <button
                     type="button"
-                    className="bc-act-btn"
+                    className="bc-act-btn is-reclaim-warn"
                     onClick={() => onMoveToReclaim(s, c)}
-                    title="第四步纪律：跌破止损果断离场并移入「关键位收复观察池」，不情绪化死扛，等重新站稳关键位再自动提醒"
-                    style={{ color: 'var(--warn-d)', borderColor: 'var(--warn-b)' }}
+                    title="跌破止损果断离场并移入「关键位收复观察池」，待重新站稳再提醒"
                   >
                     👁️ 破位观察
                   </button>
                 )}
-                {(() => {
-                  const minLotHoliday = !hasPos
-                    ? evaluatePreTradeHolidayGuard({
-                        currentMkt: totalMktVal,
-                        buyAmt: Math.max(100 * (px || 1), 1),
-                        unitPrice: px,
-                        totalAssets,
-                        emotionCapPct: allowedCapPct,
-                        holidayReminder: effHolidayReminder,
-                        stockName: s.name,
-                      })
-                    : null;
-                  const warnWatchHoliday = Boolean(!hasPos && !isTiltLocked && minLotHoliday?.willExceedCap);
-                  return (
-                    <button
-                      type="button"
-                      className={`bc-act-btn primary-t ${hasPos ? 'is-pos-t' : 'is-watch-buy'} ${!hasPos && isTiltLocked ? 'is-locked' : ''} ${warnWatchHoliday ? 'is-holiday-warn' : ''}`}
-                      onClick={() => {
-                        if (!hasPos && isTiltLocked) {
-                          toastWarn('🔒 单日防上头熔断保护中：已暂停新开仓买入，请先在上方风控条冷静复盘');
-                          return;
-                        }
-                        if (warnWatchHoliday) {
-                          toastWarn(
-                            `🟨 节前控仓提醒：距${minLotHoliday.holidayName}(休${minLotHoliday.closedDays}天)仅剩${minLotHoliday.remainingTradeDays}个交易日，当前仓位 ${minLotHoliday.beforePosPct.toFixed(1)}% 已临近/超过节前上限(${minLotHoliday.effectiveCapPct}%)，确认建仓时将触发二次核验`
-                          );
-                        }
-                        if (onOpenQuickT) {
-                          onOpenQuickT(s, hasPos ? (isTiltLocked ? '倒T' : '正T') : '买入建仓', px);
-                        }
-                      }}
-                      title={
-                        !hasPos && isTiltLocked
-                          ? '防上头熔断保护中，暂禁新开仓'
-                          : warnWatchHoliday
-                          ? `${minLotHoliday.inlineWarnText}（点击打开建仓弹窗，确认买入时将二次提醒）`
-                          : hasPos
-                          ? isTiltLocked
-                            ? '熔断期仅允许记录减仓卖出或倒T高抛'
-                            : '快捷记录做T或买卖流水'
-                          : '记录首次买入建仓（自动转入实盘持仓）'
-                      }
-                    >
-                      {hasPos
-                        ? isTiltLocked
-                          ? '⚡ 减仓/倒T'
-                          : '⚡ 记T'
-                        : isTiltLocked
-                        ? '🔒 熔断禁买'
-                        : warnWatchHoliday
-                        ? '🟨 ＋建仓'
-                        : '＋ 建仓'}
-                    </button>
-                  );
-                })()}
+                <button
+                  type="button"
+                  className={`bc-act-btn ${isDetailOpen ? 'active' : ''}`}
+                  onClick={handleOpenDetail}
+                  title="打开/收起下方完整K线与下单详情面板"
+                >
+                  {isDetailOpen ? '收起完整详情' : '完整详情 →'}
+                </button>
               </div>
-              <button
-                type="button"
-                className={`bc-expand-btn ${isExpanded ? 'open' : ''}`}
-                onClick={() => onToggleExpand && onToggleExpand(code6)}
-              >
-                {isExpanded ? '收起 ▴' : '详情 ▾'}
-              </button>
-            </div>
-          </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 卡片默认精简底栏：主交易操作 + 点击进详情提示 + 就地「展开/收起」按钮 */}
+      <div className="bc-foot is-compact bc-layer">
+        <div className="bc-foot-left bc-interactive">
+          {isVirtualTail ? (
+            <button
+              type="button"
+              className="bc-act-btn primary-t is-pos-t"
+              onClick={() => {
+                if (lifecycle?.phase === 'T0_LOCKED') {
+                  toastWarn('🔒 受 A 股 T+1 限制：今日尾盘新开仓当日不可卖出，请待明日 09:30~10:30 冲高兑现');
+                  return;
+                }
+                if (onOpenQuickT) {
+                  onOpenQuickT(s, '直接卖出', px, pos.sh);
+                } else if (onJumpTail) {
+                  onJumpTail(code6);
+                }
+              }}
+              title={
+                lifecycle?.phase === 'T0_LOCKED'
+                  ? '今日尾盘新仓 T+1 锁定中，明日早盘解锁'
+                  : '原位录入隔夜平仓价，一键结清尾盘仓并回笼现金'
+              }
+            >
+              {lifecycle?.phase === 'T0_LOCKED' ? '🔒 明日兑现' : '⚡ 平仓兑现'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={`bc-act-btn primary-t ${hasPos ? 'is-pos-t' : 'is-watch-buy'} ${!hasPos && isTiltLocked ? 'is-locked' : ''} ${warnWatchHoliday ? 'is-holiday-warn' : ''}`}
+              onClick={() => {
+                if (!hasPos && isTiltLocked) {
+                  toastWarn('🔒 单日防上头熔断保护中：已暂停新开仓买入，请先在上方风控条冷静复盘');
+                  return;
+                }
+                if (warnWatchHoliday) {
+                  toastWarn(
+                    `🟨 节前控仓提醒：距${minLotHoliday.holidayName}(休${minLotHoliday.closedDays}天)仅剩${minLotHoliday.remainingTradeDays}个交易日，当前仓位 ${minLotHoliday.beforePosPct.toFixed(1)}% 已临近/超过节前上限(${minLotHoliday.effectiveCapPct}%)，确认建仓时将触发二次核验`
+                  );
+                }
+                if (onOpenQuickT) {
+                  const defaultActionDir = hasPos
+                    ? category === 'tail'
+                      ? '直接卖出'
+                      : isTiltLocked
+                      ? '倒T'
+                      : '正T'
+                    : '买入建仓';
+                  onOpenQuickT(s, defaultActionDir, px);
+                }
+              }}
+              title={
+                !hasPos && isTiltLocked
+                  ? '防上头熔断保护中，暂禁新开仓'
+                  : warnWatchHoliday
+                  ? `${minLotHoliday.inlineWarnText}（点击打开建仓弹窗，确认买入时将二次提醒）`
+                  : hasPos
+                  ? isTiltLocked
+                    ? '熔断期仅允许记录减仓卖出或倒T高抛'
+                    : '快捷记录做T或买卖流水'
+                  : '记录首次买入建仓（自动转入实盘持仓）'
+              }
+            >
+              {hasPos
+                ? isTiltLocked
+                  ? '⚡ 减仓/倒T'
+                  : '⚡ 记T'
+                : isTiltLocked
+                ? '🔒 熔断禁买'
+                : warnWatchHoliday
+                ? '🟨 ＋建仓'
+                : '＋ 建仓'}
+            </button>
+          )}
+          <span className="bc-detail-hint">
+            {isDetailOpen ? '详情已打开' : '点卡片进详情'}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          className={`bc-expand-btn bc-interactive ${isInlineExpanded ? 'open' : ''}`}
+          aria-expanded={isInlineExpanded}
+          aria-controls={inlinePanelId}
+          aria-label={isInlineExpanded ? `收起 ${s.name || code6} 展开指标` : `展开 ${s.name || code6} 详细指标`}
+          onClick={() => onToggleInline(cardKey)}
+        >
+          {isInlineExpanded ? '收起 ▴' : '展开 ▾'}
+        </button>
+      </div>
+    </article>
+  );
+}
+
+export default function BattleCardGrid({
+  stocks = [],
+  tradeLogs = [],
+  totalAssets = 100000,
+  sentiment = null,
+  noticeRisks = {},
+  posRules = null,
+  tiltState = null,
+  totalMktVal = 0,
+  allowedCapPct = 80,
+  holidayReminder = undefined,
+  activeStockCode = '',
+  expandedCode = '',
+  onToggleExpand,
+  onUpdateStock,
+  onRemoveStock,
+  onOpenQuickT,
+  onJumpDiagnosis,
+  onJumpIgnition,
+  onJumpTail,
+  onMoveToReclaim,
+  emptyTitle = '当前分组暂无标的',
+  emptyHint = '可在上方输入框添加 6 位代码或股票名称，或从起爆挖掘 / 连板天梯一键加入。',
+}) {
+  const [inlineExpandedCodes, setInlineExpandedCodes] = useState({});
+  const [editingMemoCode, setEditingMemoCode] = useState('');
+  const [memoDraft, setMemoDraft] = useState('');
+  const [editingStopCode, setEditingStopCode] = useState('');
+  const [stopDraft, setStopDraft] = useState('');
+  const [calcOpenCode, setCalcOpenCode] = useState('');
+  const effHolidayReminder = useMemo(
+    () => (holidayReminder !== undefined ? holidayReminder : getUpcomingHolidayReminder(new Date())),
+    [holidayReminder]
+  );
+
+  if (!stocks.length) {
+    return (
+      <div className="battle-empty">
+        <div className="battle-empty-title">{emptyTitle}</div>
+        <div className="battle-empty-hint">{emptyHint}</div>
+      </div>
+    );
+  }
+
+  const toggleInline = (code6) => {
+    setInlineExpandedCodes((prev) => ({
+      ...prev,
+      [code6]: !prev[code6],
+    }));
+  };
+
+  const saveMemo = (stock) => {
+    if (onUpdateStock) {
+      onUpdateStock({ ...stock, memo: memoDraft.trim() });
+    }
+    setEditingMemoCode('');
+  };
+
+  const saveCustomStop = (stock) => {
+    if (onUpdateStock) {
+      const num = parseFloat(stopDraft);
+      onUpdateStock({
+        ...stock,
+        stopPrice: Number.isFinite(num) && num > 0 ? Number(num.toFixed(2)) : 0,
+      });
+    }
+    setEditingStopCode('');
+  };
+
+  const activeCode6 = activeStockCode ? String(activeStockCode).padStart(6, '0') : '';
+
+  return (
+    <div className="battle-grid">
+      {stocks.map((s) => {
+        const code6 = String(s.code || '').padStart(6, '0');
+        const key = s.tailActiveId ? `tail_${s.tailActiveId}` : code6;
+        return (
+          <BattleCardItem
+            key={key}
+            stock={s}
+            tradeLogs={tradeLogs}
+            totalAssets={totalAssets}
+            sentiment={sentiment}
+            noticeRisks={noticeRisks}
+            posRules={posRules}
+            tiltState={tiltState}
+            totalMktVal={totalMktVal}
+            allowedCapPct={allowedCapPct}
+            effHolidayReminder={effHolidayReminder}
+            activeCode6={activeCode6}
+            expandedCode={expandedCode}
+            isInlineExpanded={Boolean(inlineExpandedCodes[key])}
+            onToggleInline={toggleInline}
+            editingMemoCode={editingMemoCode}
+            setEditingMemoCode={setEditingMemoCode}
+            memoDraft={memoDraft}
+            setMemoDraft={setMemoDraft}
+            onSaveMemo={saveMemo}
+            editingStopCode={editingStopCode}
+            setEditingStopCode={setEditingStopCode}
+            stopDraft={stopDraft}
+            setStopDraft={setStopDraft}
+            onSaveCustomStop={saveCustomStop}
+            calcOpenCode={calcOpenCode}
+            setCalcOpenCode={setCalcOpenCode}
+            onToggleExpand={onToggleExpand}
+            onUpdateStock={onUpdateStock}
+            onRemoveStock={onRemoveStock}
+            onOpenQuickT={onOpenQuickT}
+            onJumpDiagnosis={onJumpDiagnosis}
+            onJumpIgnition={onJumpIgnition}
+            onJumpTail={onJumpTail}
+            onMoveToReclaim={onMoveToReclaim}
+          />
         );
       })}
     </div>

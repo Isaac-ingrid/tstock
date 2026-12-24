@@ -5,6 +5,21 @@ export const POS_RULES_KEY = 't-pos-rules-v1';
 export const TILT_OVERRIDE_KEY = 't-tilt-override-v1';
 export const RULE_GATE_LEDGER_KEY = 't-rule-gate-ledger-v1';
 
+export const SYSTEM_VIOLATION_TAGS = new Set([
+  'averaging_down',
+  'no_stoploss',
+  'against_trend',
+  'fomo_chase',
+  'late_chase',
+  'lone_wolf',
+  'backrow_laggard',
+  'revenge_trade',
+  't_to_add',
+  't1_illusion_hold',
+  'falling_knife_buy',
+  'pre_holiday_overcap',
+]);
+
 export const DEFAULT_POS_RULES = {
   greenMaxPct: 80,
   yellowMaxPct: 50,
@@ -16,6 +31,13 @@ export const DEFAULT_POS_RULES = {
   weeklyLossLimitPct: 4.0,
   monthlyLossLimitPct: 8.0,
   tiltLockEnabled: true,
+  // 双引擎交易系统可调阈值（优先沿用默认基准参数，可在风控抽屉微调）
+  tailReservePct: 15,
+  ignitionMaxHoldDays: 5,
+  ignitionTimeStopGainPct: 5.0,
+  tailExitCutoffMins: 630, // 10:30（次日尾盘隔夜仓兑现截止时刻）
+  scorecardFreezeWindow: 5,
+  scorecardFreezeAvgR: -0.2,
 };
 
 export function loadPosRules() {
@@ -23,17 +45,24 @@ export function loadPosRules() {
     const raw = localStorage.getItem(POS_RULES_KEY);
     if (!raw) return { ...DEFAULT_POS_RULES };
     const parsed = JSON.parse(raw);
+    const numOr = (val, def) => (val !== undefined && val !== null && val !== '' && Number.isFinite(Number(val)) ? Number(val) : def);
     return {
-      greenMaxPct: Math.min(100, Math.max(10, Number(parsed.greenMaxPct) || DEFAULT_POS_RULES.greenMaxPct)),
-      yellowMaxPct: Math.min(100, Math.max(10, Number(parsed.yellowMaxPct) || DEFAULT_POS_RULES.yellowMaxPct)),
-      redMaxPct: Math.min(100, Math.max(0, Number(parsed.redMaxPct ?? DEFAULT_POS_RULES.redMaxPct))),
-      singleMaxPct: Math.min(100, Math.max(5, Number(parsed.singleMaxPct) || DEFAULT_POS_RULES.singleMaxPct)),
-      riskPerTradePct: Math.min(5, Math.max(0.3, Number(parsed.riskPerTradePct) || DEFAULT_POS_RULES.riskPerTradePct)),
+      greenMaxPct: Math.min(100, Math.max(10, numOr(parsed.greenMaxPct, DEFAULT_POS_RULES.greenMaxPct))),
+      yellowMaxPct: Math.min(100, Math.max(10, numOr(parsed.yellowMaxPct, DEFAULT_POS_RULES.yellowMaxPct))),
+      redMaxPct: Math.min(100, Math.max(0, numOr(parsed.redMaxPct, DEFAULT_POS_RULES.redMaxPct))),
+      singleMaxPct: Math.min(100, Math.max(5, numOr(parsed.singleMaxPct, DEFAULT_POS_RULES.singleMaxPct))),
+      riskPerTradePct: Math.min(5, Math.max(0.3, numOr(parsed.riskPerTradePct, DEFAULT_POS_RULES.riskPerTradePct))),
       maxConsecLosses: Math.min(10, Math.max(1, parseInt(parsed.maxConsecLosses ?? DEFAULT_POS_RULES.maxConsecLosses, 10) || DEFAULT_POS_RULES.maxConsecLosses)),
-      dailyLossLimitPct: Math.min(15, Math.max(0.5, Number(parsed.dailyLossLimitPct ?? DEFAULT_POS_RULES.dailyLossLimitPct) || DEFAULT_POS_RULES.dailyLossLimitPct)),
-      weeklyLossLimitPct: Math.min(25, Math.max(1.0, Number(parsed.weeklyLossLimitPct ?? DEFAULT_POS_RULES.weeklyLossLimitPct) || DEFAULT_POS_RULES.weeklyLossLimitPct)),
-      monthlyLossLimitPct: Math.min(35, Math.max(2.0, Number(parsed.monthlyLossLimitPct ?? DEFAULT_POS_RULES.monthlyLossLimitPct) || DEFAULT_POS_RULES.monthlyLossLimitPct)),
+      dailyLossLimitPct: Math.min(15, Math.max(0.5, numOr(parsed.dailyLossLimitPct, DEFAULT_POS_RULES.dailyLossLimitPct))),
+      weeklyLossLimitPct: Math.min(25, Math.max(1.0, numOr(parsed.weeklyLossLimitPct, DEFAULT_POS_RULES.weeklyLossLimitPct))),
+      monthlyLossLimitPct: Math.min(35, Math.max(2.0, numOr(parsed.monthlyLossLimitPct, DEFAULT_POS_RULES.monthlyLossLimitPct))),
       tiltLockEnabled: parsed.tiltLockEnabled !== undefined ? Boolean(parsed.tiltLockEnabled) : true,
+      tailReservePct: Math.min(40, Math.max(0, numOr(parsed.tailReservePct, DEFAULT_POS_RULES.tailReservePct))),
+      ignitionMaxHoldDays: Math.min(15, Math.max(2, Math.round(numOr(parsed.ignitionMaxHoldDays, DEFAULT_POS_RULES.ignitionMaxHoldDays)))),
+      ignitionTimeStopGainPct: Math.min(15, Math.max(0, numOr(parsed.ignitionTimeStopGainPct, DEFAULT_POS_RULES.ignitionTimeStopGainPct))),
+      tailExitCutoffMins: Math.min(895, Math.max(580, Math.round(numOr(parsed.tailExitCutoffMins, DEFAULT_POS_RULES.tailExitCutoffMins)))),
+      scorecardFreezeWindow: Math.min(15, Math.max(3, Math.round(numOr(parsed.scorecardFreezeWindow, DEFAULT_POS_RULES.scorecardFreezeWindow)))),
+      scorecardFreezeAvgR: Math.min(0, Math.max(-1.0, numOr(parsed.scorecardFreezeAvgR, DEFAULT_POS_RULES.scorecardFreezeAvgR))),
     };
   } catch {
     return { ...DEFAULT_POS_RULES };

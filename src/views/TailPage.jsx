@@ -10,6 +10,7 @@ export default function TailPage({
   cash,
   currentMktVal = null,
   allowedCapPct = 80,
+  posRules = null,
   actives,
   wbLatest,
   tiltState = null,
@@ -31,6 +32,7 @@ export default function TailPage({
         cash={cash}
         currentMktVal={currentMktVal}
         allowedCapPct={allowedCapPct}
+        posRules={posRules}
         actives={actives}
         wbLatest={wbLatest}
         tiltState={tiltState}

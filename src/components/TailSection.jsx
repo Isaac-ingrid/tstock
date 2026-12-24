@@ -3,7 +3,8 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { f2, pct, money, toastOk, toastWarn, toastErr } from '../services/utils.js';
 import { getUpcomingHolidayReminder, syncRemoteTradeCalendar, getCNClock, isAShareTradeDay } from '../services/calendar.js';
-import { evaluatePreTradeHolidayGuard } from '../services/risk.js';
+import { evaluatePreTradeHolidayGuard, loadPosRules } from '../services/risk.js';
+import { computeOneRSizing } from '../services/tradingSystem.js';
 import { getTailBuyCandidates } from '../services/tail.js';
 import {
   runTailScan,
@@ -20,6 +21,7 @@ export default function TailSection({
   cash = null,
   currentMktVal = null,
   allowedCapPct = 80,
+  posRules = null,
   actives = [],
   wbLatest,
   tiltState = null,
@@ -36,6 +38,20 @@ export default function TailSection({
 }) {
   const assetsNum = Math.max(1, Number(totalAssets) || 100000);
   const tenPctBudget = assetsNum * 0.10;
+  const effPosRules = useMemo(() => posRules || loadPosRules(), [posRules]);
+  const heldSharesByCode = useMemo(() => {
+    const m = new Map();
+    (pool || []).forEach((s) => {
+      const c6 = String(s?.code || '').padStart(6, '0');
+      if (c6) m.set(c6, (m.get(c6) || 0) + (+s.shares || 0));
+    });
+    (actives || []).forEach((a) => {
+      if (!a || a.status === 'closed') return;
+      const c6 = String(a.code || '').padStart(6, '0');
+      if (c6) m.set(c6, (m.get(c6) || 0) + (+a.shares || 0));
+    });
+    return m;
+  }, [pool, actives]);
   const [inputPrices, setInputPrices] = useState({});
   const [inputQtys, setInputQtys] = useState({});
   const [exitPrices, setExitPrices] = useState({});
@@ -663,6 +679,20 @@ export default function TailSection({
             const defaultQty = inputQtys[cand.code] !== undefined ? inputQtys[cand.code] : cand.recShares;
             const curBuyPx = parseFloat(defaultPrice) || cand.price || 0;
             const curBuyQty = parseInt(defaultQty, 10) || 0;
+            const candCode6 = String(cand.code || '').padStart(6, '0');
+            const heldShares = heldSharesByCode.get(candCode6) || 0;
+            const tailOneR = computeOneRSizing({
+              stock: { ...cand, shares: heldShares, isTailActive: true, stop: cand.stop, tp1: cand.tp1 },
+              entryPrice: curBuyPx,
+              stopPrice: cand.stop,
+              totalAssets: assetsNum,
+              availableCash: cash,
+              currentMktVal: effectiveCurrentMkt,
+              allowedCapPct,
+              posRules: effPosRules,
+              isTailBuy: true,
+            });
+            const oneRLot = Math.min(cand.recShares || Infinity, tailOneR.recommendedShares || 0);
             const candHolidayGuard = evaluatePreTradeHolidayGuard({
               currentMkt: effectiveCurrentMkt,
               buyAmt: Math.max(0, curBuyPx * curBuyQty),
@@ -808,6 +838,16 @@ export default function TailSection({
                       />
                     </div>
                     <div className="tcc-pills">
+                      {oneRLot >= 100 && (
+                        <button
+                          type="button"
+                          className="tcc-pill"
+                          title={`按 1R 以损定仓(止损 ¥${f2(cand.stop)})与 10% 尾盘单票上限取严`}
+                          onClick={() => handleQtyChange(cand.code, oneRLot)}
+                        >
+                          1R定仓({oneRLot})
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="tcc-pill"
@@ -886,6 +926,28 @@ export default function TailSection({
               const defaultQty = inputQtys[cand.code] !== undefined ? inputQtys[cand.code] : cand.halfShares;
               const curBuyPx = parseFloat(defaultPrice) || cand.price || 0;
               const curBuyQty = parseInt(defaultQty, 10) || 0;
+              const extraOneR = isOpen
+                ? computeOneRSizing({
+                    stock: {
+                      ...cand,
+                      shares: heldSharesByCode.get(String(cand.code || '').padStart(6, '0')) || 0,
+                      isTailActive: true,
+                      stop: cand.stop,
+                      tp1: cand.tp1,
+                    },
+                    entryPrice: curBuyPx,
+                    stopPrice: cand.stop,
+                    totalAssets: assetsNum,
+                    availableCash: cash,
+                    currentMktVal: effectiveCurrentMkt,
+                    allowedCapPct,
+                    posRules: effPosRules,
+                    isTailBuy: true,
+                  })
+                : null;
+              const extraOneRLot = extraOneR
+                ? Math.min(cand.recShares || Infinity, extraOneR.recommendedShares || 0)
+                : 0;
               const extraHolidayGuard = isOpen
                 ? evaluatePreTradeHolidayGuard({
                     currentMkt: effectiveCurrentMkt,
@@ -999,6 +1061,17 @@ export default function TailSection({
                           />
                         </div>
                         <div className="tcc-pills">
+                          {extraOneRLot >= 100 && (
+                            <button
+                              type="button"
+                              className="tcc-pill"
+                              style={{ borderColor: 'var(--info-b)', color: 'var(--info-d)', background: 'var(--info-bg)', fontWeight: 700 }}
+                              title={`按 1R (${extraOneR?.riskPct}% = ¥${money(extraOneR?.oneRAmount || 0)}) 以损定仓并受尾盘单票上限约束`}
+                              onClick={() => handleQtyChange(cand.code, extraOneRLot)}
+                            >
+                              1R定仓({extraOneRLot})
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="tcc-pill"

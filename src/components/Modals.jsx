@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
-import { f2, money, getTodayTStatus, toastWarn, playAlertTone, calculateAShareFees, isValidAShareLot } from '../services/utils.js';
+import { f2, money, todayStr, getTodayTStatus, toastWarn, playAlertTone, calculateAShareFees, isValidAShareLot } from '../services/utils.js';
 import { getCNClock, getUpcomingHolidayReminder, getTradingClockSnapshot, syncRemoteTradeCalendar } from '../services/calendar.js';
 import { calc, computeLeadingMomentum } from '../services/api.js';
 import { evaluateChannelHoldingDiscipline, evaluateHolidayPositionGuard, evaluatePreTradeHolidayGuard, evaluatePreTradeDisciplineGuard } from '../services/risk.js';
+import { resolveStockTradePlan, computeOneRSizing, evaluateHoldingLifecycle } from '../services/tradingSystem.js';
 import RiskConfirmCard from './RiskConfirmCard.jsx';
 
 /* 1. 快捷记T弹窗（含单日防上头熔断锁保护与节前控仓黄牌二次确认） */
@@ -20,8 +21,12 @@ export function QuickTModal({
   onConfirm,
 }) {
   if (!modalData || !modalData.open) return null;
+  const modalKey = modalData.stock
+    ? `${modalData.stock.tailActiveId || modalData.stock.code}_${modalData.defaultDir || ''}`
+    : 'closed';
   return (
     <QuickTModalInner
+      key={modalKey}
       modalData={modalData}
       tradeLogs={tradeLogs}
       tiltState={tiltState}
@@ -51,9 +56,22 @@ function QuickTModalInner({
   onConfirm,
 }) {
   const stock = modalData.stock || {};
-  const todayT = getTodayTStatus(stock, tradeLogs);
   const { defaultDir, defaultPx, defaultQty } = modalData;
   const totalHeld = stock.shares || 0;
+  const isVirtualTailOnly = Boolean(stock?.isTailActive && !stock?.inPool);
+  const todayT = isVirtualTailOnly
+    ? (() => {
+        const unlocked = !stock.entryDate || String(stock.entryDate) < todayStr();
+        return {
+          sellableShares: unlocked ? totalHeld : 0,
+          t1LockedShares: unlocked ? 0 : totalHeld,
+          todayBoughtShares: unlocked ? 0 : totalHeld,
+          unclosedShares: 0,
+          isFirstDayLocked: !unlocked && totalHeld > 0,
+          hasBuyToday: !unlocked && totalHeld > 0,
+        };
+      })()
+    : getTodayTStatus(stock, tradeLogs);
   const isTiltLocked = Boolean(tiltState?.isLocked);
 
   let c = null;
@@ -63,6 +81,7 @@ function QuickTModalInner({
   const rawInitBuy = defaultDir === '直接买入' || defaultDir === '买入' || defaultDir === '买入建仓' || defaultDir === '买入加仓';
 
   const resolvedInitDir = (() => {
+    if (isVirtualTailOnly) return '直接卖出';
     if (rawInitSell) return '直接卖出';
     if (isTiltLocked) {
       return totalHeld > 0 ? '直接卖出' : '倒T';
@@ -83,6 +102,8 @@ function QuickTModalInner({
 
   const initCostPx = stock.cost ? String(stock.cost) : (stock.price ? String(stock.price) : '');
   const initSellPx = defaultPx || stock.price || '';
+  const tradePlan = resolveStockTradePlan(stock, c, posRules);
+  const holdingLifecycle = evaluateHoldingLifecycle(stock, { tradeLogs, calcSnap: c, posRules });
 
   const [buyPx, setBuyPx] = useState(
     isInitSell
@@ -98,13 +119,28 @@ function QuickTModalInner({
         ? ((+stock.price || 0) * 1.02).toFixed(2)
         : (defaultPx || stock.price)
   );
-  const [qty, setQty] = useState(
-    defaultQty !== undefined
-      ? defaultQty
-      : isInitSell
-        ? (todayT.sellableShares > 0 ? todayT.sellableShares : 100)
-        : (isInitBuy && totalHeld > 0 ? 500 : 100)
+  const [stopPxInput, setStopPxInput] = useState(
+    tradePlan.stopPrice > 0 ? f2(tradePlan.stopPrice) : ''
   );
+  const [qty, setQty] = useState(() => {
+    if (defaultQty !== undefined) return defaultQty;
+    if (isInitSell) return todayT.sellableShares > 0 ? todayT.sellableShares : (isVirtualTailOnly ? 0 : 100);
+    if (isInitBuy && totalHeld === 0) {
+      const initSizing = computeOneRSizing({
+        stock,
+        calcSnap: c,
+        entryPrice: defaultPx || stock.price || tradePlan.refPrice,
+        stopPrice: tradePlan.stopPrice,
+        totalAssets,
+        availableCash,
+        currentMktVal,
+        allowedCapPct,
+        posRules,
+      });
+      if (initSizing.recommendedShares >= 100) return initSizing.recommendedShares;
+    }
+    return isInitBuy && totalHeld > 0 ? 500 : 100;
+  });
 
   const channelDisc = evaluateChannelHoldingDiscipline(stock, {
     tradeLogs,
@@ -135,6 +171,24 @@ function QuickTModalInner({
     ? Math.round(((totalHeld * (+stock.cost || 0) + buyAmt + feeBuy) / newHeldBuy) * 100) / 100
     : b;
   const costDiffBuy = totalHeld > 0 ? (newWeightedCostBuy - (+stock.cost || 0)) : 0;
+  const rawStopStr = String(stopPxInput ?? '').trim();
+  const rawStopNum = rawStopStr !== '' ? parseFloat(rawStopStr) : 0;
+  const parsedStopPx = rawStopStr !== ''
+    ? (Number.isFinite(rawStopNum) ? rawStopNum : 0)
+    : (tradePlan.stopPrice || c?.slA || stock?.manual?.stop || 0);
+  const sizing = computeOneRSizing({
+    stock,
+    calcSnap: c,
+    entryPrice: b > 0 ? b : (stock.price || tradePlan.refPrice),
+    stopPrice: parsedStopPx,
+    totalAssets,
+    availableCash,
+    currentMktVal,
+    allowedCapPct,
+    posRules,
+  });
+  const qtyRisk = sizing.evalForQty(q);
+
   const preBuyHolidayGuard = evaluatePreTradeHolidayGuard({
     currentMkt: currentMktVal,
     buyAmt: isDirectBuy && b > 0 && q > 0 ? buyAmt : 0,
@@ -151,7 +205,7 @@ function QuickTModalInner({
     currentMktVal,
     allowedCapPct,
     posRules,
-    stopPrice: c?.stop || stock?.manual?.stop || 0,
+    stopPrice: parsedStopPx,
     logs: tradeLogs,
   });
 
@@ -171,10 +225,18 @@ function QuickTModalInner({
       return;
     }
 
+    if (isVirtualTailOnly && !isDirectSell) {
+      toastWarn('⚡ 尾盘隔夜独立仓仅允许直接卖出兑现，禁止正T/倒T/加仓串味');
+      return;
+    }
+
     if (isDirectBuy) {
       const hardErrors = [];
       if (b <= 0 || q <= 0) hardErrors.push('请输入有效的买入价格与股数');
       if (q > 0 && !isValidAShareLot(q)) hardErrors.push('受 A 股交易规则限制，买入股数必须为 100 股整数倍');
+      if (rawStopStr !== '' && (!Number.isFinite(rawStopNum) || rawStopNum <= 0 || (b > 0 && rawStopNum >= b))) {
+        hardErrors.push(`硬止损价（¥${rawStopStr}）必须大于 0 且严格低于买入价（¥${f2(b)}）`);
+      }
       const needCash = Math.round((buyAmt + feeBuy) * 100) / 100;
       if (availableCash !== null && Number.isFinite(Number(availableCash)) && needCash > Number(availableCash) + 0.01) {
         hardErrors.push(
@@ -194,6 +256,10 @@ function QuickTModalInner({
       } else if (c?.intradayDistLock) {
         warnings.push(`分时处于均线破位反压/OBV持续派发状态（偏离均线 ${c.vsAvg != null ? c.vsAvg.toFixed(2) : '—'}%），严禁盲目抄底接飞刀`);
         overrideTags.push('falling_knife_buy');
+      }
+      if (totalHeld > 0 && holdingLifecycle?.forbidPositiveT) {
+        warnings.push('【尾盘隔夜铁律】该持仓属「尾盘隔夜快刀」，次日应冲高止盈或果断了结，严禁补仓熬成被动底仓');
+        overrideTags.push('t1_illusion_hold');
       }
       if (totalHeld > 0 && channelDisc?.forbidAddPosition) {
         warnings.push(channelDisc.forbidReason);
@@ -217,6 +283,7 @@ function QuickTModalInner({
         dir: totalHeld > 0 ? '买入加仓' : '买入建仓',
         buy: b,
         qty: q,
+        stopPriceOverride: parsedStopPx > 0 ? parsedStopPx : 0,
         newShares: newHeldBuy,
         newCost: newWeightedCostBuy,
         overrideTags: Array.from(new Set(overrideTags)),
@@ -284,16 +351,29 @@ function QuickTModalInner({
         netDiff: netDiffT,
         newCost: newCostT
       };
-      if (dir === '正T' && (c?.brokenLock || c?.intradayDistLock)) {
-        const tWarn = c.brokenLock
-          ? `当前标的已触发【技术破位防套锁】（${c.breakDesc || '失守支撑'}），严禁逆势正T低吸接飞刀`
-          : `当前处于【分时均线破位反压/OBV派发】弱势格局，严禁逆势做正T抄底（建议改做直接卖出或逢反抽倒T减仓）`;
-        setRiskGate({
-          hardErrors: [],
-          warnings: [tWarn],
-          pendingPayload: { ...tPayload, overrideTags: ['falling_knife_buy'] },
-        });
-        return;
+      if (dir === '正T') {
+        const tWarnings = [];
+        const tOverrideTags = [];
+        if (holdingLifecycle?.forbidPositiveT) {
+          tWarnings.push('【尾盘隔夜铁律】尾盘隔夜持仓次日只做冲高止盈或果断了结，严禁水下做正T被动加仓熬成股东');
+          tOverrideTags.push('t_to_add', 't1_illusion_hold');
+        }
+        if (c?.brokenLock || c?.intradayDistLock) {
+          tWarnings.push(
+            c.brokenLock
+              ? `当前标的已触发【技术破位防套锁】（${c.breakDesc || '失守支撑'}），严禁逆势正T低吸接飞刀`
+              : `当前处于【分时均线破位反压/OBV派发】弱势格局，严禁逆势做正T抄底（建议改做直接卖出或逢反抽倒T减仓）`
+          );
+          tOverrideTags.push('falling_knife_buy');
+        }
+        if (tWarnings.length > 0) {
+          setRiskGate({
+            hardErrors: [],
+            warnings: tWarnings,
+            pendingPayload: { ...tPayload, overrideTags: Array.from(new Set(tOverrideTags)) },
+          });
+          return;
+        }
       }
       onConfirm(tPayload);
     }
@@ -349,14 +429,30 @@ function QuickTModalInner({
             </div>
           )}
 
+          {!isTiltLocked && (isDirectBuy || dir === '正T') && holdingLifecycle?.forbidPositiveT && (
+            <div style={{
+              padding: '8px 11px',
+              marginBottom: '12px',
+              borderRadius: '7px',
+              background: 'var(--risk-bg)',
+              border: '1px solid var(--risk-b)',
+              color: 'var(--risk-d)',
+              fontSize: '11.5px',
+              lineHeight: 1.55
+            }}>
+              <b>🚫 尾盘隔夜防串味锁：</b>
+              该标的属「尾盘隔夜快刀」，次日早盘应果断冲高兑现或弱势了结回笼现金，<b>严禁水下正T/补仓被动熬成深套底仓</b>（建议切至「📤 卖出」）。
+            </div>
+          )}
+
           {!isTiltLocked && (isDirectBuy || dir === '正T') && (channelDisc?.forbidAddPosition || channelDisc?.warn3Red) && (
             <div style={{
               padding: '8px 11px',
               marginBottom: '12px',
               borderRadius: '7px',
               background: channelDisc.forbidAddPosition ? 'var(--up-bg)' : 'var(--warn-bg)',
-              border: `1px solid ${channelDisc.forbidAddPosition ? '#f87171' : '#fb923c'}`,
-              color: channelDisc.forbidAddPosition ? 'var(--up-d)' : '#9a3412',
+              border: `1px solid ${channelDisc.forbidAddPosition ? 'var(--up-b)' : 'var(--warn-b)'}`,
+              color: channelDisc.forbidAddPosition ? 'var(--up-d)' : 'var(--warn-d)',
               fontSize: '11.5px',
               lineHeight: 1.55
             }}>
@@ -365,60 +461,86 @@ function QuickTModalInner({
             </div>
           )}
 
+          {isVirtualTailOnly && (
+            <div style={{
+              padding: '8px 11px',
+              marginBottom: '12px',
+              borderRadius: '7px',
+              background: 'var(--warn-bg)',
+              border: '1px solid var(--warn-b)',
+              color: 'var(--warn-d)',
+              fontSize: '11.5px',
+              lineHeight: 1.55
+            }}>
+              <b>⚡ 尾盘隔夜独立仓交割模式：</b>
+              当前标的为「尾盘黑马」隔夜独立持仓，支持<b>全仓或分批减仓兑现</b>；系统已锁定「正T / 倒T / 买入」防止隔夜快刀串味成底仓。
+            </div>
+          )}
+
           {/* 四向操作选项卡（窄屏下自动切换为 2×2 大拇指网格） */}
           <div className="modal-dir-tabs qt-dir-tabs" style={{ display: 'flex', gap: '6px', marginBottom: '14px' }}>
             <button
               type="button"
+              disabled={isVirtualTailOnly}
               className={`m-dir-btn ${dir === '正T' ? 'active' : ''}`}
               style={{
                 flex: 1, padding: '7px 0', borderRadius: '7px', fontWeight: 700, fontSize: '12px',
                 border: '1px solid', borderColor: dir === '正T' ? 'var(--down)' : 'var(--line)',
                 background: dir === '正T' ? 'var(--down-bg)' : 'var(--card)',
                 color: dir === '正T' ? 'var(--down)' : 'var(--sub)',
-                opacity: isTiltLocked ? 0.55 : 1
+                opacity: isVirtualTailOnly ? 0.42 : isTiltLocked ? 0.55 : 1,
+                cursor: isVirtualTailOnly ? 'not-allowed' : 'pointer',
               }}
               onClick={() => {
+                if (isVirtualTailOnly) return;
                 setDir('正T');
                 setBuyPx(stock.price ? String(stock.price) : '');
                 setSellPx(((+stock.price || 0) * 1.02).toFixed(2));
               }}
             >
-              {isTiltLocked ? '🔒 正T' : '🟢 正T'}
+              {isVirtualTailOnly || isTiltLocked ? '🔒 正T' : '🟢 正T'}
             </button>
             <button
               type="button"
+              disabled={isVirtualTailOnly}
               className={`m-dir-btn ${dir === '倒T' ? 'active' : ''}`}
               style={{
                 flex: 1, padding: '7px 0', borderRadius: '7px', fontWeight: 700, fontSize: '12px',
                 border: '1px solid', borderColor: dir === '倒T' ? 'var(--up)' : 'var(--line)',
                 background: dir === '倒T' ? 'var(--up-bg)' : 'var(--card)',
-                color: dir === '倒T' ? 'var(--up)' : 'var(--sub)'
+                color: dir === '倒T' ? 'var(--up)' : 'var(--sub)',
+                opacity: isVirtualTailOnly ? 0.42 : 1,
+                cursor: isVirtualTailOnly ? 'not-allowed' : 'pointer',
               }}
               onClick={() => {
+                if (isVirtualTailOnly) return;
                 setDir('倒T');
                 setSellPx(stock.price ? String(stock.price) : '');
                 setBuyPx(((+stock.price || 0) * 0.98).toFixed(2));
               }}
             >
-              🔴 倒T
+              {isVirtualTailOnly ? '🔒 倒T' : '🔴 倒T'}
             </button>
             <button
               type="button"
+              disabled={isVirtualTailOnly}
               className={`m-dir-btn ${isDirectBuy ? 'active' : ''}`}
               style={{
                 flex: 1.15, padding: '7px 0', borderRadius: '7px', fontWeight: 700, fontSize: '12px',
                 border: '1px solid', borderColor: isDirectBuy ? '#1677ff' : 'var(--line)',
                 background: isDirectBuy ? 'var(--info-bg)' : 'var(--card)',
                 color: isDirectBuy ? '#1677ff' : 'var(--sub)',
-                opacity: isTiltLocked ? 0.55 : 1
+                opacity: isVirtualTailOnly ? 0.42 : isTiltLocked ? 0.55 : 1,
+                cursor: isVirtualTailOnly ? 'not-allowed' : 'pointer',
               }}
               onClick={() => {
+                if (isVirtualTailOnly) return;
                 setDir('直接买入');
                 if (stock.price) setBuyPx(String(stock.price));
                 if (!qty || qty <= 0) setQty(totalHeld > 0 ? 500 : 1000);
               }}
             >
-              {isTiltLocked ? '🔒 禁买' : '📥 买入 (建/加)'}
+              {isVirtualTailOnly || isTiltLocked ? '🔒 禁买' : '📥 买入 (建/加)'}
             </button>
             <button
               type="button"
@@ -518,7 +640,36 @@ function QuickTModalInner({
                     style={{ width: '100%', minHeight: '34px', padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--line)' }}
                   />
                   <div className="qt-quick-chips">
-                    {(totalHeld > 0 ? [100, 500, 1000] : [500, 1000, 2000]).map(n => (
+                    {sizing.recommendedShares >= 100 && (
+                      <button
+                        type="button"
+                        className="qt-chip buy"
+                        title={`按单笔风险 ${sizing.riskPct}% (1R=¥${money(sizing.oneRAmount)}) 与 ${sizing.limitingLabel} 计算标准整手`}
+                        onClick={() => setQty(sizing.recommendedShares)}
+                      >
+                        1R定仓({sizing.recommendedShares})
+                      </button>
+                    )}
+                    {sizing.halfRShares >= 100 && sizing.halfRShares !== sizing.recommendedShares && (
+                      <button
+                        type="button"
+                        className="qt-chip"
+                        onClick={() => setQty(sizing.halfRShares)}
+                      >
+                        0.5R试错({sizing.halfRShares})
+                      </button>
+                    )}
+                    {(sizing.dipsIntoTailAmmo || qtyRisk.qtyDipsIntoTailAmmo) && sizing.safePreTailShares >= 100 && (
+                      <button
+                        type="button"
+                        className="qt-chip"
+                        title={`保留 ${sizing.tailReservePct}% 尾盘隔夜机动弹药后的安全可买股数`}
+                        onClick={() => setQty(sizing.safePreTailShares)}
+                      >
+                        留尾盘金({sizing.safePreTailShares})
+                      </button>
+                    )}
+                    {(sizing.recommendedShares < 100 ? [100, 500, 1000] : [100]).map(n => (
                       <button
                         key={n}
                         type="button"
@@ -539,6 +690,68 @@ function QuickTModalInner({
                     )}
                   </div>
                 </div>
+              </div>
+
+              {/* 建仓契约硬止损锚点 + 1R 以损定仓实时风险标尺 */}
+              <div
+                style={{
+                  padding: '8px 11px',
+                  marginBottom: '10px',
+                  borderRadius: '7px',
+                  background: 'var(--surface)',
+                  border: '1px solid var(--line2)',
+                  fontSize: '11.5px',
+                  lineHeight: 1.55,
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                  <span>
+                    <b style={{ color: 'var(--text)' }}>{tradePlan.sourceLabel}</b>
+                    <span style={{ color: 'var(--sub)', marginLeft: '6px' }}>
+                      T1目标 <b className="num-mono" style={{ color: 'var(--safe-d)' }}>¥{f2(qtyRisk.tp1)}</b>
+                      {tradePlan.maxHoldDays ? ` · 观察期 ≤${tradePlan.maxHoldDays}日` : ''}
+                    </span>
+                  </span>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--sub)' }}>
+                    <span>硬止损 ¥</span>
+                    <input
+                      type="number"
+                      step="0.01"
+                      aria-label="本次建仓硬止损价格"
+                      value={stopPxInput}
+                      onChange={(e) => setStopPxInput(e.target.value)}
+                      placeholder={f2(sizing.stopPrice)}
+                      style={{
+                        width: '74px',
+                        padding: '2px 6px',
+                        borderRadius: '4px',
+                        border: '1px solid var(--line2)',
+                        background: 'var(--card)',
+                        color: 'var(--risk-d)',
+                        fontWeight: 700,
+                        fontFamily: 'var(--font-mono)',
+                      }}
+                    />
+                  </label>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', marginTop: '4px', color: 'var(--sub)' }} className="num-mono">
+                  <span>
+                    1R预算 <b>¥{money(sizing.oneRAmount)}</b> ({sizing.riskPct}%) → 建议 <b>{sizing.recommendedShares}股</b> ({sizing.limitingLabel})
+                  </span>
+                  <span style={{ color: qtyRisk.actualRiskR > 1.15 ? 'var(--risk-d)' : 'var(--text)', fontWeight: 700 }}>
+                    本单止损风险 ¥{money(qtyRisk.actualRiskAmt)} ({qtyRisk.actualRiskR}R) · 盈亏比 1:{qtyRisk.rrRatio}
+                  </span>
+                </div>
+                {sizing.explicitStopInvalid && (
+                  <div style={{ marginTop: '3px', color: 'var(--risk-d)', fontSize: '11px', fontWeight: 600 }}>
+                    ⚠️ 硬止损价（¥{rawStopStr}）须严格低于买入价（¥{f2(b)}），请重新设定有效防守线。
+                  </div>
+                )}
+                {qtyRisk.qtyDipsIntoTailAmmo && (
+                  <div style={{ marginTop: '3px', color: 'var(--warn-d)', fontSize: '11px' }}>
+                    ⚡ 提示：当前在 14:30 前动用现金将占用 {sizing.tailReservePct}% 尾盘隔夜预留弹药（¥{money(sizing.tailReserveAmt)}），若今日计划做尾盘隔夜可点「留尾盘金」。
+                  </div>
+                )}
               </div>
 
               {/* 实时买入/加仓试算面板 */}

@@ -2,7 +2,8 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { f2, money, todayStr, toastOk, toastErr, copyPlain } from '../services/utils.js';
 import { fetchCoachConfig, testCoachConnection, fetchCoachReview, MKT } from '../services/api.js';
 import { resolveSystemBenchmark, auditTradeExecution, computeDisciplineScorecard, computeWeeklyPerformanceDigest, buildWeeklyDigestMarkdown } from '../services/ledger.js';
-import { computeAccountDrawdownCircuitBreaker, computeRuleAdherenceStats } from '../services/risk.js';
+import { computeAccountDrawdownCircuitBreaker, computeRuleAdherenceStats, loadPosRules, SYSTEM_VIOLATION_TAGS } from '../services/risk.js';
+import { computeDualEngineScorecard } from '../services/tradingSystem.js';
 
 /* 结构化交易失误归因基因字典 */
 export const MISTAKE_DICTIONARY = [
@@ -34,16 +35,7 @@ const FIVE_STEP_PILLS = [
   { id: 'reclaim', label: '⑤ 破位不扛·收复再看', tip: '离场后不情绪化死补，等重站稳关键位再纳回观察' },
 ];
 
-const VIOLATION_TAG_SET = new Set([
-  'averaging_down',
-  'no_stoploss',
-  'against_trend',
-  'fomo_chase',
-  'late_chase',
-  'lone_wolf',
-  'backrow_laggard',
-  'revenge_trade',
-]);
+const PURE_OPEN_BUY_DIRS = new Set(['买入建仓', '底仓建仓', '买入加仓', '直接买入', '尾盘买入']);
 
 function FiveStepPracticePanel({ logs = [] }) {
   const today = todayStr();
@@ -69,12 +61,18 @@ function FiveStepPracticePanel({ logs = [] }) {
   };
 
   const stats = useMemo(() => {
-    const valid = (logs || []).filter((lg) => lg && Number.isFinite(+lg.net));
+    const valid = (logs || []).filter(
+      (lg) => lg && Number.isFinite(+lg.net) && !PURE_OPEN_BUY_DIRS.has(String(lg.dir || ''))
+    );
     const cleanLogs = [];
     const brokenLogs = [];
     valid.forEach((lg) => {
-      const tags = Array.isArray(lg.mistakes) ? lg.mistakes : [];
-      const violated = tags.some((t) => VIOLATION_TAG_SET.has(t));
+      const tags = Array.isArray(lg.mistakeTags)
+        ? lg.mistakeTags
+        : Array.isArray(lg.mistakes)
+        ? lg.mistakes
+        : [];
+      const violated = tags.some((t) => SYSTEM_VIOLATION_TAGS.has(t));
       if (violated) brokenLogs.push(lg);
       else cleanLogs.push(lg);
     });
@@ -193,6 +191,128 @@ function FiveStepPracticePanel({ logs = [] }) {
   );
 }
 
+function DualEngineScorecardPanel({ logs = [], pool = [], totalAssets = 100000, posRules = null }) {
+  const card = useMemo(
+    () => computeDualEngineScorecard(logs, { pool, totalAssets, posRules: posRules || loadPosRules() }),
+    [logs, pool, totalAssets, posRules]
+  );
+
+  const fmtSignedMoney = (v) => `${v >= 0 ? '+' : '-'}¥${money(Math.abs(v))}`;
+  const fmtSignedR = (v) => (v === null || v === undefined ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(2)}R`);
+
+  const cells = [
+    {
+      key: 'ign',
+      title: '引擎 A1 · 横盘起爆波段结算',
+      sub: '按锁定的起爆/抄底契约止盈止损',
+      stat: card.ignitionSwing,
+      accent: 'var(--info)',
+    },
+    {
+      key: 't0',
+      title: '引擎 A2 · 持仓日内做T降本 α',
+      sub: '验证做T是否在持续增厚底仓安全垫',
+      stat: card.intradayT,
+      accent: 'var(--accent)',
+    },
+    {
+      key: 'tail',
+      title: '引擎 B · 尾盘隔夜次日兑现',
+      sub: '14:30潜伏 → T+1早盘冲高快进快出',
+      stat: card.tailOvernight,
+      accent: 'var(--warn)',
+    },
+    ...(card.longSwing?.count > 0
+      ? [
+          {
+            key: 'long',
+            title: '稳健底仓 · 中线波段结算',
+            sub: '非起爆/非尾盘的长线底仓平仓',
+            stat: card.longSwing,
+            accent: 'var(--safe)',
+          },
+        ]
+      : []),
+  ];
+
+  return (
+    <section className="card" style={{ padding: '14px 16px', marginBottom: '12px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '10px' }}>
+        <div>
+          <div style={{ fontSize: '14px', fontWeight: 800, color: 'var(--text)' }}>
+            🎯 我的双引擎交易系统 · 实盘 R 倍数能力圈账单
+          </div>
+          <div style={{ fontSize: '12px', color: 'var(--sub)', marginTop: '2px' }}>
+            把「起爆潜伏波段 + 日内做T降本」与「尾盘隔夜快刀」分开记账，用真实 R 倍数检验哪一招是你的稳定提款机
+          </div>
+        </div>
+        <span
+          className="num-mono"
+          style={{
+            fontSize: '11.5px',
+            padding: '3px 10px',
+            borderRadius: '6px',
+            fontWeight: 700,
+            background: 'var(--surface)',
+            color: 'var(--text)',
+            border: '1px solid var(--line2)',
+          }}
+          title={card.hasHistoricalFallbackR ? '新成交已自动固化下单时1R，早期历史流水按当前1R折算' : '各笔成交按实盘固化1R核算'}
+        >
+          1R 风险基准 = ¥{money(card.oneRAmount)} ({card.riskPct}%){card.hasHistoricalFallbackR ? ' · 含历史折算' : ''}
+        </span>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
+        {cells.map((c) => {
+          const st = c.stat;
+          const clr = st.count === 0 ? 'var(--sub)' : st.netSum >= 0 ? 'var(--up)' : 'var(--down)';
+          return (
+            <div
+              key={c.key}
+              style={{
+                padding: '10px 12px',
+                borderRadius: '8px',
+                background: 'var(--surface)',
+                border: '1px solid var(--line)',
+                borderLeft: `3px solid ${c.accent}`,
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+                <b style={{ fontSize: '12.5px', color: 'var(--text)' }}>{c.title}</b>
+                {st.freezeWarn && (
+                  <span
+                    style={{
+                      fontSize: '11px',
+                      fontWeight: 700,
+                      padding: '1px 6px',
+                      borderRadius: '4px',
+                      background: 'var(--risk-bg)',
+                      color: 'var(--risk-d)',
+                      border: '1px solid var(--risk-b)',
+                    }}
+                    title={`近 ${card.freezeWindow || 5} 笔均值低于 ${card.freezeAvgR ?? -0.2}R 红线，建议该策略仓位减半`}
+                  >
+                    近{card.freezeWindow || 5}笔负期望·建议缩量
+                  </span>
+                )}
+              </div>
+              <div className="num-mono" style={{ fontSize: '16px', fontWeight: 800, marginTop: '5px', color: clr }}>
+                {st.count > 0 ? `${fmtSignedMoney(st.netSum)} (${fmtSignedR(st.totalR)})` : '暂无闭环样本'}
+              </div>
+              <div className="num-mono" style={{ fontSize: '11.5px', color: 'var(--sub)', marginTop: '3px' }}>
+                {st.count > 0
+                  ? `样本 ${st.count} 笔 · 胜率 ${st.winRate}% · 单笔期望 ${fmtSignedR(st.avgR)}`
+                  : c.sub}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 function extractLogCode6(lg) {
   if (lg?.code && /^\d{6}$/.test(String(lg.code).trim())) {
     return String(lg.code).trim();
@@ -211,6 +331,7 @@ export default function LedgerSection({
   tailActives = [],
   allowedCapPct = null,
   totalAssets = 100000,
+  posRules = null,
   vaultStatus = null,
   onForceSyncVault,
   onRestoreVault,
@@ -909,7 +1030,9 @@ export default function LedgerSection({
         </div>
       )}
 
-      <FiveStepPracticePanel logs={logs} />
+      <DualEngineScorecardPanel logs={enrichedAllLogs} pool={pool} totalAssets={totalAssets} posRules={posRules} />
+
+      <FiveStepPracticePanel logs={enrichedAllLogs} />
 
       <section className="card ledger-main-card">
         {/* 顶部标题栏 + 本地磁盘双写状态 + 单手操作按钮区 */}

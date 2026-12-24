@@ -6,6 +6,7 @@ import { f2, f3, pct, money, money2, todayStr, toast, toastOk, toastWarn, toastE
 import { pool, savePool, LOG, saveLog } from './state.js';
 import { calc, MKT } from './api.js';
 import { evaluateChannelHoldingDiscipline, auditPreHolidayBuyDiscipline } from './risk.js';
+import { resolveStockTradePlan } from './positionSizing.js';
 
 export function logNet(r){
   if (r && r.net !== undefined && r.net !== null && r.net !== '' && Number.isFinite(Number(r.net))) {
@@ -73,21 +74,32 @@ export function resolveSystemBenchmark({
     }
   }
 
-  // 1. 尾盘隔夜操作优先对齐尾盘契约或持仓预设止盈/止损
-  if (dir === '尾盘买入' || dir === '尾盘平仓') {
+  // 1. 尾盘隔夜 / 横盘起爆 / 深跌抄底统一复用 resolveStockTradePlan 契约基准（日内正T/倒T仍走下方实时做T网格）
+  const tradePlan = hitPool ? resolveStockTradePlan(hitPool, calcSnap) : null;
+  const isTailDir = dir === '尾盘买入' || dir === '尾盘平仓' || dir === '尾盘出清';
+  if (isTailDir || (tradePlan?.engine === 'tail' && dir !== '正T' && dir !== '倒T')) {
     const tails = wbLatest?.tail || [];
     const hitTail = tails.find(
       (x) =>
         (cleanCode && String(x.code).padStart(6, '0') === cleanCode) ||
         (cleanName && x.name && cleanName.includes(x.name))
     );
-    const refBase = +(stock?.cost || stock?.price || hitTail?.price || hitTail?.buyPx || 0);
+    const refBase = +(hitPool?.cost || stock?.cost || stock?.price || hitTail?.price || hitTail?.buyPx || 0);
     sysBuy = +(hitTail?.buyPx || hitTail?.price || refBase || 0).toFixed(2);
-    sysSell1 = +(stock?.tp1 || hitTail?.tp1 || (sysBuy > 0 ? sysBuy * 1.028 : 0)).toFixed(2);
-    sysSell2 = +(stock?.tp2 || hitTail?.tp2 || (sysBuy > 0 ? sysBuy * 1.05 : 0)).toFixed(2);
-    sysStop = +(stock?.stop || hitTail?.stop || (sysBuy > 0 ? sysBuy * 0.98 : 0)).toFixed(2);
-    source = hitTail ? '尾盘策略契约' : '尾盘隔夜预案';
+    sysSell1 = +(tradePlan?.tp1 || stock?.tp1 || hitTail?.tp1 || (sysBuy > 0 ? sysBuy * 1.028 : 0)).toFixed(2);
+    sysSell2 = +(tradePlan?.tp2 || stock?.tp2 || hitTail?.tp2 || (sysBuy > 0 ? sysBuy * 1.05 : 0)).toFixed(2);
+    sysStop = +(tradePlan?.stopPrice || stock?.stop || hitTail?.stop || (sysBuy > 0 ? sysBuy * 0.98 : 0)).toFixed(2);
+    source = hitTail ? '尾盘策略契约' : '尾盘隔夜契约';
     verdict = hitTail?.verdict || '次日早盘冲高兑现';
+  } else if (!sysBuy && tradePlan?.hasExplicitContract && tradePlan.engine === 'ignition' && dir !== '正T' && dir !== '倒T') {
+    if (tradePlan.refPrice > 0) {
+      sysBuy = tradePlan.refPrice;
+      sysSell1 = tradePlan.tp1;
+      sysSell2 = tradePlan.tp2;
+      sysStop = tradePlan.stopPrice;
+      source = tradePlan.sourceLabel;
+      verdict = tradePlan.verdict;
+    }
   }
 
   // 2. 尝试选股引擎契约（仅在尚未命中尾盘且非纯倒T时优先参考，倒T优先采用实时 calc 网格）
@@ -380,6 +392,9 @@ export function auditTradeExecution({
     'pre_holiday_overcap',
     'overcap',
     'single_overcap',
+    'falling_knife_buy',
+    't_to_add',
+    't1_illusion_hold',
   ];
   const resolvedPlan =
     plan === '计划外' || (!plan && finalTags.some((t) => severeAutoTags.includes(t)))
@@ -399,6 +414,7 @@ export function auditTradeExecution({
   if (tagSet.has('t1_illusion_hold')) score -= 18;
   if (tagSet.has('backrow_laggard')) score -= 16;
   if (tagSet.has('no_stoploss') || tagSet.has('t_to_add')) score -= 22;
+  if (tagSet.has('falling_knife_buy')) score -= 22;
   if (tagSet.has('against_trend')) score -= 18;
   if (tagSet.has('revenge_trade')) score -= 22;
   if (tagSet.has('impulse_t')) score -= 14;

@@ -7,8 +7,18 @@ import PositionRiskBar, {
   getAllowedPosCap,
 } from './PositionRiskBar.jsx';
 import { posCalc, fetchQuotes, tcodeFromCode } from '../services/api.js';
-import { f2, money, todayStr, toastOk } from '../services/utils.js';
+import {
+  f2,
+  money,
+  todayStr,
+  toastOk,
+  STOCK_CATEGORIES,
+  CATEGORY_META,
+  resolveStockCategory,
+  resolveStockTier,
+} from '../services/utils.js';
 import { getUpcomingHolidayReminder, syncRemoteTradeCalendar } from '../services/calendar.js';
+import { resolveDailyExecutionPhase } from '../services/tradingSystem.js';
 import DirectMoneyInput from './DirectMoneyInput.jsx';
 
 const RECLAIM_POOL_KEY = 't-reclaim-watch-v1';
@@ -48,6 +58,7 @@ export default function ConsoleSection({
   onCopySinglePlan,
   onJumpDiagnosis,
   onJumpIgnition,
+  onJumpTail,
   fastRefresh = true,
   onToggleFastRefresh,
 }) {
@@ -57,6 +68,7 @@ export default function ConsoleSection({
   const [expandAll, setExpandAll] = useState(false);
   const [internalPosRules, setInternalPosRules] = useState(() => loadPosRules());
   const [calTick, setCalTick] = useState(0);
+  const [clockTick, setClockTick] = useState(0);
   const [reclaimList, setReclaimList] = useState(() => {
     try {
       const raw = localStorage.getItem(RECLAIM_POOL_KEY);
@@ -94,7 +106,7 @@ export default function ConsoleSection({
     const next = [entry, ...reclaimList.filter((x) => x.code !== code6)].slice(0, 20);
     persistReclaim(next);
     if (onRemoveStock) {
-      onRemoveStock(code6, { skipConfirm: true });
+      onRemoveStock(code6, { skipConfirm: true, silentToast: true });
     }
     toastOk(`👁️ 已将 ${entry.name} 移入「破位收复观察池」，待重新站稳 ¥${f2(reclaimPx)} 自动亮灯提醒`);
   };
@@ -161,8 +173,12 @@ export default function ConsoleSection({
     syncRemoteTradeCalendar().then(() => {
       if (mounted) setCalTick((t) => t + 1);
     });
+    const clockTimer = setInterval(() => {
+      setClockTick((t) => t + 1);
+    }, 60000);
     return () => {
       mounted = false;
+      clearInterval(clockTimer);
     };
   }, []);
 
@@ -188,8 +204,8 @@ export default function ConsoleSection({
     if ((groupTab === 'holding' && !hasPos) || (groupTab === 'watch' && hasPos)) {
       setGroupTab('all');
     }
-    const t = matched.tier === 'short' || matched.tier === 'long' ? matched.tier : matched.poolTag === '稳健' ? 'long' : 'short';
-    if (tierFilter !== 'all' && tierFilter !== t) {
+    const cat = resolveStockCategory(matched);
+    if (tierFilter !== 'all' && tierFilter !== cat) {
       setTierFilter('all');
     }
     if (expandedCode) {
@@ -197,12 +213,32 @@ export default function ConsoleSection({
     }
   }, [activeStockCode, pool]);
 
-  // 资金隔离测算 (70% 底仓做T池 vs 30% 超短打板/尾盘机动池)
+  // 当前展开详情抽屉的标的被移除时，自动关闭详情抽屉
+  useEffect(() => {
+    if (!expandedCode) return;
+    const exists = pool.some((s) => String(s.code).padStart(6, '0') === expandedCode);
+    if (!exists) setExpandedCode('');
+  }, [pool, expandedCode]);
+
+  // 支持按 Escape 收起底部完整详情面板
+  useEffect(() => {
+    if (!expandedCode || typeof window === 'undefined') return undefined;
+    const onKeyDown = (e) => {
+      if (e.key !== 'Escape') return;
+      const tag = (document.activeElement?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (document.querySelector('[role="dialog"], dialog[open]')) return;
+      setExpandedCode('');
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [expandedCode]);
+
+  // 资金隔离测算 (70% 长线底仓做T池 vs 30% 短线/尾盘机动池)
   const totalAssetsNum = +totalAssets || 100000;
   const baseCapital = totalAssetsNum * 0.7;
   const tacticalCapital = totalAssetsNum * 0.3;
 
-  const resolveStockTier = (s) => (s?.tier === 'short' || s?.tier === 'long' ? s.tier : s?.poolTag === '稳健' ? 'long' : 'short');
   const baseStocks = useMemo(() => pool.filter((s) => resolveStockTier(s) === 'long'), [pool]);
   const tacticalStocks = useMemo(() => pool.filter((s) => resolveStockTier(s) === 'short'), [pool]);
   const baseMktVal = useMemo(() => baseStocks.reduce((acc, s) => acc + (s.shares || 0) * (s.price || s.cost || 0), 0), [baseStocks]);
@@ -217,15 +253,66 @@ export default function ConsoleSection({
   const baseCash = Math.max(0, baseCapital - baseMktVal);
   const tacticalCash = Math.max(0, tacticalCapital - tacticalMktVal);
 
-  // 按「实盘持仓」vs「自选观察」分组
-  const { holdingList, watchList, holdingMkt, holdingPL } = useMemo(() => {
+  // 将所有未平仓的尾盘隔夜独立持仓同步展示至「尾盘」分类区（与主自选池互不吞没，保持资产与SOP一致）
+  const virtualTailStocks = useMemo(() => {
+    return (tailActives || [])
+      .filter((t) => t && t.status !== 'closed' && (+t.shares || 0) > 0)
+      .map((t) => {
+        const code6 = String(t.code || '').padStart(6, '0');
+        const px = +t.price || +t.cost || 0;
+        const cost = +t.cost || px;
+        return {
+          code: code6,
+          name: t.name || code6,
+          tier: 'short',
+          poolTag: '尾盘',
+          strategyTag: '尾盘隔夜',
+          planStrategy: 'tail',
+          shares: +t.shares || 0,
+          cost,
+          price: px,
+          prevClose: cost,
+          avg: px,
+          tp1: +t.tp1 || 0,
+          tp2: +t.tp2 || 0,
+          stop: +t.stop || 0,
+          stopPrice: +t.stop || 0,
+          isTailActive: true,
+          tailActiveId: t.id,
+          entryDate: t.date || '',
+          inPool: false,
+        };
+      });
+  }, [tailActives]);
+
+  const combinedStocks = useMemo(
+    () => [...pool, ...virtualTailStocks],
+    [pool, virtualTailStocks]
+  );
+
+  // 按「实盘持仓 / 自选观察」与「长线 / 短线 / 尾盘」双维汇总与分类切片
+  const {
+    holdingList,
+    watchList,
+    holdingMkt,
+    holdingPL,
+    catCounts,
+    groupedByCategory,
+    allFilteredPool,
+  } = useMemo(() => {
+    const counts = { long: 0, short: 0, tail: 0 };
     const h = [];
     const w = [];
+    const groups = { long: [], short: [], tail: [] };
+    const filteredPoolItems = [];
     let mkt = 0;
     let pl = 0;
-    pool.forEach((s) => {
-      const t = s.tier === 'short' || s.tier === 'long' ? s.tier : s.poolTag === '稳健' ? 'long' : 'short';
-      if (tierFilter !== 'all' && t !== tierFilter) return;
+
+    combinedStocks.forEach((s) => {
+      const cat = resolveStockCategory(s);
+      counts[cat] += 1;
+      if (tierFilter !== 'all' && cat !== tierFilter) return;
+
       const p = posCalc(s);
       if (p.hasPos) {
         h.push(s);
@@ -234,11 +321,41 @@ export default function ConsoleSection({
       } else {
         w.push(s);
       }
-    });
-    return { holdingList: h, watchList: w, holdingMkt: mkt, holdingPL: pl };
-  }, [pool, tierFilter]);
 
-  const allFiltered = useMemo(() => [...holdingList, ...watchList], [holdingList, watchList]);
+      const matchGroup =
+        groupTab === 'all' ||
+        (groupTab === 'holding' && p.hasPos) ||
+        (groupTab === 'watch' && !p.hasPos);
+      if (matchGroup) {
+        groups[cat].push(s);
+        if (!s.isTailActive) {
+          filteredPoolItems.push(s);
+        }
+      }
+    });
+
+    return {
+      holdingList: h,
+      watchList: w,
+      holdingMkt: mkt,
+      holdingPL: pl,
+      catCounts: counts,
+      groupedByCategory: groups,
+      allFilteredPool: filteredPoolItems,
+    };
+  }, [combinedStocks, tierFilter, groupTab]);
+
+  const allFilteredCount =
+    groupTab === 'holding'
+      ? holdingList.length
+      : groupTab === 'watch'
+      ? watchList.length
+      : holdingList.length + watchList.length;
+
+  const visibleCategories = useMemo(() => {
+    if (tierFilter !== 'all') return [tierFilter];
+    return STOCK_CATEGORIES.filter((cat) => groupedByCategory[cat].length > 0);
+  }, [tierFilter, groupedByCategory]);
 
   const handleToggleExpand = (code6) => {
     const next = expandedCode === code6 ? '' : code6;
@@ -259,6 +376,20 @@ export default function ConsoleSection({
     if (!expandedCode) return null;
     return pool.find((s) => String(s.code).padStart(6, '0') === expandedCode) || null;
   }, [pool, expandedCode]);
+
+  const execPhase = useMemo(
+    () =>
+      resolveDailyExecutionPhase({
+        now: new Date(),
+        pool,
+        tailActives,
+        tradeLogs,
+        totalAssets: totalAssetsNum,
+        cash,
+        posRules,
+      }),
+    [pool, tailActives, tradeLogs, totalAssetsNum, cash, posRules, calTick, clockTick]
+  );
 
   return (
     <section id="secPlan" className="console-v2">
@@ -306,9 +437,9 @@ export default function ConsoleSection({
         <div
           className={`fund-pill long ${tierFilter === 'long' ? 'active' : ''}`}
           onClick={() => setTierFilter((f) => (f === 'long' ? 'all' : 'long'))}
-          title="点击仅看底仓做T区标的（再次点击恢复全部）"
+          title="点击仅看长线底仓标的（再次点击恢复全部）"
         >
-          <span className="fp-title"><i className="fp-dot is-info" />底仓做T池 (70%)</span>
+          <span className="fp-title"><i className="fp-dot is-info" />长线底仓池 (70%)</span>
           <span className="fp-meta num-mono">
             {baseStocks.length}只 · 已用 <b>¥{money(baseMktVal)}</b> · 备用 <b>¥{money(baseCash)}</b>
           </span>
@@ -317,9 +448,9 @@ export default function ConsoleSection({
         <div
           className={`fund-pill short ${tierFilter === 'short' ? 'active' : ''}`}
           onClick={() => setTierFilter((f) => (f === 'short' ? 'all' : 'short'))}
-          title="点击仅看短线机动区标的（再次点击恢复全部）"
+          title="点击仅看短线机动标的（再次点击恢复全部）"
         >
-          <span className="fp-title"><i className="fp-dot is-warn" />短线机动池 (30%)</span>
+          <span className="fp-title"><i className="fp-dot is-warn" />短线/尾盘池 (30%)</span>
           <span className="fp-meta num-mono">
             {tacticalStocks.length}只{tailMktVal > 0 ? '+尾盘' : ''} · 持仓 <b>¥{money(tacticalMktVal)}</b> · 可用 <b>¥{money(tacticalCash)}</b>
           </span>
@@ -352,7 +483,68 @@ export default function ConsoleSection({
         onSelectStock={handleToggleExpand}
       />
 
-      {/* 单行紧凑作战控制栏：分组 Tab + 分层筛选 + 股池维护动作 */}
+      {/* 双引擎分时作战 SOP 导航条（早盘兑现隔夜仓 -> 盘中做T磨成本 -> 尾盘清敞口+隔夜建仓） */}
+      <div className="sys-sop-strip">
+        <div className="sys-sop-main">
+          <span className="sys-sop-phase">{execPhase.phaseLabel}</span>
+          <span className="sys-sop-hint">{execPhase.sopHint}</span>
+        </div>
+        <div className="sys-sop-chips num-mono">
+          {execPhase.pendingTailExitCount > 0 && (
+            <button
+              type="button"
+              className={`sys-sop-chip ${execPhase.overdueTailCount > 0 ? 'is-risk' : 'is-warn'}`}
+              onClick={() => {
+                setGroupTab('holding');
+                setTierFilter('tail');
+              }}
+              title="点击直达待兑现尾盘隔夜持仓"
+            >
+              ⚡ 待兑现尾盘 {execPhase.pendingTailExitCount} 只
+              {execPhase.overdueTailCount > 0 ? ` (超时${execPhase.overdueTailCount})` : ''}
+            </button>
+          )}
+          {execPhase.unclosedTCount > 0 && (
+            <button
+              type="button"
+              className="sys-sop-chip is-risk"
+              onClick={() => {
+                setGroupTab('holding');
+                setTierFilter('all');
+              }}
+              title="当日正T多买筹码尚未平出，14:55前须平仓防变隔夜加仓"
+            >
+              ⚠️ 未平T敞口 {execPhase.unclosedTCount} 只
+            </button>
+          )}
+          {execPhase.timeStopCount > 0 && (
+            <button
+              type="button"
+              className="sys-sop-chip is-warn"
+              onClick={() => {
+                setGroupTab('holding');
+                setTierFilter('all');
+              }}
+              title={`潜伏已满 ${execPhase.ignitionMaxHoldDays || 5} 个交易日仍未起爆，建议腾笼换鸟`}
+            >
+              ⏰ 满{execPhase.ignitionMaxHoldDays || 5}日待换 {execPhase.timeStopCount} 只
+            </button>
+          )}
+          {execPhase.zeroRiskCount > 0 && (
+            <span className="sys-sop-chip is-safe" title="做T降本已将持仓保本价磨至硬止损线下方">
+              🛡️ 零风险底仓 {execPhase.zeroRiskCount} 只
+            </span>
+          )}
+          <span
+            className={`sys-sop-chip ${execPhase.tailAmmoReady ? 'is-info' : ''}`}
+            title={`为 14:30 尾盘隔夜预留的 ${execPhase.tailReservePct ?? 15}% 机动现金水位`}
+          >
+            尾盘弹药线({execPhase.tailReservePct ?? 15}%) ¥{money(execPhase.targetTailAmmo)} {execPhase.tailAmmoReady ? '✓' : '(现金偏紧)'}
+          </span>
+        </div>
+      </div>
+
+      {/* 单行紧凑作战控制栏：持仓/自选状态 Tab + 长线/短线/尾盘三类筛选 + 股池维护动作 */}
       <div className="battle-toolbar">
         <div className="bt-left-cluster">
           <div className="bt-tabs">
@@ -361,7 +553,7 @@ export default function ConsoleSection({
               className={`bt-tab ${groupTab === 'all' ? 'active' : ''}`}
               onClick={() => setGroupTab('all')}
             >
-              全部 <span className="num-mono">{allFiltered.length}</span>
+              全部 <span className="num-mono">{holdingList.length + watchList.length}</span>
             </button>
             <button
               type="button"
@@ -379,7 +571,7 @@ export default function ConsoleSection({
             </button>
           </div>
 
-          <span className="tier-bar" style={{ marginLeft: 0 }}>
+          <span className="tier-bar" style={{ marginLeft: 0 }} role="group" aria-label="策略分类筛选">
             <button
               type="button"
               className={`tier-btn ${tierFilter === 'all' ? 'cur' : ''}`}
@@ -392,20 +584,27 @@ export default function ConsoleSection({
               className={`tier-btn ${tierFilter === 'long' ? 'cur' : ''}`}
               onClick={() => setTierFilter('long')}
             >
-              底仓 <b className="num-mono">{baseStocks.length}</b>
+              长线 <b className="num-mono">{catCounts.long}</b>
             </button>
             <button
               type="button"
               className={`tier-btn ${tierFilter === 'short' ? 'cur' : ''}`}
               onClick={() => setTierFilter('short')}
             >
-              短线 <b className="num-mono">{tacticalStocks.length}</b>
+              短线 <b className="num-mono">{catCounts.short}</b>
+            </button>
+            <button
+              type="button"
+              className={`tier-btn ${tierFilter === 'tail' ? 'cur' : ''}`}
+              onClick={() => setTierFilter('tail')}
+            >
+              尾盘 <b className="num-mono">{catCounts.tail}</b>
             </button>
           </span>
         </div>
 
         <div className="bt-right">
-          {allFiltered.length > 0 && (
+          {allFilteredPool.length > 0 && (
             <button
               type="button"
               className="mini"
@@ -422,23 +621,23 @@ export default function ConsoleSection({
           <button type="button" className="mini" style={{ marginLeft: 0 }} onClick={onSaveLocal}>保存参数</button>
           <button type="button" className="mini primary" style={{ marginLeft: 0 }} onClick={() => onRefresh(false)}>↻ 重算</button>
           <details style={{ display: 'inline-block', position: 'relative' }}>
-            <summary className="mini" style={{ listStyle: 'none', cursor: 'pointer', marginLeft: 0, color: 'var(--mute)' }} title="高风险维护操作">⋯ 更多</summary>
+            <summary className="mini" style={{ listStyle: 'none', cursor: 'pointer', marginLeft: 0, color: 'var(--sub)' }} title="高风险维护操作" aria-label="打开高风险维护操作菜单">⋯ 更多</summary>
             <div style={{
               position: 'absolute',
               right: 0,
               top: 'calc(100% + 4px)',
               zIndex: 40,
-              minWidth: '132px',
+              minWidth: '142px',
               padding: '6px',
               borderRadius: '8px',
               background: 'var(--card)',
               border: '1px solid var(--line)',
-              boxShadow: '0 6px 18px rgba(0,0,0,0.12)',
+              boxShadow: '0 6px 18px rgba(0,0,0,0.18)',
             }}>
               <button
                 type="button"
                 className="mini"
-                style={{ width: '100%', marginLeft: 0, color: '#dc2626', borderColor: '#fecaca', background: '#fef2f2' }}
+                style={{ width: '100%', marginLeft: 0, color: 'var(--risk-d)', borderColor: 'var(--risk-b)', background: 'var(--risk-bg)' }}
                 onClick={onResetDefault}
               >
                 ⚠️ 恢复默认示例池
@@ -448,76 +647,79 @@ export default function ConsoleSection({
         </div>
       </div>
 
-      {/* ===== 分组视图 1：实盘持仓卡片区 ===== */}
-      {(groupTab === 'all' || groupTab === 'holding') && (
+      {/* ===== 分类卡片区：按 长线 / 短线 / 尾盘 分区陈列 ===== */}
+      {allFilteredCount === 0 || visibleCategories.length === 0 ? (
         <div className="battle-group">
-          {groupTab === 'all' && (
-            <div className="bg-header">
-              <div className="bg-title">
-                <span>实盘持仓（{holdingList.length} 只）</span>
-                <span className="bg-desc">优先盯卖点、倒T高抛与止损风控</span>
-              </div>
-            </div>
-          )}
           <BattleCardGrid
-            stocks={holdingList}
-            tradeLogs={tradeLogs}
-            totalAssets={totalAssetsNum}
-            sentiment={sentiment}
-            noticeRisks={noticeRisks}
-            posRules={posRules}
-            tiltState={tiltState}
-            totalMktVal={totalMktVal}
-            allowedCapPct={allowedCapPct}
-            holidayReminder={holidayReminder}
-            activeStockCode={activeStockCode}
-            expandedCode={expandAll ? '' : expandedCode}
-            onToggleExpand={handleToggleExpand}
-            onUpdateStock={onUpdateStock}
-            onOpenQuickT={onOpenQuickT}
-            onJumpDiagnosis={onJumpDiagnosis}
-            onJumpIgnition={onJumpIgnition}
-            onMoveToReclaim={handleMoveToReclaim}
-            emptyTitle="暂无实盘持仓"
-            emptyHint="在自选观察卡片中点击「＋ 建仓」录入持仓股数与成本，标的会自动归入实盘持仓区。"
+            stocks={[]}
+            emptyTitle={
+              tierFilter === 'tail'
+                ? '暂无尾盘分类标的'
+                : tierFilter === 'long'
+                ? '暂无长线分类标的'
+                : tierFilter === 'short'
+                ? '暂无短线分类标的'
+                : groupTab === 'holding'
+                ? '暂无实盘持仓'
+                : groupTab === 'watch'
+                ? '自选观察池为空'
+                : '当前分组暂无标的'
+            }
+            emptyHint={
+              tierFilter === 'tail'
+                ? '可前往「尾盘黑马」页面一键加入观察/建仓，或在已有卡片左上角把分类切换为「尾盘」。'
+                : '可在上方搜索框添加 6 位代码或股票名称，或在任意卡片上直接切换「长线 / 短线 / 尾盘」分类。'
+            }
           />
         </div>
-      )}
-
-      {/* ===== 分组视图 2：自选观察卡片区 ===== */}
-      {(groupTab === 'all' || groupTab === 'watch') && (
-        <div className="battle-group">
-          {groupTab === 'all' && (
-            <div className="bg-header">
-              <div className="bg-title">
-                <span>自选观察（{watchList.length} 只）</span>
-                <span className="bg-desc">一眼核对当前是否是买点，不到低吸位坚决观望</span>
+      ) : (
+        visibleCategories.map((cat) => {
+          const meta = CATEGORY_META[cat];
+          const catStocks = groupedByCategory[cat] || [];
+          return (
+            <div key={cat} className={`battle-group is-cat-${cat}`}>
+              <div className="bg-header">
+                <div className="bg-title">
+                  <span className={`bg-cat-dot is-${cat}`} aria-hidden="true" />
+                  <span>{meta.poolLabel}（{catStocks.length} 只）</span>
+                  <span className="bg-desc">{meta.desc}</span>
+                </div>
+                {cat === 'tail' && onJumpTail && (
+                  <button
+                    type="button"
+                    className="mini"
+                    style={{ marginLeft: 0 }}
+                    onClick={() => onJumpTail()}
+                  >
+                    尾盘扫描 →
+                  </button>
+                )}
               </div>
+              <BattleCardGrid
+                stocks={catStocks}
+                tradeLogs={tradeLogs}
+                totalAssets={totalAssetsNum}
+                sentiment={sentiment}
+                noticeRisks={noticeRisks}
+                posRules={posRules}
+                tiltState={tiltState}
+                totalMktVal={totalMktVal}
+                allowedCapPct={allowedCapPct}
+                holidayReminder={holidayReminder}
+                activeStockCode={activeStockCode}
+                expandedCode={expandAll ? '' : expandedCode}
+                onToggleExpand={handleToggleExpand}
+                onUpdateStock={onUpdateStock}
+                onRemoveStock={onRemoveStock}
+                onOpenQuickT={onOpenQuickT}
+                onJumpDiagnosis={onJumpDiagnosis}
+                onJumpIgnition={onJumpIgnition}
+                onJumpTail={onJumpTail}
+                onMoveToReclaim={handleMoveToReclaim}
+              />
             </div>
-          )}
-          <BattleCardGrid
-            stocks={watchList}
-            tradeLogs={tradeLogs}
-            totalAssets={totalAssetsNum}
-            sentiment={sentiment}
-            noticeRisks={noticeRisks}
-            posRules={posRules}
-            tiltState={tiltState}
-            totalMktVal={totalMktVal}
-            allowedCapPct={allowedCapPct}
-            holidayReminder={holidayReminder}
-            activeStockCode={activeStockCode}
-            expandedCode={expandAll ? '' : expandedCode}
-            onToggleExpand={handleToggleExpand}
-            onUpdateStock={onUpdateStock}
-            onOpenQuickT={onOpenQuickT}
-            onJumpDiagnosis={onJumpDiagnosis}
-            onJumpIgnition={onJumpIgnition}
-            onMoveToReclaim={handleMoveToReclaim}
-            emptyTitle="自选观察池为空"
-            emptyHint="在上方输入 6 位代码或股票名称添加，或从起爆挖掘 / 连板天梯一键加入观察。"
-          />
-        </div>
+          );
+        })
       )}
 
       {/* ===== 第四步闭环：破位离场 · 关键位收复观察池（不死扛亏损，重站稳再纳回） ===== */}
@@ -658,9 +860,9 @@ export default function ConsoleSection({
       )}
 
       {/* 全部展开模式 */}
-      {expandAll && allFiltered.length > 0 && (
+      {expandAll && allFilteredPool.length > 0 && (
         <div id="pool" data-view="all" style={{ marginTop: '16px' }}>
-          {allFiltered.map((s) => (
+          {allFilteredPool.map((s) => (
             <StockCard
               key={s.code}
               stock={s}

@@ -14,6 +14,7 @@ export default function LedgerPage({
   tailActives,
   allowedCapPct,
   totalAssets,
+  posRules = null,
   vaultStatus,
   onForceSyncVault,
   onRestoreVault,
@@ -37,6 +38,7 @@ export default function LedgerPage({
         tailActives={tailActives}
         allowedCapPct={allowedCapPct}
         totalAssets={totalAssets}
+        posRules={posRules}
         vaultStatus={vaultStatus}
         onForceSyncVault={onForceSyncVault}
         onRestoreVault={onRestoreVault}
