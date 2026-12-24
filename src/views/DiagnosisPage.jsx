@@ -1908,16 +1908,24 @@ export default function DiagnosisPage({
             <section style={{
               padding: '14px 16px',
               marginBottom: '14px',
-              background: sts.isBrokenBoard ? 'var(--up-bg)' : 'var(--accent-bg)',
-              border: sts.isBrokenBoard ? '1.5px solid var(--up-b)' : '1.5px solid var(--accent-b)',
+              background: sts.isBrokenBoard ? 'var(--up-bg)' : 'var(--info-bg)',
+              border: sts.isBrokenBoard ? '1.5px solid var(--up-b)' : '1.5px solid var(--info-b)',
             }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '10px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <span style={{ fontSize: '15px', fontWeight: 800, color: '#4c1d95' }}>
+                  <span style={{ fontSize: '15px', fontWeight: 800, color: sts.isBrokenBoard ? 'var(--up-d)' : 'var(--info-d)' }}>
                     ⚡ 今日短线身位与连板 / 抱团雷达
                   </span>
                   {sts.statTag && (
-                    <span style={{ fontSize: '11.5px', fontWeight: 800, padding: '2px 8px', borderRadius: '4px', background: sts.isLimitUp ? 'var(--up)' : 'var(--sub)', color: '#fff' }}>
+                    <span style={{
+                      fontSize: '11.5px',
+                      fontWeight: 800,
+                      padding: '2px 8px',
+                      borderRadius: '4px',
+                      background: sts.isLimitUp ? 'var(--up-bg)' : 'var(--surface2)',
+                      color: sts.isLimitUp ? 'var(--up-d)' : 'var(--text)',
+                      border: `1px solid ${sts.isLimitUp ? 'var(--up-b)' : 'var(--line2)'}`,
+                    }}>
                       {sts.statTag}
                     </span>
                   )}

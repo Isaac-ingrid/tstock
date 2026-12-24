@@ -197,6 +197,7 @@ export default function SelectionSection({
           <input
             type="text"
             id="dbInput"
+            aria-label="输入A股代码、名称或拼音检索添加标的"
             placeholder="输入 A股 代码或名称 —— 605128 / 上海沿浦 / shyp（拼音首字母也行）"
             value={manualInput}
             onChange={e => setManualInput(e.target.value)}
@@ -500,7 +501,7 @@ export default function SelectionSection({
                 lineHeight: 1.55,
                 background: env.level === 'OK' ? 'var(--down-bg)' : 'var(--warn-bg)',
                 border: `1px solid ${env.level === 'OK' ? 'var(--down-b)' : 'var(--warn-b)'}`,
-                color: env.level === 'OK' ? 'var(--down-d)' : '#9a3412',
+                color: env.level === 'OK' ? 'var(--down-d)' : 'var(--warn-d)',
                 display: 'flex',
                 flexWrap: 'wrap',
                 alignItems: 'center',
@@ -570,7 +571,7 @@ export default function SelectionSection({
                     {env.level === 'BAD' ? (
                       <>
                         <b>系统风控否决（BAD）：</b>{env.text || '上证与中证1000同时跌破均线，系统性下行，禁止新开正T。'}
-                        <span style={{ display: 'block', fontSize: '11.5px', color: '#820014', marginTop: '2px' }}>
+                        <span style={{ display: 'block', fontSize: '11.5px', color: 'var(--up-d)', marginTop: '2px' }}>
                           量化风控门禁已拦截所有激进做T开仓标的以保护本金。可切换关注稳健底仓或台账复盘。
                         </span>
                       </>

@@ -146,8 +146,6 @@ export default function TopNav({
           <div
             className="tb-acc-pill num-mono"
             id="tbAccPill"
-            title="点击金额直接编辑总资产或可用现金；点击「账户」查看净值曲线与节前水位"
-            onClick={() => onTabChange('/account')}
           >
             <span className="tb-acc-k">资产</span>
             {onUpdateTotalAssets ? (
@@ -180,13 +178,21 @@ export default function TopNav({
               <b>¥{money(cash)}</b>
             )}
             <span className="tb-acc-sep tb-acc-mkt" />
-            <span className="tb-acc-k tb-acc-mkt">市值</span>
-            <b className="tb-acc-mkt">¥{money(marketValue)}</b>
-            <span className="tb-acc-sep" />
-            <span className="tb-acc-k">仓位</span>
-            <b className={posRate > allowedCapPct + 0.1 ? 'is-overcap' : ''}>
-              {posRate.toFixed(1)}%
-            </b>
+            <button
+              type="button"
+              className="tb-acc-go"
+              onClick={() => onTabChange('/account')}
+              title="点击前往「账户总览」查看净值曲线与节前水位"
+              aria-label="前往账户总览查看市值与仓位"
+            >
+              <span className="tb-acc-k tb-acc-mkt">市值</span>
+              <b className="tb-acc-mkt">¥{money(marketValue)}</b>
+              <span className="tb-acc-sep tb-acc-mkt" />
+              <span className="tb-acc-k">仓位</span>
+              <b className={posRate > allowedCapPct + 0.1 ? 'is-overcap' : ''}>
+                {posRate.toFixed(1)}%
+              </b>
+            </button>
           </div>
 
           <button
@@ -292,6 +298,7 @@ export default function TopNav({
                   <button
                     type="button"
                     role="menuitem"
+                    aria-label={theme === 'dark' ? '切换为日间浅色模式' : '切换为暗色终端模式'}
                     onClick={() => {
                       closeMore();
                       onToggleTheme();
@@ -305,6 +312,7 @@ export default function TopNav({
                   <button
                     type="button"
                     role="menuitem"
+                    aria-label={currentUser.role === 'owner' ? '账号与邀请码管理' : '个人账号与云金库'}
                     onClick={() => {
                       closeMore();
                       onOpenAccountModal();
@@ -320,6 +328,7 @@ export default function TopNav({
                   <button
                     type="button"
                     role="menuitem"
+                    aria-label={isStandalone ? '全屏盯盘模式说明' : '添加到手机主屏幕'}
                     onClick={() => {
                       closeMore();
                       onOpenPwaModal();
@@ -333,6 +342,7 @@ export default function TopNav({
                   <button
                     type="button"
                     role="menuitem"
+                    aria-label="15:05 盘后一键收盘归档"
                     onClick={() => {
                       closeMore();
                       onOpenEodModal();
@@ -345,6 +355,7 @@ export default function TopNav({
                 <button
                   type="button"
                   role="menuitem"
+                  aria-label="复制今日作战计划"
                   onClick={() => {
                     closeMore();
                     if (onCopyPlan) onCopyPlan();
@@ -357,6 +368,7 @@ export default function TopNav({
                   <button
                     type="button"
                     role="menuitem"
+                    aria-label="券商持仓和交割单导入"
                     onClick={() => {
                       closeMore();
                       onOpenBrokerImport('positions');
@@ -369,6 +381,7 @@ export default function TopNav({
                 <button
                   type="button"
                   role="menuitem"
+                  aria-label="导出 JSON 备份"
                   onClick={() => {
                     closeMore();
                     if (onExport) onExport();
@@ -380,6 +393,7 @@ export default function TopNav({
                 <button
                   type="button"
                   role="menuitem"
+                  aria-label="导入 JSON 恢复"
                   onClick={() => {
                     closeMore();
                     if (onImportClick) onImportClick();

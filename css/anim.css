@@ -1,7 +1,7 @@
 /* ============================================================
    A股做T执行台 · 动态视觉与动效样式 (anim.css)
-   遵循 fixing-motion-performance：仅驱动 transform / opacity，
-   限制交互反馈 <= 180ms ease-out，并完整兼容 prefers-reduced-motion
+   仅驱动合成层属性 (transform / opacity) 与温和色彩高亮，
+   严禁 transition: all，按 prefers-reduced-motion: no-preference 渐进启用
    ============================================================ */
 
 @keyframes pulse-opacity {
@@ -13,61 +13,104 @@
   }
 }
 
-.tail-radar-box.live-pulse {
-  border-color: var(--info-b);
-  animation: pulse-opacity 2.4s infinite ease-in-out;
-}
-
-/* 价格上涨闪烁（单次短促背景过渡，不触发重排） */
 @keyframes flash-up {
-  0% { background-color: var(--up-bg); color: var(--up); }
+  0% { background-color: var(--up-bg); }
   100% { background-color: transparent; }
 }
 
-/* 价格下跌闪烁 */
 @keyframes flash-down {
-  0% { background-color: var(--down-bg); color: var(--down); }
+  0% { background-color: var(--down-bg); }
   100% { background-color: transparent; }
 }
 
-.anim-flash-up {
-  animation: flash-up 0.9s ease-out;
-  border-radius: var(--radius-xs, 4px);
+@keyframes tab-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
-.anim-flash-dn {
-  animation: flash-down 0.9s ease-out;
-  border-radius: var(--radius-xs, 4px);
+@keyframes bc-inline-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes bdd-drawer-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 /* 数字跳动过渡（严禁 transition: all，仅允许合成层属性） */
 .anim-num-roll {
   display: inline-block;
   font-variant-numeric: tabular-nums;
-  transition: transform 0.16s ease-out, opacity 0.16s ease-out;
 }
 
-/* 微小触觉按压反馈 */
-.btn-press {
-  transform: scale(0.97);
-  transition: transform 0.12s ease-out;
+.tail-radar-box.live-pulse {
+  border-color: var(--info-b);
 }
 
-.nt-badge.pulse {
-  animation: pulse-opacity 2s infinite ease-out;
-}
-
-/* 14:40 尾盘清T紧急风控警报提示 */
 .tail-alert-pulse {
   border-color: var(--up) !important;
-  animation: pulse-opacity 1.8s infinite ease-in-out;
 }
 
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
+@media (prefers-reduced-motion: no-preference) {
+  .tab-panel-active {
+    animation: tab-enter 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .bc-inline-body {
+    animation: bc-inline-in 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .battle-detail-drawer {
+    animation: bdd-drawer-in 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .anim-flash-up {
+    animation: flash-up 0.85s ease-out;
+    border-radius: var(--radius-xs, 4px);
+  }
+
+  .anim-flash-dn {
+    animation: flash-down 0.85s ease-out;
+    border-radius: var(--radius-xs, 4px);
+  }
+
+  .anim-num-roll {
+    transition: transform 0.16s ease-out, opacity 0.16s ease-out;
+  }
+
+  .btn-press {
+    transform: scale(0.97);
+    transition: transform 0.12s ease-out;
+  }
+
+  .tail-radar-box.live-pulse {
+    animation: pulse-opacity 2.4s infinite ease-in-out;
+  }
+
+  .nt-badge.pulse {
+    animation: pulse-opacity 2s infinite ease-out;
+  }
+
+  .tail-alert-pulse {
+    animation: pulse-opacity 1.8s infinite ease-in-out;
   }
 }

@@ -121,12 +121,12 @@ export default function HerdPoolPanel({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-      <div style={{ padding: '10px 14px', background: 'var(--accent-bg)', border: '1.5px solid var(--accent-b)', borderRadius: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-        <div style={{ fontSize: '12px', color: '#4c1d95', lineHeight: 1.55 }}>
+      <div style={{ padding: '10px 14px', background: 'var(--info-bg)', border: '1.5px solid var(--info-b)', borderRadius: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+        <div style={{ fontSize: '12px', color: 'var(--text)', lineHeight: 1.55 }}>
           🤝 <b>全自动抱团跟踪引擎（严格剔除创业板30 & 科创板68）：</b>
           自动收录<b>近日连板高标</b>、<b>多板抱团妖股</b>及<b>人气Top30强势核</b>，跨日连续追踪。<b>今日未涨停只要稳在均线高横区间仍留在池内！</b>
           <br />
-          <span style={{ color: 'var(--accent-d)', fontSize: '11.5px' }}>
+          <span style={{ color: 'var(--info-d)', fontSize: '11.5px' }}>
             🛡️ <b>宽松防误杀破位淘汰标准：</b>仅当触发「跌停(-9.5%) / 跌破20日生命线(-1.5%) / 入池后回撤≥20% / 连续2日失守10日线超-3% / 3日累跌≥15% / 5日破MA10且无人气」时自动移出；单日洗盘先挂黄牌观察，今日涨停或放量强修复(+5.5%站上MA5)自动豁免。
           </span>
         </div>

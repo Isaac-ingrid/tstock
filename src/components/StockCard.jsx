@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { f2, pct, money, money$, fmtIn, GRID, TIER_LABEL, AUTO_FIELDS, AUTO_FIELD_LABELS, toastOk, toastErr, calcTBreakeven, getTodayTStatus, todayStr, isValidAShareLot, calculateAShareFees, parseInlineBold } from '../services/utils.js';
+import { f2, pct, money, money$, fmtIn, GRID, TIER_LABEL, AUTO_FIELDS, AUTO_FIELD_LABELS, STOCK_CATEGORIES, CATEGORY_META, resolveStockCategory, applyStockCategory, toastOk, toastErr, calcTBreakeven, getTodayTStatus, todayStr, isValidAShareLot, calculateAShareFees, parseInlineBold } from '../services/utils.js';
 import { isAShareTradeDay, getCNClock, getUpcomingHolidayReminder } from '../services/calendar.js';
 import { calc, posCalc, computeTA, rsCalc, drawRS, computeExperimentalATRGrid, computeExperimentalStockDNA } from '../services/api.js';
 import { getAuctionTier, computeAuctionPattern, computeLimitUpRigidity, computeNextDayExitDecision } from '../services/auction.js';
@@ -62,7 +62,8 @@ export default function StockCard({
   const pos = posCalc(stock);
   const ta = stock._ta || computeTA(stock);
   const mbd = MODE_BADGE[c.mode] || MODE_BADGE.WAIT;
-  const isShortTier = (stock.tier === 'short' || stock.poolTag === '短线');
+  const stockCategory = resolveStockCategory(stock);
+  const isShortTier = stockCategory !== 'long';
   const aucPattern = computeAuctionPattern(stock);
   const limitRig = computeLimitUpRigidity(stock);
   const exitDecision = computeNextDayExitDecision(stock);
@@ -70,14 +71,8 @@ export default function StockCard({
   const dnaExp = computeExperimentalStockDNA(stock);
 
   const handleConvertToLongT = () => {
-    const nextTier = 'long';
-    const nextPoolTag = '稳健';
-    onUpdateStock({
-      ...stock,
-      tier: nextTier,
-      poolTag: nextPoolTag
-    });
-    toastOk(`已成功将 ${stock.name || stock.code} 转入稳健底仓做T池！打板浮盈已锁定，后续建议按分时均价波段高抛低吸。`);
+    onUpdateStock(applyStockCategory(stock, 'long'));
+    toastOk(`已成功将 ${stock.name || stock.code} 转入长线稳健底仓池！打板浮盈已锁定，后续建议按分时均价波段高抛低吸。`);
   };
 
   // 获取今日做T台账与未平仓持仓状态
@@ -192,8 +187,9 @@ export default function StockCard({
   const aucTier = openGap != null ? getAuctionTier(openGap) : null;
 
   const handleToggleTier = () => {
-    const nextTier = (stock.tier === 'short' || stock.poolTag === '短线') ? 'long' : 'short';
-    onUpdateStock({ ...stock, tier: nextTier, poolTag: nextTier === 'short' ? '短线' : '稳健' });
+    const idx = STOCK_CATEGORIES.indexOf(stockCategory);
+    const nextCat = STOCK_CATEGORIES[(idx + 1) % STOCK_CATEGORIES.length];
+    onUpdateStock(applyStockCategory(stock, nextCat));
   };
 
   const handleManualChange = (k, val) => {
@@ -429,12 +425,12 @@ export default function StockCard({
         <span className="nm">{stock.name}</span>
         <span className="cd">{stock.code}</span>
         <span
-          className={`tier-tag t-${stock.tier || 'short'}`}
+          className={`tier-tag t-${stockCategory}`}
           onClick={handleToggleTier}
-          title={`当前：${TIER_LABEL[stock.tier || 'short']}，点击切换`}
+          title={`当前分类：${CATEGORY_META[stockCategory].poolLabel}，点击切换（长线 / 短线 / 尾盘）`}
           style={{ cursor: 'pointer' }}
         >
-          {TIER_LABEL[stock.tier || 'short']}
+          {CATEGORY_META[stockCategory].label}
         </span>
         <span className={`mg ${mbd[0]}`}>{mbd[1]}</span>
         {c.brokenLock && (
@@ -574,7 +570,7 @@ export default function StockCard({
                 channelDisc.alert.kind === 'danger'
                   ? 'var(--up-d)'
                   : channelDisc.alert.kind === 'warn'
-                  ? '#9a3412'
+                  ? 'var(--warn-d)'
                   : 'var(--down-d)',
               fontWeight: 700,
               fontSize: '11px',

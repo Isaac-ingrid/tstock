@@ -493,7 +493,7 @@ export default function PostMarketModal({
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <span style={{ fontWeight: 800, fontSize: '13.5px', color: '#9a3412' }}>
+                      <span style={{ fontWeight: 800, fontSize: '13.5px', color: 'var(--warn-d)' }}>
                         🔥 当日主力先导强共振 × 做T知行对照
                       </span>
                       {activeArchive.leadingReview.totalCount > 0 ? (

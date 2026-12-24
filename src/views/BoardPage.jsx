@@ -830,7 +830,7 @@ export default function BoardPage({
                     fontSize: '11.5px',
                     border: 'none',
                     cursor: 'pointer',
-                    background: ladderViewMode === v.mode ? 'var(--info-d)' : 'transparent',
+                    background: ladderViewMode === v.mode ? 'var(--primary-fill, #2563eb)' : 'transparent',
                     color: ladderViewMode === v.mode ? '#fff' : 'var(--sub)',
                     fontWeight: ladderViewMode === v.mode ? 700 : 500,
                   }}
@@ -1139,17 +1139,18 @@ export default function BoardPage({
                       <div className="blr-col-tier">
                         <span style={{
                           display: 'inline-block',
-                          padding: '1px 6px',
+                          padding: '1px 7px',
                           borderRadius: '4px',
                           fontSize: '11px',
                           fontWeight: 800,
-                          color: '#fff',
-                          background: isHigh ? 'var(--up)' : isLadder3 ? 'var(--up-d)' : isLadder2 ? '#1677ff' : '#52c41a',
+                          color: isHigh ? 'var(--up-d)' : isLadder3 ? 'var(--warn-d)' : isLadder2 ? 'var(--info-d)' : 'var(--safe-d, var(--down-d))',
+                          background: isHigh ? 'var(--up-bg)' : isLadder3 ? 'var(--warn-bg)' : isLadder2 ? 'var(--info-bg)' : 'var(--safe-bg, var(--down-bg))',
+                          border: `1px solid ${isHigh ? 'var(--up-b)' : isLadder3 ? 'var(--warn-b)' : isLadder2 ? 'var(--info-b)' : 'var(--safe-b, var(--down-b))'}`,
                           whiteSpace: 'nowrap',
                         }}>
                           {item.statTag}
                         </span>
-                        <div style={{ fontSize: '10.5px', fontWeight: 700, color: 'var(--info-d)', marginTop: '2px', whiteSpace: 'nowrap' }}>{item.verdict}</div>
+                        <div style={{ fontSize: '11px', fontWeight: 700, color: 'var(--info-d)', marginTop: '2px', whiteSpace: 'nowrap' }}>{item.verdict}</div>
                       </div>
                       <div className="blr-col-ident">
                         <div style={{ display: 'flex', alignItems: 'baseline', gap: '5px', flexWrap: 'wrap' }}>
@@ -1236,7 +1237,7 @@ export default function BoardPage({
                       borderRadius: '10px',
                       padding: '12px 16px',
                       boxShadow: isHigh ? '0 2px 10px rgba(255, 77, 79, 0.15)' : '0 1px 4px rgba(0,0,0,0.04)',
-                      transition: 'all .2s'
+                      transition: 'border-color 0.15s ease-out, box-shadow 0.15s ease-out, background-color 0.15s ease-out'
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', marginBottom: '8px' }}>
@@ -1246,17 +1247,18 @@ export default function BoardPage({
                           fontWeight: 800,
                           padding: '2px 8px',
                           borderRadius: '4px',
-                          background: isHigh ? 'var(--up)' : isLadder3 ? 'var(--up-d)' : isLadder2 ? '#1677ff' : '#52c41a',
-                          color: '#fff',
+                          background: isHigh ? 'var(--up-bg)' : isLadder3 ? 'var(--warn-bg)' : isLadder2 ? 'var(--info-bg)' : 'var(--safe-bg, var(--down-bg))',
+                          color: isHigh ? 'var(--up-d)' : isLadder3 ? 'var(--warn-d)' : isLadder2 ? 'var(--info-d)' : 'var(--safe-d, var(--down-d))',
+                          border: `1px solid ${isHigh ? 'var(--up-b)' : isLadder3 ? 'var(--warn-b)' : isLadder2 ? 'var(--info-b)' : 'var(--safe-b, var(--down-b))'}`,
                           letterSpacing: '0.5px'
                         }}>
                           {item.statTag}
                         </span>
                         <span style={{ fontSize: '16px', fontWeight: 800, color: 'var(--text)' }}>{item.name}</span>
-                        <span style={{ fontFamily: 'monospace', fontSize: '13px', color: 'var(--mute)' }}>{item.code}</span>
+                        <span style={{ fontFamily: 'monospace', fontSize: '13px', color: 'var(--sub)' }}>{item.code}</span>
                         <span
                           onClick={() => setSelectedTheme(item.hybk)}
-                          style={{ fontSize: '11.5px', padding: '2px 8px', borderRadius: '4px', background: 'var(--info-bg)', color: 'var(--info-d)', border: '1px solid #adc6ff', cursor: 'pointer', fontWeight: 600 }}
+                          style={{ fontSize: '11.5px', padding: '2px 8px', borderRadius: '4px', background: 'var(--info-bg)', color: 'var(--info-d)', border: '1px solid var(--info-b)', cursor: 'pointer', fontWeight: 600 }}
                         >
                           🔥 {item.hybk}
                         </span>

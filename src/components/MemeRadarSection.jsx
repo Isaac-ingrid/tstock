@@ -183,9 +183,9 @@ export default function MemeRadarSection({
           style={{
             padding: '10px 14px',
             borderRadius: '8px',
-            background: '#fffbeb',
-            border: '1px solid #f59e0b',
-            color: '#92400e',
+            background: 'var(--warn-bg)',
+            border: '1px solid var(--warn-b)',
+            color: 'var(--warn-d)',
             fontSize: '12px',
             fontWeight: 600,
           }}
@@ -223,10 +223,10 @@ export default function MemeRadarSection({
             disabled={diagLoading}
             style={{
               padding: '8px 18px',
-              background: 'linear-gradient(135deg, #4f46e5 0%, #3730a3 100%)',
+              background: 'var(--primary-fill, #2563eb)',
               color: '#fff',
-              border: '1px solid #3730a3',
-              borderRadius: '7px',
+              border: '1px solid var(--primary-fill, #2563eb)',
+              borderRadius: '6px',
               cursor: 'pointer',
               fontWeight: 700,
               fontSize: '13px',
@@ -257,18 +257,18 @@ export default function MemeRadarSection({
               background:
                 diagResult.verdict.type === 'LONE_WOLF'
                   ? 'var(--up-bg)'
-                  : diagResult.verdict.type === 'FLAGSHIP_LEADER'
-                  ? '#fefce8'
-                  : diagResult.verdict.type === 'FOLLOWER_OBSERVE' || diagResult.verdict.type === 'AMBUSH_OPPORTUNITY'
-                  ? '#fffbeb'
-                  : 'var(--bg)',
+                  : diagResult.verdict.type === 'FLAGSHIP_LEADER' ||
+                    diagResult.verdict.type === 'FOLLOWER_OBSERVE' ||
+                    diagResult.verdict.type === 'AMBUSH_OPPORTUNITY'
+                  ? 'var(--warn-bg)'
+                  : 'var(--surface)',
               border: `1px solid ${
                 diagResult.verdict.type === 'LONE_WOLF'
                   ? 'var(--up-b)'
-                  : diagResult.verdict.type === 'FLAGSHIP_LEADER'
-                  ? '#fde047'
-                  : diagResult.verdict.type === 'FOLLOWER_OBSERVE' || diagResult.verdict.type === 'AMBUSH_OPPORTUNITY'
-                  ? '#fcd34d'
+                  : diagResult.verdict.type === 'FLAGSHIP_LEADER' ||
+                    diagResult.verdict.type === 'FOLLOWER_OBSERVE' ||
+                    diagResult.verdict.type === 'AMBUSH_OPPORTUNITY'
+                  ? 'var(--warn-b)'
                   : 'var(--line)'
               }`,
             }}
@@ -438,9 +438,9 @@ export default function MemeRadarSection({
                       padding: '10px 12px',
                       borderRadius: '8px',
                       border: isActive ? '2px solid #4f46e5' : '1px solid var(--line)',
-                      background: isActive ? 'rgba(79, 70, 229, 0.06)' : 'var(--bg)',
+                      background: isActive ? 'var(--info-bg)' : 'var(--bg)',
                       cursor: 'pointer',
-                      transition: 'all 0.15s',
+                      transition: 'background-color 0.15s ease-out, border-color 0.15s ease-out',
                       display: 'flex',
                       flexDirection: 'column',
                       gap: '6px',

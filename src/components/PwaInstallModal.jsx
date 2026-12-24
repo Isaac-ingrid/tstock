@@ -138,19 +138,19 @@ export function PwaInstallBanner({ visible, canNativePrompt, onInstall, onDismis
 
   return (
     <div className="pwa-install-banner">
-      <div className="pib-left" onClick={onInstall} role="button" tabIndex={0}>
-        <img src="/favicon.svg" alt="T-Stock" className="pib-icon" />
+      <button type="button" className="pib-left" onClick={onInstall} aria-label="添加到主屏幕并开启全屏盯盘指引">
+        <img src="/favicon.svg" alt="" className="pib-icon" aria-hidden="true" />
         <div className="pib-txt">
           <b>添加到主屏幕 · 全屏盯盘</b>
           <span>隐藏浏览器地址栏，点图标 0 秒直达今日作战台</span>
         </div>
-      </div>
+      </button>
       <div className="pib-acts">
         <button type="button" className="pib-btn" onClick={onInstall}>
           {canNativePrompt ? '📲 一键安装' : '查看添加步骤'}
         </button>
-        <button type="button" className="pib-close" onClick={onDismiss} title="不再提示">
-          ×
+        <button type="button" className="pib-close" onClick={onDismiss} title="不再提示" aria-label="关闭添加到主屏幕提示">
+          <span aria-hidden="true">×</span>
         </button>
       </div>
     </div>

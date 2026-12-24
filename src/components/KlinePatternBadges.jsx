@@ -85,7 +85,7 @@ function buildChips(klinePatterns) {
       desc: `${resGap.date || ''} 向下跳空缺口尚未回补，反抽至此区间易遇套牢盘阻力`,
       side: 'bearish',
       severity: 'info',
-      color: '#9a3412',
+      color: 'var(--warn-d)',
       bg: 'var(--warn-bg)',
       border: 'var(--warn-b)',
     });
