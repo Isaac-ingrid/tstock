@@ -28,7 +28,24 @@ from .market_data import (
 )
 from .patterns import analyze_kline_patterns
 from .data_contract import build_data_provenance, build_evaluation_coverage
-from .storage import atomic_write_json, get_async_file_lock
+from .ignition_regime import (
+    apply_regime_hysteresis_filter,
+    fetch_macro_context,
+    resolve_market_regime,
+)
+from .ignition_session import (
+    HYSTERESIS_RULES,
+    build_session_key,
+    get_intraday_vol_fraction,
+    get_session_epoch,
+    inspect_intraday_bar,
+    is_liquid_for_breakout_scan,
+    load_session_baseline,
+    notice_neutral_rank_stars,
+    reconcile_session_baseline,
+    reset_session_baseline,
+)
+from .storage import atomic_write_json, get_async_file_lock, resolve_data_dir
 from .strong_herd import (
     NOISE_CONCEPT_KEYWORDS,
     _shift_date_str,
@@ -36,7 +53,15 @@ from .strong_herd import (
 )
 from .trade_calendar import cn_now_str, cn_today, latest_or_current_trade_day, recent_trade_dates
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+_DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+DATA_DIR = _DEFAULT_DATA_DIR
+
+
+def _effective_data_dir() -> Path:
+    """优先尊重单测对 DATA_DIR 的 patch，否则统一走 storage.resolve_data_dir() 支持 TSTOCK_DATA_DIR。"""
+    if DATA_DIR != _DEFAULT_DATA_DIR:
+        return DATA_DIR
+    return Path(resolve_data_dir())
 IGNITION_CACHE_FILE = DATA_DIR / "ignition_latest.json"
 ZT_HISTORY_CACHE_FILE = DATA_DIR / "zt_pool_history_cache.json"
 BOARD_LIST_CACHE_FILE = DATA_DIR / "board_list_cache.json"
@@ -346,17 +371,31 @@ def _extract_daily_ignition_features(
     lookback_days: int = 20,
     min_days_after_zt: int = 0,
     cur_price: Optional[float] = None,
+    cur_chg: Optional[float] = None,
     name: str = "",
+    now: Optional[datetime.datetime] = None,
 ) -> dict:
     """
     全市场扫描与单股体检共用的日线特征提取器：
-    统一计算最近试盘涨停、横盘底座振幅、预拉幅度、缩量比、连缩天数、
-    均线粘合极差、震仓信号及 K 线反转形态（含顶部岛形反转/避雷针/阴包阳）。
+    统一计算最近试盘涨停、横盘底座振幅、预拉幅度、缩量比（盘中未收盘 K 线按 U 型交易进度折算，
+    且前置缩量完成 + 当日放量收阳点火在盘中与 14:57/盘后均保持豁免）、
+    连缩天数、均线粘合极差、震仓信号及 K 线反转形态（空头见顶一票否决先于点火判定）。
     """
     n = len(daily_bars)
     cur_bar = daily_bars[-1]
     px = round(float(cur_price), 2) if (cur_price is not None and float(cur_price) > 0) else float(cur_bar["close"])
-    cur_pct = _daily_pct_chg(daily_bars, n - 1)
+    cur_pct = float(cur_chg) if cur_chg is not None else _daily_pct_chg(daily_bars, n - 1)
+    is_live_bar, intraday_vol_frac, elapsed_min = inspect_intraday_bar(str(cur_bar.get("date") or ""), now=now)
+    today_is_zt = _is_zt_bar(daily_bars, n - 1, code)
+
+    # K 线反转/见顶形态提前计算，确保天量避雷针/顶背离/阴包阳绝不享受放量点火缩量豁免
+    kline_patterns = analyze_kline_patterns(daily_bars, code=code, name=name)
+    has_bearish_kline = bool(
+        kline_patterns.get("hasTopIsland")
+        or kline_patterns.get("hasHighGravestone")
+        or kline_patterns.get("hasBearishEngulfing")
+        or kline_patterns.get("hasTopDivergence")
+    )
 
     min_idx = max(0, n - lookback_days - max(2, min_days_after_zt))
     max_idx = n - 1 - min_days_after_zt
@@ -387,37 +426,77 @@ def _extract_daily_ignition_features(
             early_min = min(b["low"] for b in pre_slice[: min(10, pre_slice_len)])
             pre_runup = ((zt_prev_close - early_min) / max(1e-6, early_min)) * 100.0
 
-    # 量能缩量核验
-    shrink_streak = 0
-    is_gradual_shrink = False
-    if has_zt and days_since_zt > 0:
-        zt_vol = max(1.0, zt_bar["vol"])
-        recent_post = post[-min(3, len(post)) :]
-        recent_avg_vol = sum(b["vol"] for b in recent_post) / max(1, len(recent_post))
-        vol_shrink_ratio = recent_avg_vol / zt_vol
-        first_half = post[: max(1, len(post) // 2)]
-        first_half_avg = sum(b["vol"] for b in first_half) / max(1, len(first_half))
-        is_gradual_shrink = (vol_shrink_ratio <= 0.72) or (
-            recent_avg_vol < first_half_avg * 0.85 and vol_shrink_ratio <= 0.85
-        )
-        for idx in range(n - 1, max(zt_idx + 1, n - 7), -1):
-            if daily_bars[idx]["vol"] <= daily_bars[idx - 1]["vol"] * 1.05:
-                shrink_streak += 1
-            else:
-                break
-    else:
-        vol5 = sum(b["vol"] for b in daily_bars[-min(5, n) :]) / max(1, min(5, n))
-        vol20 = sum(b["vol"] for b in daily_bars[-min(20, n) :]) / max(1, min(20, n))
-        vol_shrink_ratio = vol5 / max(1.0, vol20)
-        is_gradual_shrink = vol_shrink_ratio <= 0.75
-
-    # 均线粘合与支撑底座
+    # 均线粘合与支撑底座（提前计算供点火判定共用）
     closes = [b["close"] for b in daily_bars]
     ma5 = _sma(closes, 5) or px
     ma10 = _sma(closes, 10) or px
     ma20 = _sma(closes, 20) or px
     ma_spread_pct = ((max(ma5, ma10, ma20) - min(ma5, ma10, ma20)) / max(1e-6, px)) * 100.0
     bias_ma5 = ((px - ma5) / max(1e-6, ma5)) * 100.0
+
+    # 统一构造一次有效成交量序列（仅未收盘末端 K 线除以 U 型进度，避免三处重复构造）
+    eff_all_vols = [
+        (b["vol"] / max(0.06, intraday_vol_frac)) if (is_live_bar and i == n - 1) else b["vol"]
+        for i, b in enumerate(daily_bars)
+    ]
+
+    # 量能缩量核验：
+    # - 盘中前 5 分钟（09:15~09:35）若尚未形成显著放量，以历史缩量为主防开盘竞价尖峰失真；
+    # - 前置已完成缩量（<=80%）+ 末端非空头 K 线的放量收阳点火，在盘中与 14:57/盘后均保持豁免，彻底消除 14:57 收盘悬崖。
+    shrink_streak = 0
+    is_gradual_shrink = False
+    hist_vol_shrink_ratio = 1.0
+    intraday_vol_ratio = 1.0
+    is_intraday_igniting = False
+    if has_zt and days_since_zt > 0:
+        zt_vol = max(1.0, zt_bar["vol"])
+        eff_post_vols = eff_all_vols[zt_idx + 1 :]
+        today_eff_vol = eff_post_vols[-1] if eff_post_vols else 0.0
+        hist_post = post[:-1] if len(post) >= 2 else post
+        hist_recent = hist_post[-min(3, len(hist_post)) :]
+        hist_avg_vol = sum(b["vol"] for b in hist_recent) / max(1, len(hist_recent))
+        hist_vol_shrink_ratio = hist_avg_vol / zt_vol
+        intraday_vol_ratio = today_eff_vol / max(1.0, hist_avg_vol)
+
+        bullish_today = bool(
+            not has_bearish_kline
+            and cur_pct >= 0.8
+            and px >= cur_bar["open"] * 0.996
+            and px >= ma5 * 0.995
+        )
+        is_intraday_igniting = bool(
+            len(post) >= 2
+            and hist_vol_shrink_ratio <= 0.80
+            and bullish_today
+            and intraday_vol_ratio >= 1.15
+        )
+        early_open_stabilize = bool(is_live_bar and elapsed_min < 5.0 and len(post) >= 2 and cur_bar["vol"] < zt_vol * 0.50)
+
+        if is_intraday_igniting or early_open_stabilize:
+            recent_avg_vol = hist_avg_vol
+            vol_shrink_ratio = hist_vol_shrink_ratio
+        else:
+            recent_eff = eff_post_vols[-min(3, len(eff_post_vols)) :]
+            recent_avg_vol = sum(recent_eff) / max(1, len(recent_eff))
+            vol_shrink_ratio = recent_avg_vol / zt_vol
+
+        first_half = eff_post_vols[: max(1, len(eff_post_vols) // 2)]
+        first_half_avg = sum(first_half) / max(1, len(first_half))
+        is_gradual_shrink = (vol_shrink_ratio <= 0.72) or (
+            recent_avg_vol < first_half_avg * 0.85 and vol_shrink_ratio <= 0.85
+        )
+        streak_start = (n - 2) if (is_intraday_igniting or early_open_stabilize) else (n - 1)
+        for idx in range(streak_start, max(zt_idx + 1, streak_start - 6), -1):
+            if eff_all_vols[idx] <= eff_all_vols[idx - 1] * 1.05:
+                shrink_streak += 1
+            else:
+                break
+    else:
+        vol5 = sum(eff_all_vols[-min(5, n) :]) / max(1, min(5, n))
+        vol20 = sum(eff_all_vols[-min(20, n) :]) / max(1, min(20, n))
+        vol_shrink_ratio = vol5 / max(1.0, vol20)
+        hist_vol_shrink_ratio = vol_shrink_ratio
+        is_gradual_shrink = vol_shrink_ratio <= 0.75
 
     support_floor = (
         min(zt_bar["open"], zt_bar["low"])
@@ -432,7 +511,7 @@ def _extract_daily_ignition_features(
     b20_lo = min(b["low"] for b in box20)
     box_pos_pct = ((px - b20_lo) / max(1e-6, b20_hi - b20_lo)) * 100.0
 
-    # 统一震仓信号识别（下影探底收回 / 砸破阴线反包 / 地量小阳抬头）
+    # 统一震仓信号识别（下影探底收回 / 砸破阴线反包 / 地量小阳抬头——放量点火股不得误贴地量标签）
     shakeout_signals: List[str] = []
     scan_tail = (post[-min(6, len(post)) :] if (has_zt and days_since_zt > 0) else daily_bars[-min(6, n) :])
     lo_shadow_min = IGNITION_RULES["shakeout_lower_shadow"]
@@ -449,7 +528,7 @@ def _extract_daily_ignition_features(
                 if "砸破阴线反包" not in shakeout_signals:
                     shakeout_signals.append("砸破阴线反包")
 
-    if vol_shrink_ratio <= 0.48 and 0.3 <= cur_pct <= 6.2 and px >= ma5 * 0.995:
+    if (not is_intraday_igniting) and vol_shrink_ratio <= 0.48 and 0.3 <= cur_pct <= 6.2 and px >= ma5 * 0.995:
         shakeout_signals.append("地量小阳抬头")
 
     chg_5d = ((px - closes[-6]) / closes[-6] * 100.0) if len(closes) >= 6 and closes[-6] > 0 else cur_pct
@@ -462,16 +541,9 @@ def _extract_daily_ignition_features(
     right_side_confirm = bool(
         px >= ma5 * 0.998
         and cur_pct >= 0.8
-        and daily_bars[-1]["close"] >= daily_bars[-1]["open"]
+        and px >= cur_bar["open"] * 0.998
     )
 
-    kline_patterns = analyze_kline_patterns(daily_bars, code=code, name=name)
-    has_bearish_kline = bool(
-        kline_patterns.get("hasTopIsland")
-        or kline_patterns.get("hasHighGravestone")
-        or kline_patterns.get("hasBearishEngulfing")
-        or kline_patterns.get("hasTopDivergence")
-    )
     if not has_bearish_kline:
         if kline_patterns.get("hasImmortalGuide") and "仙人指路反包" not in shakeout_signals:
             shakeout_signals.append("仙人指路反包")
@@ -494,6 +566,11 @@ def _extract_daily_ignition_features(
         "preRunup": round(pre_runup, 1),
         "volShrinkRatio": round(vol_shrink_ratio, 2),
         "volShrinkPct": round(vol_shrink_ratio * 100.0, 1),
+        "histVolShrinkPct": round(hist_vol_shrink_ratio * 100.0, 1),
+        "intradayVolRatio": round(intraday_vol_ratio, 2),
+        "isIntradayIgniting": is_intraday_igniting,
+        "intradayVolNormalized": is_live_bar,
+        "todayIsZt": today_is_zt,
         "isGradualShrink": is_gradual_shrink,
         "shrinkStreak": shrink_streak,
         "ma5": round(ma5, 2),
@@ -595,32 +672,84 @@ def _extract_weekly_monthly_features(
     }
 
 
-def _eval_daily_breakout_precheck(
+def _eval_daily_breakout_detailed(
     code: str,
     daily_bars: List[dict],
     lookback_days: int,
-) -> Optional[dict]:
-    """方向一第一阶段：复用统一日线特征提取器并按 IGNITION_RULES 执行全市场扫描硬筛。"""
+    in_baseline: bool = False,
+    now: Optional[datetime.datetime] = None,
+    cur_price: Optional[float] = None,
+    cur_chg: Optional[float] = None,
+) -> Tuple[Optional[dict], Optional[Tuple[str, str]], bool]:
+    """
+    方向一第一阶段（带基准池滞回缓冲与明细淘汰原因）：
+    返回 (feat, fail_reason, retained_by_hysteresis)。
+    """
     if len(daily_bars) < 35:
-        return None
+        return None, ("INVALIDATED", "有效日K不足35根"), False
 
     feat = _extract_daily_ignition_features(
         code,
         daily_bars,
         lookback_days=lookback_days,
         min_days_after_zt=2,
+        cur_price=cur_price,
+        cur_chg=cur_chg,
+        now=now,
     )
     if not feat["hasZt"] or feat["daysSinceZt"] < 2 or feat["preSliceLen"] < 12:
-        return None
-    if feat["preRunup"] > IGNITION_RULES["pre_runup_max"]:
-        return None
-    if feat["volShrinkRatio"] > IGNITION_RULES["vol_shrink_max"]:
-        return None
-    if feat["curPrice"] < feat["supportFloor"] * IGNITION_RULES["support_floor_tol"]:
-        return None
+        if feat.get("todayIsZt"):
+            return None, ("EXTENDED", f"今日涨停起爆（涨幅 {feat['curDayChg']:+.2f}%），已脱离横盘潜伏区"), False
+        return None, ("INVALIDATED", "近回看期内无有效前置试盘涨停"), False
     if feat["hasBearishKline"]:
-        return None
+        return None, ("BEARISH_VETO", "盘中触发顶部岛形/避雷针/阴包阳等空头见顶形态，一票否决"), False
+    if feat.get("todayIsZt"):
+        return None, ("EXTENDED", f"今日已涨停起爆（涨幅 {feat['curDayChg']:+.2f}%），已脱离横盘潜伏买点，切勿追高"), False
+    if feat["preRunup"] > IGNITION_RULES["pre_runup_max"]:
+        return None, ("INVALIDATED", f"试盘前预拉幅度过大（+{feat['preRunup']:.1f}%）"), False
+
+    retained_hyst = False
+    vol_limit = IGNITION_RULES["vol_shrink_max"]
+    if feat["volShrinkRatio"] > vol_limit:
+        if in_baseline and feat["volShrinkRatio"] <= HYSTERESIS_RULES["vol_shrink_max_baseline"]:
+            retained_hyst = True
+        else:
+            return None, ("INVALIDATED", f"盘中量能折算缩量比升至 {feat['volShrinkPct']:.0f}%（超 {vol_limit * 100:.0f}% 上限），缩量结构破坏"), False
+
+    floor_tol = IGNITION_RULES["support_floor_tol"]
+    if feat["curPrice"] < feat["supportFloor"] * floor_tol:
+        if in_baseline and feat["curPrice"] >= feat["supportFloor"] * HYSTERESIS_RULES["support_floor_tol_baseline"]:
+            retained_hyst = True
+        else:
+            return None, ("INVALIDATED", f"跌破试盘起涨防守底线 ¥{feat['supportFloor']:.2f}"), False
+
+    return feat, None, retained_hyst
+
+
+def _eval_daily_breakout_precheck(
+    code: str,
+    daily_bars: List[dict],
+    lookback_days: int,
+) -> Optional[dict]:
+    """方向一第一阶段：复用统一日线特征提取器并按 IGNITION_RULES 执行全市场扫描硬筛。"""
+    feat, _, _ = _eval_daily_breakout_detailed(code, daily_bars, lookback_days, in_baseline=False)
     return feat
+
+
+def _eval_weekly_monthly_detailed(
+    daily_bars: List[dict],
+    weekly_bars: List[dict],
+    monthly_bars: List[dict],
+) -> Tuple[Optional[dict], Optional[Tuple[str, str]]]:
+    """方向一第二阶段（带淘汰原因）：复用统一周/月特征提取器校验月放量 + 周向上。"""
+    wm = _extract_weekly_monthly_features(daily_bars, weekly_bars, monthly_bars)
+    if not wm["hasWeeklyData"] or not wm["hasMonthlyData"]:
+        return None, ("INVALIDATED", "周线或月线数据暂缺")
+    if not wm["weeklyUp"]:
+        return None, ("INVALIDATED", f"周线趋势转弱（{wm['weeklyTrendDesc']}）")
+    if not wm["monthVolOk"]:
+        return None, ("INVALIDATED", f"月线放量比降至 {wm['monthVolRatio']}x（低于 1.25x）")
+    return wm, None
 
 
 def _eval_weekly_monthly(
@@ -629,11 +758,7 @@ def _eval_weekly_monthly(
     monthly_bars: List[dict],
 ) -> Optional[dict]:
     """方向一第二阶段：复用统一周/月特征提取器并按 IGNITION_RULES 校验月放量 + 周向上。"""
-    wm = _extract_weekly_monthly_features(daily_bars, weekly_bars, monthly_bars)
-    if not wm["hasWeeklyData"] or not wm["hasMonthlyData"]:
-        return None
-    if not wm["weeklyUp"] or not wm["monthVolOk"]:
-        return None
+    wm, _ = _eval_weekly_monthly_detailed(daily_bars, weekly_bars, monthly_bars)
     return wm
 
 
@@ -702,6 +827,7 @@ def evaluate_ignition_six_dims(
     float_cap_yi: float = 0.0,
     turnover_pct: float = 0.0,
     main_theme_info: Optional[dict] = None,
+    now: Optional[datetime.datetime] = None,
 ) -> dict:
     """
     统一六维起爆成色评估函数（纯函数，供单股全息体检与单元测试直接调用）：
@@ -716,6 +842,7 @@ def evaluate_ignition_six_dims(
         min_days_after_zt=0,
         cur_price=cur_price,
         name=name,
+        now=now,
     )
     wm = _extract_weekly_monthly_features(
         daily_bars,
@@ -1127,270 +1254,325 @@ async def _fetch_zt_pool_day(
     return date_str, pool
 
 
+def _resolve_session_trade_date(cur_trade_day: str, observed_dates: List[str]) -> str:
+    """
+    统一基准池归属交易日：
+    - 始终以全市场观测到的最新交易日 max(observed_dates) 为基准，杜绝单只停牌 >7 天个股毒化全盘日期；
+    - 正常实盘（距 cur_trade_day <= 7 天）恒定锚定 cur_trade_day；
+    - 仅当全部样本均为 >7 天前的历史回测/单测夹具时，隔离到夹具最新日期。
+    """
+    valid = [str(d)[:10] for d in observed_dates if isinstance(d, str) and len(d) >= 10]
+    latest_obs = max(valid) if valid else ""
+    if latest_obs:
+        try:
+            d_cur = datetime.date.fromisoformat(cur_trade_day[:10])
+            d_obs = datetime.date.fromisoformat(latest_obs)
+            if abs((d_cur - d_obs).days) > 7:
+                return latest_obs
+        except Exception:
+            pass
+    return cur_trade_day
+
+
 async def scan_breakout_ignition(
     http_client: httpx.AsyncClient,
     include_cyb: bool = False,
     lookback_days: int = 20,
+    reset_baseline: bool = False,
+    now: Optional[datetime.datetime] = None,
+    expected_epoch: Optional[int] = None,
 ) -> dict:
     """
-    方向一：多周期共振「横盘试盘起爆」全市场漏斗挖掘。
+    方向一：多周期共振「横盘试盘起爆」全市场漏斗挖掘（日内基准池锁定 + 交易进度量能折算 + 滞回防抖 + 状态分层）。
     """
-    cand_dates = recent_trade_dates(lookback_days + 3, include_ref=True, fmt="%Y%m%d")
-    today_compact = latest_or_current_trade_day().replace("-", "")
-    _ensure_zt_history_loaded()
-    before_hist_cnt = len(_ZT_HISTORY_MEM)
+    eff_data_dir = _effective_data_dir()
+    cur_trade_day = latest_or_current_trade_day(val=now)
+    today_compact = cur_trade_day.replace("-", "")
+    vol_fraction = get_intraday_vol_fraction(now)
 
-    sem_zt = asyncio.Semaphore(10)
-    zt_results = await asyncio.gather(
-        *[_fetch_zt_pool_day(http_client, d, sem_zt, today_compact=today_compact) for d in cand_dates],
-        return_exceptions=True,
-    )
-    if len(_ZT_HISTORY_MEM) > before_hist_cnt:
-        async with _ZT_HISTORY_LOCK:
-            _persist_zt_history_sync()
-
-    valid_days: List[Tuple[str, List[dict]]] = []
-    for item in zt_results:
-        if isinstance(item, tuple) and item[1]:
-            valid_days.append(item)
-    valid_days.sort(key=lambda x: x[0], reverse=True)
-    valid_days = valid_days[:lookback_days]
-
-    seed_meta: Dict[str, dict] = {}
-    for day_idx, (d_str, pool_rows) in enumerate(valid_days):
-        for row in pool_rows:
-            code = str(row.get("c") or "").strip().zfill(6)
-            name = str(row.get("n") or "").strip()
-            if not code.isdigit() or code.startswith(("4", "8", "92")):
-                continue
-            if "ST" in name.upper() or "退" in name:
-                continue
-            if not include_cyb and not is_mainboard_10cm(code, name):
-                continue
-            if code not in seed_meta:
-                seed_meta[code] = {
-                    "code": code,
-                    "name": name,
-                    "hybk": str(row.get("hybk") or "其他"),
-                    "lastZtDateHint": f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]}",
-                    "ztCountRecent": 1,
-                    "dayIdxHint": day_idx,
-                }
-            else:
-                seed_meta[code]["ztCountRecent"] += 1
-
-    # 云端东财 getTopicZTPool 限流且本地尚无历史池缓存时，自动从腾讯全市场实时快照选取活跃主板候选做日K涨停试盘回溯
-    if len(seed_meta) < 25:
-        try:
-            qq_snap = await fetch_tencent_market_snapshot(http_client, mainboard_only=(not include_cyb), ttl=12.0)
-            qq_cands = [
-                r for r in (qq_snap.get("rows") or [])
-                if r.get("amount", 0.0) >= 5e7
-                and -4.5 <= r.get("chg", 0.0) <= 7.8
-                and 1.2 <= r.get("turnover", 0.0) <= 24.0
-                and "ST" not in str(r.get("name") or "").upper()
-                and "退" not in str(r.get("name") or "")
-                and (include_cyb or is_mainboard_10cm(r["code"], r["name"]))
-            ]
-            qq_cands.sort(key=lambda x: -x.get("amount", 0.0))
-            for r in qq_cands[:145]:
-                c = r["code"]
-                if c not in seed_meta:
-                    seed_meta[c] = {
-                        "code": c,
-                        "name": r["name"],
-                        "hybk": r.get("hybk") or "其他",
-                        "lastZtDateHint": "",
-                        "ztCountRecent": 1,
-                        "dayIdxHint": 5,
-                    }
-        except Exception:
-            pass
-
-    # 优先取“最近涨停发生在 2~20 个交易日前”的历史试盘股，再按流动性过滤最多 140 只做日K精算
-    sorted_seeds = sorted(
-        seed_meta.values(),
-        key=lambda x: (0 if 2 <= x["dayIdxHint"] <= 20 else 1, x["dayIdxHint"], -x["ztCountRecent"]),
-    )[:190]
-    seed_codes = [s["code"] for s in sorted_seeds]
-    quotes = await _fetch_batch_quotes(http_client, seed_codes)
-
-    active_codes = [
-        c for c in seed_codes
-        if c in quotes and quotes[c]["price"] > 0 and quotes[c]["amount"] >= 4e7
-    ][:140]
-
-    # Step 3A: 高并发拉取日K初筛（走免 WAF 腾讯代理节点 + 超集切片缓存）
-    sem_k = asyncio.Semaphore(36)
-    daily_tasks = [
-        _fetch_em_klines(
-            http_client,
-            f"{'1' if c.startswith(('6', '9')) else '0'}.{c}",
-            101,
-            95,
-            sem_k,
-            tcode_fallback=_to_tcode(c),
-            ttl=120.0,
-        )
-        for c in active_codes
-    ]
-    daily_res = await asyncio.gather(*daily_tasks, return_exceptions=True)
-
-    quote_missing_cnt = sum(1 for c in seed_codes if c not in quotes or (quotes[c].get("price") or 0) <= 0)
-    eligible_after_liq = [
-        c for c in seed_codes
-        if c in quotes and quotes[c]["price"] > 0 and quotes[c]["amount"] >= 4e7
-    ]
-    liq_rejected_cnt = max(0, len(seed_codes) - quote_missing_cnt - len(eligible_after_liq))
-    capped_by_budget_cnt = max(0, len(eligible_after_liq) - len(active_codes))
-
-    kline_failed_cnt = 0
-    insufficient_bars_cnt = 0
-    daily_evaluated_cnt = liq_rejected_cnt  # 流动性过滤属于有效淘汰，计入已评估
-
-    daily_passed: List[Tuple[str, List[dict], dict]] = []
-    for c, dbars in zip(active_codes, daily_res):
-        if not isinstance(dbars, list) or not dbars:
-            kline_failed_cnt += 1
-            continue
-        if len(dbars) < 25:
-            insufficient_bars_cnt += 1
-            continue
-        daily_evaluated_cnt += 1
-        pre = _eval_daily_breakout_precheck(c, dbars, lookback_days)
-        if pre is not None:
-            daily_passed.append((c, dbars, pre))
-
-    cov_reasons: Dict[str, int] = {}
-    if quote_missing_cnt > 0:
-        cov_reasons["quote_fetch_failed"] = quote_missing_cnt
-    if capped_by_budget_cnt > 0:
-        cov_reasons["capped_by_budget"] = capped_by_budget_cnt
-    if kline_failed_cnt > 0:
-        cov_reasons["kline_fetch_failed"] = kline_failed_cnt
-    if insufficient_bars_cnt > 0:
-        cov_reasons["insufficient_bars"] = insufficient_bars_cnt
-    if len(seed_codes) == 0:
-        cov_reasons["universe_empty"] = 0
-
-    scan_coverage = build_evaluation_coverage(
-        universe_size=len(seed_codes),
-        evaluated=daily_evaluated_cnt,
-        not_evaluated_reasons=cov_reasons,
-        label="横盘起爆候选扫描",
-    )
-
-    # Step 3B: 仅对通过日K缩量试盘筛查的标的并发拉周K+月K（15分钟长缓存）
-    sem_wm = asyncio.Semaphore(20)
-
-    async def _fetch_wm(code: str) -> Tuple[List[dict], List[dict]]:
-        em_secid = f"{'1' if code.startswith(('6', '9')) else '0'}.{code}"
-        tc = _to_tcode(code)
-        w_bars, m_bars = await asyncio.gather(
-            _fetch_em_klines(http_client, em_secid, 102, 26, sem_wm, tcode_fallback=tc, ttl=900.0),
-            _fetch_em_klines(http_client, em_secid, 103, 15, sem_wm, tcode_fallback=tc, ttl=900.0),
-        )
-        return w_bars, m_bars
-
-    wm_results = await asyncio.gather(*[_fetch_wm(c) for c, _, _ in daily_passed], return_exceptions=True)
-
-    # Step 4: 对入选股票补充公告排雷，并用统一的 evaluate_ignition_six_dims 校准评分（消除全市场列表 vs 单股体检分值漂移）
-    qualified: List[dict] = []
-    qual_bars: List[Tuple[List[dict], List[dict], List[dict]]] = []
-    for (c, dbars, pre), wm_res in zip(daily_passed, wm_results):
-        if not isinstance(wm_res, tuple):
-            continue
-        w_bars, m_bars = wm_res
-        wm = _eval_weekly_monthly(dbars, w_bars, m_bars)
-        if wm is None:
-            continue
-        scored = _classify_and_score_ignition(pre, wm)
-        q = quotes.get(c) or {}
-        s_info = seed_meta.get(c) or {}
-        px_now = round(q.get("price") or dbars[-1]["close"], 2)
-        chg_now = round(q.get("chg") if q.get("chg") is not None else pre["curDayChg"], 2)
-        nm_now = str(q.get("name") or s_info.get("name") or c).replace(" ", "")
-        qualified.append({
-            "code": c,
-            "tcode": _to_tcode(c),
-            "name": nm_now,
-            "hybk": s_info.get("hybk") or "其他",
-            "latestDate": dbars[-1]["date"],
-            "price": px_now,
-            "chg": chg_now,
-            "turnover": round(q.get("turnover") or 0.0, 2),
-            "amountYi": round((q.get("amount") or 0.0) / 1e8, 2),
-            "mcapYi": round((q.get("mcap") or 0.0) / 1e8, 1),
-            "ztCountRecent": s_info.get("ztCountRecent", 1),
-            **{k: v for k, v in pre.items() if not k.startswith("_")},
-            **wm,
-            **scored,
-        })
-        qual_bars.append((dbars, w_bars, m_bars))
-
-    # 同步读取第一步「天时（上证指数趋势/布林/背离）」与第二步「热点主线」
-    theme_by_code: Dict[str, dict] = {}
-    theme_by_name: Dict[str, dict] = {}
-    macro_timing: Dict[str, Any] = {}
-    risk_valve = "GREEN"
-    try:
-        from .limitup import get_limitup_pool
-        lu_res = await asyncio.wait_for(get_limitup_pool(http_client=http_client), timeout=2.0)
-        sent_obj = lu_res.get("sentiment") or {}
-        risk_valve = str(sent_obj.get("riskValve") or "GREEN")
-        macro_timing = lu_res.get("macroTiming") or sent_obj.get("macroTiming") or {}
-        for th in ((lu_res.get("mainThemes") or {}).get("themes") or []):
-            t_info = {
-                "name": th.get("name", ""),
-                "cycleStage": th.get("cycleStage", "MAIN_RISE"),
-                "cycleStageLabel": th.get("cycleStageLabel", "🔥 主线共振"),
-            }
-            if t_info["name"]:
-                theme_by_name[t_info["name"]] = t_info
-            for m in (th.get("stocks") or []):
-                mc = str(m.get("code") or "").zfill(6)
-                if mc and mc not in theme_by_code:
-                    theme_by_code[mc] = t_info
-    except Exception:
-        pass
-
-    macro_struct = str(macro_timing.get("structure") or "RANGE")
-    macro_struct_lbl = str(macro_timing.get("structureLabel") or "震荡结构")
-    sh_chg_1d = float(macro_timing.get("anchorChg") or 0.0)
-    sh_chg_5d = float(macro_timing.get("anchorChg5d") or 0.0)
-    sh_bot_div = bool(macro_timing.get("bottomDivergence"))
-    sh_top_div = bool(macro_timing.get("topDivergence"))
-    oneil_regime = macro_timing.get("oneilRegime")
-    worst_dd_risk = str((oneil_regime or {}).get("worstDistributionRisk") or "UNAVAILABLE")
-
-    if macro_struct == "DOWNTREND" or risk_valve == "RED":
-        regime_mode = "BEAR_STRICT"
-        regime_label = "🎯 指数底背离·逆势严选窗口" if sh_bot_div else "🛡️ 大盘下行·逆势严选模式"
-        regime_advice = (
-            "上证处于下跌结构但已现底背离止跌信号：已开启逆势严选过滤跟跌杂毛，仅保留跑赢指数且站稳MA20的活口，等放量阳线右侧试错"
-            if sh_bot_div
-            else "上证处于下跌结构/退潮期：大势不对操作白费！系统已自动开启硬过滤剔除普通缩量跟跌股，禁左侧早潜伏，仅留逆势抗跌活口等右侧放量确认（或切看方向二深跌龙头）"
-        )
-    elif macro_struct == "RANGE" or risk_valve == "YELLOW" or sh_top_div or worst_dd_risk in ("HIGH", "SEVERE"):
-        regime_mode = "RANGE_SELECTIVE"
-        regime_label = "🟠 派发预警·去弱留强模式" if worst_dd_risk in ("HIGH", "SEVERE") else "⚖️ 大盘震荡·去弱留强模式"
-        regime_advice = (
-            f"宽基指数近25日放量派发偏密（{(oneil_regime or {}).get('summary', '')}）：自动收紧为去弱留强模式，严控追高，仅留主线抗跌活口"
-            if worst_dd_risk in ("HIGH", "SEVERE")
-            else "指数处于箱体震荡或分歧期：已自动剔除破位弱势股，优先聚焦热点主线内超额抗跌且站稳MA20的四星以上标的"
-        )
+    # 读取当日已锁定的基准池（若本次强制重置，先递增 epoch 并清空当日基准）
+    session_key_cur = build_session_key(cur_trade_day, include_cyb, lookback_days)
+    if reset_baseline and expected_epoch is None:
+        scan_epoch = await reset_session_baseline(session_key_cur, cur_trade_day, data_dir=eff_data_dir)
     else:
-        regime_mode = "BULL_NORMAL"
-        regime_label = "🔥 大盘顺势·常态起爆模式"
-        regime_advice = "上证上升结构与情绪共振：可围绕前排主线震仓/粘合标的回踩均线积极布局"
+        scan_epoch = expected_epoch if expected_epoch is not None else get_session_epoch(session_key_cur)
 
-    # 补充公告排雷（带全局熔断 + 1.2s 硬预算）并统一调用 evaluate_ignition_six_dims 输出五星游龙评分
-    target_qual = qualified[:45]
+    existing_baseline = None if reset_baseline else await load_session_baseline(session_key_cur, data_dir=eff_data_dir)
+    baseline_entries: Dict[str, dict] = (existing_baseline or {}).get("entries") or {}
+    baseline_codes = set(baseline_entries.keys())
+
+    # 预先并发拉取天时/主线，并用 try...finally 保证任何异常/取消都清理在途任务
+    macro_task = asyncio.create_task(fetch_macro_context(http_client, cur_trade_day, timeout_sec=3.5))
+    try:
+        cand_dates = recent_trade_dates(lookback_days + 3, ref=now, include_ref=True, fmt="%Y%m%d")
+        date_distance_map = {d: idx for idx, d in enumerate(cand_dates)}
+        _ensure_zt_history_loaded()
+        before_hist_cnt = len(_ZT_HISTORY_MEM)
+
+        sem_zt = asyncio.Semaphore(10)
+        zt_results = await asyncio.gather(
+            *[_fetch_zt_pool_day(http_client, d, sem_zt, today_compact=today_compact) for d in cand_dates],
+            return_exceptions=True,
+        )
+        if len(_ZT_HISTORY_MEM) > before_hist_cnt:
+            async with _ZT_HISTORY_LOCK:
+                _persist_zt_history_sync()
+
+        valid_days: List[Tuple[str, List[dict]]] = []
+        for item in zt_results:
+            if isinstance(item, tuple) and item[1]:
+                valid_days.append(item)
+        valid_days.sort(key=lambda x: x[0], reverse=True)
+        valid_days = valid_days[:lookback_days]
+
+        seed_meta: Dict[str, dict] = {}
+        for fallback_idx, (d_str, pool_rows) in enumerate(valid_days):
+            cal_idx = date_distance_map.get(d_str, fallback_idx)
+            for row in pool_rows:
+                code = str(row.get("c") or "").strip().zfill(6)
+                name = str(row.get("n") or "").strip()
+                if not code.isdigit() or code.startswith(("4", "8", "92")):
+                    continue
+                if "ST" in name.upper() or "退" in name:
+                    continue
+                if not include_cyb and not is_mainboard_10cm(code, name):
+                    continue
+                if code not in seed_meta:
+                    seed_meta[code] = {
+                        "code": code,
+                        "name": name,
+                        "hybk": str(row.get("hybk") or "其他"),
+                        "lastZtDateHint": f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]}",
+                        "ztCountRecent": 1,
+                        "dayIdxHint": cal_idx,
+                    }
+                else:
+                    seed_meta[code]["ztCountRecent"] += 1
+                    if seed_meta[code]["dayIdxHint"] < 2 <= cal_idx:
+                        seed_meta[code]["dayIdxHint"] = cal_idx
+
+        # 将当日基准池已锚定的标的强制并入候选种子，确保盘中后续扫描永不遗漏
+        for b_code, b_anchor in baseline_entries.items():
+            if b_code not in seed_meta:
+                seed_meta[b_code] = {
+                    "code": b_code,
+                    "name": str(b_anchor.get("name") or b_code),
+                    "hybk": str(b_anchor.get("hybk") or "其他"),
+                    "lastZtDateHint": str(b_anchor.get("ztDate") or ""),
+                    "ztCountRecent": 1,
+                    "dayIdxHint": 3,
+                }
+
+        if len(seed_meta) < 25:
+            try:
+                qq_snap = await fetch_tencent_market_snapshot(http_client, mainboard_only=(not include_cyb), ttl=12.0)
+                min_qq_amt = 5e7 * max(0.25, vol_fraction)
+                qq_cands = [
+                    r for r in (qq_snap.get("rows") or [])
+                    if r.get("amount", 0.0) >= min_qq_amt
+                    and -4.5 <= r.get("chg", 0.0) <= 7.8
+                    and 1.2 <= r.get("turnover", 0.0) <= 24.0
+                    and "ST" not in str(r.get("name") or "").upper()
+                    and "退" not in str(r.get("name") or "")
+                    and (include_cyb or is_mainboard_10cm(r["code"], r["name"]))
+                ]
+                qq_cands.sort(key=lambda x: (-x.get("amount", 0.0), x["code"]))
+                for r in qq_cands[:145]:
+                    c = r["code"]
+                    if c not in seed_meta:
+                        seed_meta[c] = {
+                            "code": c,
+                            "name": r["name"],
+                            "hybk": r.get("hybk") or "其他",
+                            "lastZtDateHint": "",
+                            "ztCountRecent": 1,
+                            "dayIdxHint": 5,
+                        }
+            except Exception:
+                pass
+
+        seed_cap = max(220, len(baseline_codes) + 190)
+        sorted_seeds = sorted(
+            seed_meta.values(),
+            key=lambda x: (
+                0 if x["code"] in baseline_codes else 1,
+                0 if 2 <= x["dayIdxHint"] <= 20 else 1,
+                x["dayIdxHint"],
+                -x["ztCountRecent"],
+                x["code"],
+            ),
+        )[:seed_cap]
+        seed_codes = [s["code"] for s in sorted_seeds]
+        quotes = await _fetch_batch_quotes(http_client, seed_codes)
+
+        eligible_after_liq = [
+            c for c in seed_codes
+            if is_liquid_for_breakout_scan(
+                quotes.get(c),
+                vol_fraction=vol_fraction,
+                min_full_day_amount=4e7,
+                in_baseline=(c in baseline_codes),
+            )
+        ]
+        active_codes = eligible_after_liq[:seed_cap]
+
+        sem_k = asyncio.Semaphore(36)
+        daily_tasks = [
+            _fetch_em_klines(
+                http_client,
+                f"{'1' if c.startswith(('6', '9')) else '0'}.{c}",
+                101,
+                95,
+                sem_k,
+                tcode_fallback=_to_tcode(c),
+                ttl=120.0,
+            )
+            for c in active_codes
+        ]
+        daily_res = await asyncio.gather(*daily_tasks, return_exceptions=True)
+
+        quote_missing_cnt = sum(1 for c in seed_codes if c not in quotes or (quotes[c].get("price") or 0) <= 0)
+        liq_rejected_cnt = max(0, len(seed_codes) - quote_missing_cnt - len(eligible_after_liq))
+        capped_by_budget_cnt = max(0, len(eligible_after_liq) - len(active_codes))
+
+        kline_failed_cnt = 0
+        insufficient_bars_cnt = 0
+        daily_evaluated_cnt = liq_rejected_cnt
+
+        failure_reasons: Dict[str, Tuple[str, str]] = {}
+        hysteresis_codes = set()
+        observed_dates: List[str] = []
+
+        daily_passed: List[Tuple[str, List[dict], dict]] = []
+        for c, dbars in zip(active_codes, daily_res):
+            in_base = c in baseline_codes
+            if not isinstance(dbars, list) or not dbars:
+                kline_failed_cnt += 1
+                if in_base:
+                    failure_reasons[c] = ("INVALIDATED", "日K数据拉取瞬时超时，暂转入流转区保留监控")
+                continue
+            if dbars[-1].get("date"):
+                observed_dates.append(str(dbars[-1]["date"])[:10])
+            if len(dbars) < 25:
+                insufficient_bars_cnt += 1
+                if in_base:
+                    failure_reasons[c] = ("INVALIDATED", "有效日K数量不足")
+                continue
+            daily_evaluated_cnt += 1
+            q_live = quotes.get(c) or {}
+            pre, fail_reason, used_hyst = _eval_daily_breakout_detailed(
+                c,
+                dbars,
+                lookback_days,
+                in_baseline=in_base,
+                now=now,
+                cur_price=(q_live.get("price") if (q_live.get("price") or 0) > 0 else None),
+                cur_chg=q_live.get("chg"),
+            )
+            if pre is not None:
+                daily_passed.append((c, dbars, pre))
+                if used_hyst:
+                    hysteresis_codes.add(c)
+            elif in_base and fail_reason is not None:
+                failure_reasons[c] = fail_reason
+
+        cov_reasons: Dict[str, int] = {}
+        if quote_missing_cnt > 0:
+            cov_reasons["quote_fetch_failed"] = quote_missing_cnt
+        if capped_by_budget_cnt > 0:
+            cov_reasons["capped_by_budget"] = capped_by_budget_cnt
+        if kline_failed_cnt > 0:
+            cov_reasons["kline_fetch_failed"] = kline_failed_cnt
+        if insufficient_bars_cnt > 0:
+            cov_reasons["insufficient_bars"] = insufficient_bars_cnt
+        if len(seed_codes) == 0:
+            cov_reasons["universe_empty"] = 0
+
+        scan_coverage = build_evaluation_coverage(
+            universe_size=len(seed_codes),
+            evaluated=daily_evaluated_cnt,
+            not_evaluated_reasons=cov_reasons,
+            label="横盘起爆候选扫描",
+        )
+
+        sem_wm = asyncio.Semaphore(20)
+
+        async def _fetch_wm(code: str) -> Tuple[List[dict], List[dict]]:
+            em_secid = f"{'1' if code.startswith(('6', '9')) else '0'}.{code}"
+            tc = _to_tcode(code)
+            w_bars, m_bars = await asyncio.gather(
+                _fetch_em_klines(http_client, em_secid, 102, 26, sem_wm, tcode_fallback=tc, ttl=900.0),
+                _fetch_em_klines(http_client, em_secid, 103, 15, sem_wm, tcode_fallback=tc, ttl=900.0),
+            )
+            return w_bars, m_bars
+
+        wm_results = await asyncio.gather(*[_fetch_wm(c) for c, _, _ in daily_passed], return_exceptions=True)
+
+        qualified_pairs: List[Tuple[dict, Tuple[List[dict], List[dict], List[dict]]]] = []
+        for (c, dbars, pre), wm_res in zip(daily_passed, wm_results):
+            in_base = c in baseline_codes
+            if not isinstance(wm_res, tuple):
+                if in_base:
+                    failure_reasons[c] = ("INVALIDATED", "周/月K数据拉取瞬时超时")
+                continue
+            w_bars, m_bars = wm_res
+            wm, wm_fail = _eval_weekly_monthly_detailed(dbars, w_bars, m_bars)
+            if wm is None:
+                if in_base and wm_fail is not None:
+                    failure_reasons[c] = wm_fail
+                continue
+            scored = _classify_and_score_ignition(pre, wm)
+            q = quotes.get(c) or {}
+            s_info = seed_meta.get(c) or {}
+            px_now = round(q.get("price") or dbars[-1]["close"], 2)
+            chg_now = round(q.get("chg") if q.get("chg") is not None else pre["curDayChg"], 2)
+            nm_now = str(q.get("name") or s_info.get("name") or c).replace(" ", "")
+            item_obj = {
+                "code": c,
+                "tcode": _to_tcode(c),
+                "name": nm_now,
+                "hybk": s_info.get("hybk") or "其他",
+                "latestDate": dbars[-1]["date"],
+                "price": px_now,
+                "chg": chg_now,
+                "turnover": round(q.get("turnover") or 0.0, 2),
+                "amountYi": round((q.get("amount") or 0.0) / 1e8, 2),
+                "mcapYi": round((q.get("mcap") or 0.0) / 1e8, 1),
+                "ztCountRecent": s_info.get("ztCountRecent", 1),
+                **{k: v for k, v in pre.items() if not k.startswith("_")},
+                **wm,
+                **scored,
+            }
+            qualified_pairs.append((item_obj, (dbars, w_bars, m_bars)))
+
+        qualified_pairs.sort(
+            key=lambda pair: (
+                0 if pair[0]["code"] in baseline_codes else 1,
+                -int(pair[0].get("ignitionScore") or 0),
+                pair[0]["code"],
+            )
+        )
+        qualified = [p[0] for p in qualified_pairs]
+        qual_bars = [p[1] for p in qualified_pairs]
+
+        macro_timing, risk_valve, theme_by_code, theme_by_name, macro_source = await macro_task
+    finally:
+        if not macro_task.done():
+            macro_task.cancel()
+            await asyncio.gather(macro_task, return_exceptions=True)
+
+    regime_core = resolve_market_regime(macro_timing, risk_valve)
+    regime_mode = regime_core["mode"]
+    regime_label = regime_core["label"]
+    sh_chg_1d = regime_core["shChg1d"]
+    sh_chg_5d = regime_core["shChg5d"]
+
+    target_qual = qualified[:50]
     notice_list = await _batch_notice_fast(
         http_client,
         [item["code"] for item in target_qual],
-        max_live=16,
-        budget_sec=1.2,
+        max_live=24,
+        budget_sec=1.5,
     )
     for idx, nres in enumerate(notice_list):
         notice_obj = nres if isinstance(nres, dict) else {}
@@ -1418,6 +1600,7 @@ async def scan_breakout_ignition(
             float_cap_yi=float(qualified[idx].get("mcapYi") or 0.0),
             turnover_pct=float(qualified[idx].get("turnover") or 0.0),
             main_theme_info=matched_th,
+            now=now,
         )
         for k_copy in (
             "ignitionScore",
@@ -1445,71 +1628,17 @@ async def scan_breakout_ignition(
         tail_item.setdefault("isMainTheme", False)
         tail_item.setdefault("mainThemeName", "")
 
-    # ===== 天时自适应逆势抗跌过滤与右侧确认标注 =====
     raw_qual_count = len(qualified)
-    filtered_qual: List[dict] = []
-    for item in qualified:
-        rs_5d = round(float(item.get("chg5d") or 0.0) - sh_chg_5d, 2)
-        rs_1d = round(float(item.get("chg") or 0.0) - sh_chg_1d, 2)
-        hl_3d = bool(item.get("higherLow3d", True))
-        ma20_val = float(item.get("ma20") or 0.0)
-        px_val = float(item.get("price") or 0.0)
-        abv_20 = (px_val >= ma20_val * 0.995) if ma20_val > 0 else bool(item.get("aboveMa20", True))
-        rt_conf = bool(
-            item.get("rightSideConfirm")
-            or (float(item.get("chg") or 0.0) >= 1.2 and px_val >= float(item.get("ma5") or 0.0) * 0.998)
-        )
-        is_resilient = bool((rs_5d >= 2.5 and hl_3d and abv_20) or (rs_5d >= 4.0 and abv_20))
-
-        item["rs5d"] = rs_5d
-        item["rs1d"] = rs_1d
-        item["isResilient"] = is_resilient
-        item["rightSideConfirm"] = rt_conf
-
-        if regime_mode == "BEAR_STRICT":
-            # 大盘下跌/红灯退潮期硬门槛：宁缺毋滥，砍掉跟跌假缩量与破20日线杂毛
-            if item.get("riskLevel") == "高风险":
-                continue
-            if item["stage"] in ("PULLBACK_RISK", "DIGESTING") and not (is_resilient and rt_conf):
-                continue
-            if float(item.get("volShrinkRatio") or 1.0) > 0.65:
-                continue
-            if not abv_20 or float(item.get("price") or 0.0) < float(item.get("supportFloor") or 0.0) * 1.00:
-                continue
-            if rs_5d < 2.0 or (not hl_3d and rs_1d < 1.5):
-                continue
-            if rt_conf:
-                item["entryMode"] = "RIGHT_CONFIRMED"
-                item["entryModeLabel"] = "✅ 右侧阳线确认"
-                item["stageTip"] = (
-                    f"【逆势抗跌·5日跑赢指数 {rs_5d:+.1f}%】已站稳MA20且今日放量收阳站上5日线右侧确认，"
-                    f"弱势市仅宜轻仓试错，跌破 ¥{item['supportFloor']} 无条件离场"
-                )
-                item["ignitionScore"] = min(100, int(item["ignitionScore"]) + 5)
-            else:
-                item["entryMode"] = "WAIT_RIGHT_SIGNAL"
-                item["entryModeLabel"] = "⏳ 禁早潜伏·等右侧阳线"
-                item["stageTip"] = (
-                    f"【大盘下行禁左侧早潜伏·5日超额 {rs_5d:+.1f}%】虽逆势护盘未破位，"
-                    f"但须等日内放量站上5日线(¥{item['ma5']})拐头再右侧介入"
-                )
-        elif regime_mode == "RANGE_SELECTIVE":
-            if item["stage"] == "PULLBACK_RISK":
-                continue
-            if not abv_20 and rs_5d < 0.0:
-                continue
-            item["entryMode"] = "RIGHT_CONFIRMED" if rt_conf else "PULLBACK_OR_RIGHT"
-            item["entryModeLabel"] = "✅ 右侧转强" if rt_conf else "👀 回踩均线等拐头"
-            if is_resilient:
-                item["ignitionScore"] = min(100, int(item["ignitionScore"]) + 4)
-        else:
-            item["entryMode"] = "RIGHT_CONFIRMED" if rt_conf else "NORMAL_AMBUSH"
-            item["entryModeLabel"] = "✅ 右侧点火" if rt_conf else "🎯 缩量潜伏窗口"
-
-        filtered_qual.append(item)
-
-    filtered_out_cnt = max(0, raw_qual_count - len(filtered_qual))
-    qualified = filtered_qual
+    qualified, extended_candidates, filtered_out_cnt, extended_diverted_cnt = apply_regime_hysteresis_filter(
+        qualified,
+        baseline_codes=baseline_codes,
+        hysteresis_codes=hysteresis_codes,
+        failure_reasons=failure_reasons,
+        regime_mode=regime_mode,
+        regime_label=regime_label,
+        sh_chg_1d=sh_chg_1d,
+        sh_chg_5d=sh_chg_5d,
+    )
 
     stage_order = {"SHAKEOUT_READY": 0, "CONVERGED_WAIT": 1, "DIGESTING": 2, "PULLBACK_RISK": 3}
     qualified.sort(
@@ -1519,48 +1648,81 @@ async def scan_breakout_ignition(
             0 if x.get("isResilient") else 1,
             stage_order.get(x["stage"], 9),
             0 if (x.get("isMainTheme") and x.get("mainThemeStage") != "HIGH_CLIMAX") else 1,
-            -(x.get("dragonStars") or 0.0),
+            -notice_neutral_rank_stars(x),
             -x["ignitionScore"],
             x["volShrinkRatio"],
+            x["code"],
         )
     )
-    if regime_mode == "BEAR_STRICT":
-        qualified = qualified[:12]
+    active_limit = 12 if regime_mode == "BEAR_STRICT" else 50
+    if len(qualified) > active_limit:
+        trim_reason = (
+            "大盘严选限额前12名，暂退出前排"
+            if regime_mode == "BEAR_STRICT"
+            else "活跃榜单超50只展示上限，暂退出前50"
+        )
+        for trimmed in qualified[active_limit:]:
+            if trimmed["code"] in baseline_codes:
+                failure_reasons[trimmed["code"]] = ("INVALIDATED", trim_reason)
+        qualified = qualified[:active_limit]
+
+    # 对账当日基准池：输出活跃池 + 流转区（已拉升偏离 / 盘中失效）+ 闭合汇总统计
+    session_trade_date = _resolve_session_trade_date(cur_trade_day, observed_dates)
+    reconcile_epoch = scan_epoch if session_trade_date == cur_trade_day else None
+    active_annotated, retired_items, session_baseline_info = await reconcile_session_baseline(
+        trade_date=session_trade_date,
+        include_cyb=include_cyb,
+        lookback_days=lookback_days,
+        active_items=qualified,
+        extended_candidates=extended_candidates,
+        failure_reasons=failure_reasons,
+        live_quotes=quotes,
+        regime_label=regime_label,
+        vol_fraction=vol_fraction,
+        macro_source=macro_source,
+        now_str=cn_now_str(dt=now),
+        data_dir=eff_data_dir,
+        reset_first=reset_baseline,
+        expected_epoch=reconcile_epoch,
+    )
 
     counts = {
-        "total": len(qualified),
-        "resilientCount": sum(1 for x in qualified if x.get("isResilient")),
-        "rightConfirmedCount": sum(1 for x in qualified if x.get("rightSideConfirm")),
-        "fiveStarDragon": sum(1 for x in qualified if (x.get("dragonStars") or 0) >= 4.5),
-        "fourPlusDragon": sum(1 for x in qualified if (x.get("dragonStars") or 0) >= 4.0),
-        "mainThemeResonance": sum(1 for x in qualified if x.get("isMainTheme")),
-        "shakeoutReady": sum(1 for x in qualified if x["stage"] == "SHAKEOUT_READY"),
-        "convergedWait": sum(1 for x in qualified if x["stage"] == "CONVERGED_WAIT"),
-        "digesting": sum(1 for x in qualified if x["stage"] == "DIGESTING"),
-        "pullbackRisk": sum(1 for x in qualified if x["stage"] == "PULLBACK_RISK"),
+        "total": len(active_annotated),
+        "resilientCount": sum(1 for x in active_annotated if x.get("isResilient")),
+        "rightConfirmedCount": sum(1 for x in active_annotated if x.get("rightSideConfirm")),
+        "fiveStarDragon": sum(1 for x in active_annotated if (x.get("dragonStars") or 0) >= 4.5),
+        "fourPlusDragon": sum(1 for x in active_annotated if (x.get("dragonStars") or 0) >= 4.0),
+        "mainThemeResonance": sum(1 for x in active_annotated if x.get("isMainTheme")),
+        "shakeoutReady": sum(1 for x in active_annotated if x["stage"] == "SHAKEOUT_READY"),
+        "convergedWait": sum(1 for x in active_annotated if x["stage"] == "CONVERGED_WAIT"),
+        "digesting": sum(1 for x in active_annotated if x["stage"] == "DIGESTING"),
+        "pullbackRisk": sum(1 for x in active_annotated if x["stage"] == "PULLBACK_RISK"),
+        "ignitingCount": session_baseline_info["ignitingCount"],
+        "watchCount": session_baseline_info["watchCount"],
+        "extendedCount": session_baseline_info["extendedCount"],
+        "baselineExtendedCount": session_baseline_info["baselineExtendedCount"],
+        "externalExtendedCount": session_baseline_info["externalExtendedCount"],
+        "invalidatedCount": session_baseline_info["invalidatedCount"],
+        "retiredCount": session_baseline_info["retiredCount"],
     }
     market_regime_info = {
-        "mode": regime_mode,
-        "label": regime_label,
-        "advice": regime_advice,
-        "indexStructure": macro_struct,
-        "indexStructureLabel": macro_struct_lbl,
-        "riskValve": risk_valve,
-        "shChg1d": sh_chg_1d,
-        "shChg5d": sh_chg_5d,
-        "bottomDivergence": sh_bot_div,
-        "oneilRegime": oneil_regime,
+        **regime_core,
+        "macroSource": macro_source,
         "rawQualifiedCount": raw_qual_count,
         "filteredOutCount": filtered_out_cnt,
+        "extendedDivertedCount": extended_diverted_cnt,
     }
     return {
-        "items": qualified[:50],
+        "items": active_annotated,
+        "retiredItems": retired_items,
         "stats": {
             "seedCount": len(seed_meta),
             "dailyPassedCount": len(daily_passed),
             "rawQualifiedCount": raw_qual_count,
             "filteredOutCount": filtered_out_cnt,
+            "extendedDivertedCount": extended_diverted_cnt,
             "marketRegime": market_regime_info,
+            "sessionBaseline": session_baseline_info,
             "evaluationCoverage": scan_coverage,
             "counts": counts,
             "includeCyb": include_cyb,
@@ -2640,8 +2802,9 @@ async def _refresh_payload_quotes_and_tracking(
     persist_tracking: bool = False,
 ) -> dict:
     b_items = [dict(x) for x in ((payload.get("breakout") or {}).get("items") or [])]
+    b_retired = [dict(x) for x in ((payload.get("breakout") or {}).get("retiredItems") or [])]
     d_items = [dict(x) for x in ((payload.get("dipLeaders") or {}).get("items") or [])]
-    all_codes = list({x["code"] for x in [*b_items, *d_items] if x.get("code")})
+    all_codes = list({x["code"] for x in [*b_items, *b_retired, *d_items] if x.get("code")})
     if all_codes:
         try:
             if http_client:
@@ -2649,11 +2812,15 @@ async def _refresh_payload_quotes_and_tracking(
             else:
                 async with httpx.AsyncClient(timeout=5.0, trust_env=False) as c:
                     quotes = await _fetch_batch_quotes(c, all_codes)
-            for it in b_items:
+            for it in [*b_items, *b_retired]:
                 q = quotes.get(it["code"])
                 if q and q.get("price", 0) > 0:
-                    it["price"] = round(q["price"], 2)
+                    new_px = round(q["price"], 2)
+                    it["price"] = new_px
                     it["chg"] = round(q["chg"], 2)
+                    first_px = float(it.get("firstSeenPrice") or 0.0)
+                    if first_px > 0:
+                        it["intradayDeltaPct"] = round(((new_px / first_px) - 1.0) * 100.0, 2)
             for it in d_items:
                 q = quotes.get(it["code"])
                 if q and q.get("price", 0) > 0:
@@ -2665,7 +2832,7 @@ async def _refresh_payload_quotes_and_tracking(
     out = {
         **payload,
         "quoteUpdatedAt": cn_now_str(),
-        "breakout": {**(payload.get("breakout") or {}), "items": b_items},
+        "breakout": {**(payload.get("breakout") or {}), "items": b_items, "retiredItems": b_retired},
         "dipLeaders": {**(payload.get("dipLeaders") or {}), "items": d_items},
     }
     try:
@@ -2687,17 +2854,33 @@ async def get_ignition_pool(
     custom_us_mappings: Optional[List[dict]] = None,
     force_refresh: bool = False,
     fast_snapshot: bool = False,
+    reset_baseline: bool = False,
     http_client: Optional[httpx.AsyncClient] = None,
 ) -> dict:
     """
     统一聚合「起爆点挖掘」双方向结果：
     - 内存缓存仅保存 45 秒内的真实全市场扫描结果（绝不把旧落盘文件伪装成新扫描写入内存缓存）；
     - fast_snapshot=True 时供前端入页零白屏秒开本地同口径快照 + 刷新现价，并标记 needsLiveRefresh=True；
-    - fast_snapshot=False（默认或 refresh=true）时并发执行方向一+方向二全市场实时扫盘，自动合并并发同参请求。
+    - fast_snapshot=False（默认或 refresh=true）时并发执行方向一+方向二全市场实时扫盘，自动合并并发同参请求；
+    - reset_baseline=True 时先清空当日该参数组合的基准池锚点，再执行全新扫描重新锚定。
     """
     custom_key = json.dumps(custom_us_mappings or [], sort_keys=True, ensure_ascii=False)
     cache_key = f"{int(include_cyb)}:{lookback_days}:{sector_dd_min}:{stock_dd_min}:{custom_key}"
     cur_trade_day = latest_or_current_trade_day()
+    session_key = build_session_key(cur_trade_day, include_cyb, lookback_days)
+    eff_data_dir = _effective_data_dir()
+
+    if reset_baseline:
+        force_refresh = True
+        scan_epoch = await reset_session_baseline(
+            session_key,
+            cur_trade_day,
+            data_dir=eff_data_dir,
+        )
+        session_prefix = f"{int(include_cyb)}:{lookback_days}:"
+        await _RESULT_CACHE.delete_matching(lambda k: str(k).startswith(session_prefix))
+    else:
+        scan_epoch = get_session_epoch(session_key)
 
     # 1. 45 秒内真实全量扫描内存缓存命中：秒刷实时现价后直接返回
     if not force_refresh:
@@ -2744,8 +2927,22 @@ async def get_ignition_pool(
         t0 = time.monotonic()
 
         async def _run_both(client: httpx.AsyncClient) -> Tuple[dict, dict]:
+            if reset_baseline:
+                b_coro = scan_breakout_ignition(
+                    client,
+                    include_cyb=include_cyb,
+                    lookback_days=lookback_days,
+                    reset_baseline=True,
+                    expected_epoch=scan_epoch,
+                )
+            else:
+                b_coro = scan_breakout_ignition(
+                    client,
+                    include_cyb=include_cyb,
+                    lookback_days=lookback_days,
+                )
             b_res, d_res = await asyncio.gather(
-                scan_breakout_ignition(client, include_cyb=include_cyb, lookback_days=lookback_days),
+                b_coro,
                 scan_dip_leaders(
                     client,
                     sector_dd_min=sector_dd_min,
@@ -2844,7 +3041,7 @@ async def get_ignition_pool(
         except Exception:
             payload["trackingPool"] = {"ok": False, "summary": {}, "items": []}
 
-        if not used_fallback:
+        if not used_fallback and get_session_epoch(session_key) == scan_epoch:
             await _RESULT_CACHE.set(cache_key, payload, ttl=RESULT_TTL)
 
         is_default = (
@@ -2853,7 +3050,7 @@ async def get_ignition_pool(
             and abs(sector_dd_min - 30.0) < 0.01
             and abs(stock_dd_min - 40.0) < 0.01
         )
-        if not used_fallback and (is_default or not IGNITION_CACHE_FILE.exists()):
+        if not used_fallback and get_session_epoch(session_key) == scan_epoch and (is_default or not IGNITION_CACHE_FILE.exists()):
             try:
                 _save_latest_sync(payload)
             except Exception:
@@ -2861,18 +3058,19 @@ async def get_ignition_pool(
 
         return payload
 
+    inflight_key = f"{cache_key}:e{scan_epoch}"
     async with _INFLIGHT_SCANS_LOCK:
-        task = _INFLIGHT_SCANS.get(cache_key)
+        task = _INFLIGHT_SCANS.get(inflight_key)
         if task is None or task.done():
             task = asyncio.create_task(_execute_live_scan())
-            _INFLIGHT_SCANS[cache_key] = task
+            _INFLIGHT_SCANS[inflight_key] = task
 
     try:
         return await task
     finally:
         async with _INFLIGHT_SCANS_LOCK:
-            if _INFLIGHT_SCANS.get(cache_key) is task and task.done():
-                _INFLIGHT_SCANS.pop(cache_key, None)
+            if _INFLIGHT_SCANS.get(inflight_key) is task and task.done():
+                _INFLIGHT_SCANS.pop(inflight_key, None)
 
 
 async def diagnose_ignition_stock(query: str, http_client: Optional[httpx.AsyncClient] = None) -> dict:

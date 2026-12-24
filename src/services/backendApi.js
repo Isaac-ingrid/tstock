@@ -168,6 +168,42 @@ export async function fetchIgnitionPool({
   }
 }
 
+/* 清空当日指定参数组合的起爆基准池并执行全新锚定扫盘（POST + 鉴权） */
+export async function postResetIgnitionBaseline({
+  includeCyb = false,
+  lookbackDays = 20,
+  sectorDdMin = 30,
+  stockDdMin = 40,
+  customMappings = [],
+  timeoutMs = 35000,
+} = {}) {
+  const url = `${STOCK_API_BASE}/api/stock/ignition_baseline_reset`;
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        includeCyb: Boolean(includeCyb),
+        lookbackDays: Number(lookbackDays),
+        sectorDdMin: Number(sectorDdMin),
+        stockDdMin: Number(stockDdMin),
+        customMappings: Array.isArray(customMappings) && customMappings.length > 0 ? customMappings : null,
+      }),
+      signal: ctl.signal,
+    });
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({}));
+      throw new Error(errJson.detail || `重置基准池失败 (${res.status})`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 /* 获取起爆与抄底在轨生命周期跟踪池（近20日已推荐标的的最新实时行情、收益率、状态与操盘SOP） */
 export async function fetchIgnitionTracking() {
   const url = `${STOCK_API_BASE}/api/stock/ignition_tracking`;

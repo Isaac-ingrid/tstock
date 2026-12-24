@@ -532,6 +532,14 @@ class IgnitionTrackActionReq(BaseModel):
     verdict: str = ""
 
 
+class IgnitionBaselineResetReq(BaseModel):
+    includeCyb: bool = False
+    lookbackDays: int = Field(default=20, ge=5, le=30)
+    sectorDdMin: float = Field(default=30.0, ge=10.0, le=70.0)
+    stockDdMin: float = Field(default=40.0, ge=15.0, le=80.0)
+    customMappings: Optional[list[dict[str, Any]]] = None
+
+
 @app.get("/")
 async def root() -> dict[str, object]:
     return {
@@ -759,6 +767,30 @@ async def stock_ignition_pool(
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"起爆挖掘扫描失败: {exc}") from exc
+
+
+@app.post("/api/stock/ignition_baseline_reset")
+async def stock_ignition_baseline_reset(
+    request: Request,
+    payload: IgnitionBaselineResetReq,
+) -> dict[str, object]:
+    """清空当日指定参数组合的起爆基准池并执行全新锚定扫盘（需登录权限）"""
+    await _require_user(request)
+    try:
+        http_client = getattr(request.app.state, "http", None)
+        return await get_ignition_pool(
+            include_cyb=payload.includeCyb,
+            lookback_days=payload.lookbackDays,
+            sector_dd_min=payload.sectorDdMin,
+            stock_dd_min=payload.stockDdMin,
+            custom_us_mappings=payload.customMappings,
+            force_refresh=True,
+            fast_snapshot=False,
+            reset_baseline=True,
+            http_client=http_client,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"重置今日起爆基准池失败: {exc}") from exc
 
 
 @app.get("/api/stock/ignition_tracking")

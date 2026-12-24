@@ -3,16 +3,19 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   fetchIgnitionPool,
+  postResetIgnitionBaseline,
   fetchIgnitionTracking,
   fetchIgnitionDiagnose,
   postIgnitionTrackingAction,
   loadLocalTrackedCodes,
 } from '../services/api.js';
 import { f2, toastOk, toastErr, copyPlain } from '../services/utils.js';
-import { getAShareMarketStatus } from '../services/calendar.js';
+import { isAShareLiveWatchNow } from '../services/calendar.js';
 import MemeRadarSection from '../components/MemeRadarSection.jsx';
 import KlinePatternBadges from '../components/KlinePatternBadges.jsx';
 import { BoardStockActions } from '../components/board/boardShared.jsx';
+import IgnitionSessionBanner, { SESSION_STATUS_STYLE } from '../components/ignition/IgnitionSessionBanner.jsx';
+import IgnitionRetiredDrawer from '../components/ignition/IgnitionRetiredDrawer.jsx';
 
 const CUSTOM_US_KEY = 't-ignition-custom-us';
 const FRESH_SCAN_MAX_AGE_SEC = 240;
@@ -27,17 +30,17 @@ function getScanAgeSeconds(scannedAtStr) {
 }
 
 const STAGE_STYLE = {
-  SHAKEOUT_READY: { bg: 'var(--up-bg)', color: 'var(--up)', border: 'var(--up-b)' },
+  SHAKEOUT_READY: { bg: 'var(--up-bg)', color: 'var(--up-d)', border: 'var(--up-b)' },
   CONVERGED_WAIT: { bg: 'var(--warn-bg)', color: 'var(--warn-d)', border: 'var(--warn-b)' },
-  DIGESTING: { bg: 'var(--info-bg)', color: 'var(--accent-d)', border: 'var(--info-b)' },
-  PULLBACK_RISK: { bg: 'var(--surface)', color: 'var(--mute)', border: 'var(--line2)' },
+  DIGESTING: { bg: 'var(--info-bg)', color: 'var(--info-d)', border: 'var(--info-b)' },
+  PULLBACK_RISK: { bg: 'var(--surface2)', color: 'var(--sub)', border: 'var(--line2)' },
 };
 
 const DIP_STYLE = {
-  ANTI_DROP_BOTTOM: { bg: 'var(--down-bg)', color: 'var(--down-d)', border: 'var(--down-b)' },
+  ANTI_DROP_BOTTOM: { bg: 'var(--safe-bg)', color: 'var(--safe-d)', border: 'var(--safe-b)' },
   SHRINK_WATCH: { bg: 'var(--warn-bg)', color: 'var(--warn-d)', border: 'var(--warn-b)' },
-  DIGESTING_DROP: { bg: 'var(--surface)', color: 'var(--sub)', border: 'var(--line2)' },
-  FALLING_KNIFE: { bg: 'var(--up-bg)', color: 'var(--up-d)', border: 'var(--up-b)' },
+  DIGESTING_DROP: { bg: 'var(--surface2)', color: 'var(--sub)', border: 'var(--line2)' },
+  FALLING_KNIFE: { bg: 'var(--risk-bg)', color: 'var(--risk-d)', border: 'var(--risk-b)' },
 };
 
 function fmtSignedPct(v, digits = 2, fallback = '—') {
@@ -47,7 +50,7 @@ function fmtSignedPct(v, digits = 2, fallback = '—') {
 }
 
 function chgColor(v) {
-  if (v === null || v === undefined || Number.isNaN(Number(v))) return 'var(--mute)';
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return 'var(--sub)';
   return Number(v) >= 0 ? 'var(--up)' : 'var(--down)';
 }
 
@@ -59,9 +62,10 @@ function boardBadge(code) {
 }
 
 function riskBadge(riskLevel) {
-  if (riskLevel === '高风险') return { text: '高风险雷', bg: 'var(--up-bg)', color: '#dc2626', border: 'var(--up-b)' };
-  if (riskLevel === '留意') return { text: '留意', bg: 'var(--warn-bg)', color: '#d97706', border: 'var(--warn-b)' };
-  return { text: '排雷安全', bg: 'var(--down-bg)', color: 'var(--down-d)', border: 'var(--down-b)' };
+  if (riskLevel === '高风险') return { text: '高风险雷', bg: 'var(--risk-bg)', color: 'var(--risk-d)', border: 'var(--risk-b)' };
+  if (riskLevel === '留意') return { text: '留意', bg: 'var(--warn-bg)', color: 'var(--warn-d)', border: 'var(--warn-b)' };
+  if (riskLevel === '未核验') return { text: '公告未核验', bg: 'var(--surface2)', color: 'var(--sub)', border: 'var(--line2)' };
+  return { text: '排雷安全', bg: 'var(--safe-bg)', color: 'var(--safe-d)', border: 'var(--safe-b)' };
 }
 
 const VALID_IGNITION_TABS = new Set(['breakout', 'dip', 'tracking', 'meme']);
@@ -93,6 +97,8 @@ export default function IgnitionPage({
   const [trackingRefreshing, setTrackingRefreshing] = useState(false);
   const [loading, setLoading] = useState(true);
   const [syncingLive, setSyncingLive] = useState(false);
+  const syncingLiveRef = useRef(false);
+  syncingLiveRef.current = syncingLive;
   const [error, setError] = useState('');
   const [data, setData] = useState(null);
   const reqSeqRef = useRef(0);
@@ -106,6 +112,7 @@ export default function IgnitionPage({
   const [includeCyb, setIncludeCyb] = useState(false);
   const [lookbackDays, setLookbackDays] = useState(20);
   const [stageFilter, setStageFilter] = useState('all');
+  const [showRetiredDrawer, setShowRetiredDrawer] = useState(false);
 
   // 方向二过滤
   const [sectorDdMin, setSectorDdMin] = useState(30);
@@ -135,46 +142,66 @@ export default function IgnitionPage({
   );
 
   const loadScan = useCallback(
-    async (forceRefresh = false, { silent = false } = {}) => {
+    async (forceRefresh = false, { silent = false, resetBaseline = false } = {}) => {
       const seq = ++reqSeqRef.current;
       const hasVisibleItems =
         ((dataRef.current?.breakout?.items || []).length > 0) ||
         ((dataRef.current?.dipLeaders?.items || []).length > 0);
 
-      if (forceRefresh) {
+      if (forceRefresh || resetBaseline) {
         if (!hasVisibleItems) setLoading(true);
         setSyncingLive(true);
+        syncingLiveRef.current = true;
         if (!silent) setError('');
         try {
           const t0 = Date.now();
-          const res = await fetchIgnitionPool({
-            includeCyb,
-            lookbackDays,
-            sectorDdMin,
-            stockDdMin,
-            customMappings,
-            refresh: true,
-            timeoutMs: 35000,
-          });
+          const res = resetBaseline
+            ? await postResetIgnitionBaseline({
+                includeCyb,
+                lookbackDays,
+                sectorDdMin,
+                stockDdMin,
+                customMappings,
+                timeoutMs: 35000,
+              })
+            : await fetchIgnitionPool({
+                includeCyb,
+                lookbackDays,
+                sectorDdMin,
+                stockDdMin,
+                customMappings,
+                refresh: true,
+                timeoutMs: 35000,
+              });
           if (seq !== reqSeqRef.current) return;
           if (res && res.ok) {
             setData(res);
+            if (resetBaseline) {
+              setStageFilter('all');
+            }
             if (!silent) {
               const sec = ((res.elapsedMs || Date.now() - t0) / 1000).toFixed(1);
-              toastOk(`✓ 最新起爆挖掘扫盘完成（耗时 ${sec}s）`);
+              toastOk(
+                resetBaseline
+                  ? `✓ 已重置今日起爆基准池并完成全新扫盘（耗时 ${sec}s）`
+                  : `✓ 最新起爆挖掘扫盘完成（耗时 ${sec}s）`
+              );
             }
           } else {
             throw new Error(res?.detail || '起爆挖掘扫盘返回异常');
           }
         } catch (err) {
           if (seq !== reqSeqRef.current) return;
-          if (!silent || !hasVisibleItems) {
+          if (resetBaseline) {
+            toastErr(err?.message || '重置今日基准池失败，请确认已登录账号');
+          } else if (!silent || !hasVisibleItems) {
             setError(err?.message || '扫描请求失败，请确认后端 18765 已启动');
           }
         } finally {
           if (seq === reqSeqRef.current) {
             setLoading(false);
             setSyncingLive(false);
+            syncingLiveRef.current = false;
           }
         }
         return;
@@ -253,10 +280,11 @@ export default function IgnitionPage({
     loadScan(false);
   }, [loadScan]);
 
-  // 切回浏览器标签页或盘中交易时段定时自动刷新最新起爆盘口
+  // 切回浏览器标签页或盘中交易时段定时自动刷新最新起爆盘口（正在手动扫盘/重置时跳过防抢占）
   useEffect(() => {
     const maybeAutoRefresh = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (syncingLiveRef.current) return;
       const ageSec = getScanAgeSeconds(dataRef.current?.scannedAt);
       if (ageSec > FRESH_SCAN_MAX_AGE_SEC) {
         loadScan(true, { silent: true });
@@ -269,8 +297,7 @@ export default function IgnitionPage({
     };
     document.addEventListener('visibilitychange', onVisChange);
     const timer = setInterval(() => {
-      const st = getAShareMarketStatus();
-      if (st?.isOpen) {
+      if (isAShareLiveWatchNow()) {
         maybeAutoRefresh();
       }
     }, 90000);
@@ -284,6 +311,8 @@ export default function IgnitionPage({
   const dipData = data?.dipLeaders || {};
   const trackingPoolData = data?.trackingPool || {};
   const breakoutItems = useMemo(() => breakoutData.items || [], [breakoutData]);
+  const retiredBreakoutItems = useMemo(() => breakoutData.retiredItems || [], [breakoutData]);
+  const sessionBaseline = breakoutData.stats?.sessionBaseline || null;
   const dipItems = useMemo(() => dipData.items || [], [dipData]);
   const trackingItems = useMemo(() => trackingPoolData.items || [], [trackingPoolData]);
   const trackingSummary = useMemo(() => trackingPoolData.summary || {}, [trackingPoolData]);
@@ -389,9 +418,32 @@ export default function IgnitionPage({
     [onAddStock]
   );
 
+  const matchesBreakoutKw = useCallback(
+    (item) => {
+      if (!searchKw.trim()) return true;
+      const q = searchKw.trim().toLowerCase();
+      return (
+        String(item.code || '').includes(q) ||
+        String(item.name || '').toLowerCase().includes(q) ||
+        String(item.hybk || '').toLowerCase().includes(q) ||
+        String(item.mainThemeName || '').toLowerCase().includes(q)
+      );
+    },
+    [searchKw]
+  );
+
+  const isViewingRetiredTab = stageFilter === 'EXTENDED' || stageFilter === 'INVALIDATED';
+
   const filteredBreakout = useMemo(() => {
+    if (isViewingRetiredTab) {
+      return retiredBreakoutItems.filter(
+        (item) => item.sessionStatus === stageFilter && matchesBreakoutKw(item)
+      );
+    }
     return breakoutItems.filter((item) => {
-      if (stageFilter === 'DRAGON_4P') {
+      if (stageFilter === 'ACTIVE_IGNITING') {
+        if (item.sessionStatus !== 'ACTIVE_IGNITING') return false;
+      } else if (stageFilter === 'DRAGON_4P') {
         if ((item.dragonStars || 0) < 4.0) return false;
       } else if (stageFilter === 'MAIN_THEME') {
         if (!item.isMainTheme) return false;
@@ -402,18 +454,14 @@ export default function IgnitionPage({
       } else if (stageFilter !== 'all' && item.stage !== stageFilter) {
         return false;
       }
-      if (searchKw.trim()) {
-        const q = searchKw.trim().toLowerCase();
-        return (
-          item.code.includes(q) ||
-          String(item.name || '').toLowerCase().includes(q) ||
-          String(item.hybk || '').toLowerCase().includes(q) ||
-          String(item.mainThemeName || '').toLowerCase().includes(q)
-        );
-      }
-      return true;
+      return matchesBreakoutKw(item);
     });
-  }, [breakoutItems, stageFilter, searchKw]);
+  }, [breakoutItems, retiredBreakoutItems, isViewingRetiredTab, stageFilter, matchesBreakoutKw]);
+
+  const filteredRetiredSummary = useMemo(
+    () => retiredBreakoutItems.filter((item) => matchesBreakoutKw(item)),
+    [retiredBreakoutItems, matchesBreakoutKw]
+  );
 
   const filteredDip = useMemo(() => {
     return dipItems.filter((item) => {
@@ -428,7 +476,7 @@ export default function IgnitionPage({
       if (searchKw.trim()) {
         const q = searchKw.trim().toLowerCase();
         return (
-          item.code.includes(q) ||
+          String(item.code || '').includes(q) ||
           String(item.name || '').toLowerCase().includes(q) ||
           String(item.primaryBoardName || '').toLowerCase().includes(q)
         );
@@ -451,7 +499,7 @@ export default function IgnitionPage({
       if (searchKw.trim()) {
         const q = searchKw.trim().toLowerCase();
         return (
-          item.code.includes(q) ||
+          String(item.code || '').includes(q) ||
           String(item.name || '').toLowerCase().includes(q) ||
           String(item.hybk || '').toLowerCase().includes(q)
         );
@@ -610,167 +658,85 @@ export default function IgnitionPage({
 
   return (
     <div className="ignition-page-wrap">
-      {/* 顶部主题横幅 */}
-      <div
-        style={{
-          background: 'linear-gradient(135deg, #0f172a 0%, #1e1b4b 55%, #312e81 100%)',
-          color: '#fff',
-          borderRadius: '12px',
-          padding: '15px 18px',
-          marginBottom: '12px',
-          boxShadow: '0 4px 16px rgba(15, 23, 42, 0.18)',
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: '10px',
-          }}
-        >
-          <div>
-            <div
-              style={{
-                fontSize: '17px',
-                fontWeight: 800,
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px',
-                flexWrap: 'wrap',
-              }}
-            >
-              <span>🚀 起爆点挖掘 · 多周期试盘潜伏 &amp; 深跌抗跌抄底</span>
+      {/* 顶部终端标题条 */}
+      <header className="ign-hero">
+        <div className="ign-hero-main">
+          <div className="ign-hero-head">
+            <h1 className="ign-hero-title">起爆点挖掘</h1>
+            <span className="ign-meta-chip is-info">
+              交易日 {data?.date || '—'} · {data?.isSnapshot ? '快照现价已刷 · ' : ''}扫盘 {data?.scannedAt || '同步中'}
+              {data?.elapsedMs ? ` (${(data.elapsedMs / 1000).toFixed(1)}s)` : ''}
+            </span>
+            {data?.evaluationCoverage && (
               <span
-                style={{
-                  fontSize: '11px',
-                  padding: '2px 8px',
-                  borderRadius: '4px',
-                  background: 'var(--info-bg)',
-                  border: '1px solid var(--info-b)',
-                  color: 'var(--accent)',
-                  fontVariantNumeric: 'tabular-nums',
-                }}
+                className={`ign-meta-chip ${
+                  data.evaluationCoverage.verdict === 'complete'
+                    ? 'is-safe'
+                    : data.evaluationCoverage.verdict === 'partial'
+                      ? 'is-warn'
+                      : 'is-risk'
+                }`}
+                title={`${data.evaluationCoverage.summaryText}${data?.dataProvenance?.notes ? ` ｜ ${data.dataProvenance.notes}` : ''}`}
               >
-                交易日 {data?.date || '—'} · {data?.isSnapshot ? '快照现价已刷 · ' : ''}扫盘 {data?.scannedAt || '同步中'}
-                {data?.elapsedMs ? ` (${(data.elapsedMs / 1000).toFixed(1)}s)` : ''}
+                {data.evaluationCoverage.verdict === 'complete'
+                  ? `覆盖 ${data.evaluationCoverage.evaluated}/${data.evaluationCoverage.universe_size}`
+                  : data.evaluationCoverage.summaryText}
               </span>
-              {data?.evaluationCoverage && (
-                <span
-                  title={`${data.evaluationCoverage.summaryText}${data?.dataProvenance?.notes ? ` ｜ ${data.dataProvenance.notes}` : ''}`}
-                  style={{
-                    fontSize: '11px',
-                    padding: '2px 8px',
-                    borderRadius: '4px',
-                    background: data.evaluationCoverage.verdict === 'complete'
-                      ? 'var(--down-bg)'
-                      : data.evaluationCoverage.verdict === 'partial'
-                        ? 'var(--warn-bg)'
-                        : 'var(--up-bg)',
-                    border: `1px solid ${
-                      data.evaluationCoverage.verdict === 'complete'
-                        ? 'var(--down-b)'
-                        : data.evaluationCoverage.verdict === 'partial'
-                          ? 'var(--warn-b)'
-                          : 'var(--up-b)'
-                    }`,
-                    color: data.evaluationCoverage.verdict === 'complete'
-                      ? 'var(--down-d)'
-                      : data.evaluationCoverage.verdict === 'partial'
-                        ? 'var(--warn)'
-                        : 'var(--up)',
-                    fontWeight: 700,
-                  }}
-                >
-                  {data.evaluationCoverage.verdict === 'complete'
-                    ? `✓ 扫描覆盖 ${data.evaluationCoverage.evaluated}/${data.evaluationCoverage.universe_size}`
-                    : `⚠️ ${data.evaluationCoverage.summaryText}`}
-                </span>
-              )}
-              {data?.breakout?.stats?.marketRegime?.oneilRegime?.summary && (
-                <span
-                  title={data.breakout.stats.marketRegime.oneilRegime.note || ''}
-                  style={{
-                    fontSize: '11px',
-                    padding: '2px 8px',
-                    borderRadius: '4px',
-                    background: 'var(--surface2)',
-                    border: '1px solid var(--line2)',
-                    color: 'var(--text)',
-                    fontWeight: 600,
-                  }}
-                >
-                  📐 {data.breakout.stats.marketRegime.oneilRegime.summary}
-                </span>
-              )}
-              {syncingLive && (
-                <span
-                  style={{
-                    fontSize: '11px',
-                    padding: '2px 8px',
-                    borderRadius: '4px',
-                    background: 'var(--warn-bg)',
-                    border: '1px solid var(--warn-b)',
-                    color: 'var(--warn)',
-                    fontWeight: 700,
-                  }}
-                >
-                  ⟳ 正在自动拉取最新盘口…
-                </span>
-              )}
-            </div>
-            <div style={{ fontSize: '12px', color: 'var(--sub)', marginTop: '5px', lineHeight: 1.5 }}>
-              方向一抓<b>“近期涨停试水 → 月放量 + 周向上 + 日缩量 + 震仓收回”</b>主升前夜；
-              方向二抓<b>“板块腰斩级出清 + 美股/板块利空砸不动”</b>龙头拐点；入页自动同步最新盘口，支持原位加自选与跟踪。
-            </div>
+            )}
+            {data?.breakout?.stats?.marketRegime?.oneilRegime?.summary && (
+              <span
+                className="ign-meta-chip"
+                title={data.breakout.stats.marketRegime.oneilRegime.note || ''}
+              >
+                {data.breakout.stats.marketRegime.oneilRegime.summary}
+              </span>
+            )}
+            {syncingLive && (
+              <span className="ign-meta-chip is-warn">正在同步最新盘口…</span>
+            )}
           </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              className="mini"
-              onClick={handleCopyBrief}
-              style={{
-                marginLeft: 0,
-                background: 'var(--info-bg)',
-                color: 'var(--accent)',
-                borderColor: 'var(--info-b)',
-                padding: '5px 10px',
-              }}
-            >
-              📋 复制双池简报
-            </button>
-            <button
-              type="button"
-              className="mini"
-              disabled={loading || syncingLive}
-              onClick={() => loadScan(true)}
-              style={{
-                marginLeft: 0,
-                background: '#10b981',
-                color: '#fff',
-                borderColor: '#059669',
-                padding: '5px 12px',
-                fontWeight: 700,
-              }}
-            >
-              {loading || syncingLive ? '⟳ 实时扫盘同步中…' : '🔄 立即实时扫盘'}
-            </button>
+          <div className="ign-hero-sub">
+            多周期试盘潜伏（月放量 + 周向上 + 日缩量 + 震仓收回）· 深跌龙头抗跌拐点 · 盘中基准池锁定与原位自选跟踪
           </div>
         </div>
-      </div>
+
+        <div className="ign-hero-actions">
+          <button
+            type="button"
+            className="ign-btn"
+            onClick={handleCopyBrief}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" stroke="currentColor" strokeWidth="1.5" />
+              <path d="M10.5 5.5V3.8A1.3 1.3 0 0 0 9.2 2.5H3.8A1.3 1.3 0 0 0 2.5 3.8v5.4a1.3 1.3 0 0 0 1.3 1.3h1.7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+            </svg>
+            <span>复制简报</span>
+          </button>
+          <button
+            type="button"
+            className="ign-btn is-primary"
+            disabled={loading || syncingLive}
+            onClick={() => loadScan(true)}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.68M13.5 2.5v3.6H9.9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+            <span>{loading || syncingLive ? '实时扫盘同步中…' : '立即实时扫盘'}</span>
+          </button>
+        </div>
+      </header>
 
       {error && (
         <div
+          role="alert"
           style={{
-            padding: '12px 14px',
-            marginBottom: '12px',
-            background: 'var(--up-bg)',
-            border: '1px solid var(--up-b)',
-            borderRadius: '8px',
-            color: 'var(--up)',
-            fontSize: '13px',
+            padding: '10px 14px',
+            marginBottom: '10px',
+            background: 'var(--risk-bg)',
+            border: '1px solid var(--risk-b)',
+            borderRadius: 'var(--radius-inner, 6px)',
+            color: 'var(--risk-d)',
+            fontSize: '12.5px',
           }}
         >
           <b>扫盘失败：</b>
@@ -780,24 +746,20 @@ export default function IgnitionPage({
 
       {/* 方向切换主卡 + 搜索栏 */}
       <div className="ignition-subtab-bar">
-        <div className="ignition-subtabs">
+        <div className="ignition-subtabs" role="tablist" aria-label="起爆挖掘策略方向">
           <button
             type="button"
-            className={`mini ${subTab === 'breakout' ? 'primary' : ''}`}
+            role="tab"
+            aria-selected={subTab === 'breakout'}
+            className={`ign-subtab-btn ${subTab === 'breakout' ? 'is-active' : ''}`}
             onClick={() => setSubTab('breakout')}
-            style={{ marginLeft: 0, padding: '6px 12px', fontSize: '12.5px', fontWeight: 800 }}
           >
-            🔥 方向一：横盘试盘起爆 ({breakoutItems.length})
+            <span>方向一 · 横盘试盘起爆</span>
+            <span className="ign-subtab-count">{breakoutItems.length}</span>
             {bCounts.shakeoutReady > 0 && (
               <span
-                style={{
-                  marginLeft: '5px',
-                  padding: '1px 6px',
-                  borderRadius: '99px',
-                  background: 'var(--up-bg)',
-                  color: 'var(--up)',
-                  fontSize: '11px',
-                }}
+                className="ign-subtab-pill"
+                style={{ background: 'var(--up-bg)', color: 'var(--up-d)' }}
               >
                 震仓 {bCounts.shakeoutReady}
               </span>
@@ -805,21 +767,17 @@ export default function IgnitionPage({
           </button>
           <button
             type="button"
-            className={`mini ${subTab === 'dip' ? 'primary' : ''}`}
+            role="tab"
+            aria-selected={subTab === 'dip'}
+            className={`ign-subtab-btn ${subTab === 'dip' ? 'is-active' : ''}`}
             onClick={() => setSubTab('dip')}
-            style={{ marginLeft: 0, padding: '6px 12px', fontSize: '12.5px', fontWeight: 800 }}
           >
-            🛟 方向二：深跌龙头抄底 ({dipItems.length})
+            <span>方向二 · 深跌龙头抄底</span>
+            <span className="ign-subtab-count">{dipItems.length}</span>
             {dCounts.antiDrop > 0 && (
               <span
-                style={{
-                  marginLeft: '5px',
-                  padding: '1px 6px',
-                  borderRadius: '99px',
-                  background: 'var(--down-bg)',
-                  color: 'var(--down-d)',
-                  fontSize: '11px',
-                }}
+                className="ign-subtab-pill"
+                style={{ background: 'var(--safe-bg)', color: 'var(--safe-d)' }}
               >
                 抗跌 {dCounts.antiDrop}
               </span>
@@ -827,22 +785,17 @@ export default function IgnitionPage({
           </button>
           <button
             type="button"
-            className={`mini ${subTab === 'tracking' ? 'primary' : ''}`}
+            role="tab"
+            aria-selected={subTab === 'tracking'}
+            className={`ign-subtab-btn ${subTab === 'tracking' ? 'is-active' : ''}`}
             onClick={() => setSubTab('tracking')}
-            style={{ marginLeft: 0, padding: '6px 12px', fontSize: '12.5px', fontWeight: 800 }}
           >
-            🎯 在轨跟踪池 ({trackedCodeSet.size || trackingItems.length})
+            <span>在轨跟踪池</span>
+            <span className="ign-subtab-count">{trackedCodeSet.size || trackingItems.length}</span>
             {trackingSummary.ignitedCount > 0 && (
               <span
-                style={{
-                  marginLeft: '5px',
-                  padding: '1px 6px',
-                  borderRadius: '99px',
-                  background: 'var(--down-bg)',
-                  color: 'var(--down-d)',
-                  fontSize: '11px',
-                  fontWeight: 700,
-                }}
+                className="ign-subtab-pill"
+                style={{ background: 'var(--safe-bg)', color: 'var(--safe-d)' }}
               >
                 起爆 {trackingSummary.ignitedCount}
               </span>
@@ -850,28 +803,20 @@ export default function IgnitionPage({
           </button>
           <button
             type="button"
-            className={`mini ${subTab === 'meme' ? 'primary' : ''}`}
+            role="tab"
+            aria-selected={subTab === 'meme'}
+            className={`ign-subtab-btn ${subTab === 'meme' ? 'is-active' : ''}`}
             onClick={() => setSubTab('meme')}
-            style={{
-              marginLeft: 0,
-              padding: '6px 12px',
-              fontSize: '12.5px',
-              fontWeight: 800,
-              background:
-                subTab === 'meme'
-                  ? 'linear-gradient(135deg, #3730a3 0%, #1e1b4b 100%)'
-                  : undefined,
-              color: subTab === 'meme' ? '#fff' : undefined,
-            }}
           >
-            🔮 方向三：玄学模因与字辈共振
+            <span>方向三 · 玄学模因与字辈共振</span>
           </button>
         </div>
 
         {subTab !== 'meme' && (
           <input
-            type="text"
+            type="search"
             className="ignition-search-input"
+            aria-label="按股票代码、名称或板块筛选"
             placeholder="搜代码 / 名称 / 板块…"
             value={searchKw}
             onChange={(e) => setSearchKw(e.target.value)}
@@ -882,61 +827,49 @@ export default function IgnitionPage({
       {/* ========================= 方向一：横盘试盘起爆 ========================= */}
       {subTab === 'breakout' && (
         <div>
-          {/* 自选横盘标的·专属起爆成色体检台 */}
-          <div
-            style={{
-              background: 'var(--surface)',
-              border: '1px solid var(--line2)',
-              borderRadius: '12px',
-              padding: '14px 16px',
-              marginBottom: '12px',
-              boxShadow: '0 2px 8px rgba(0,0,0,0.03)',
-            }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: '8px',
-                marginBottom: '10px',
-              }}
-            >
-              <div>
-                <span
-                  style={{
-                    fontSize: '14px',
-                    fontWeight: 800,
-                    color: 'var(--text)',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: '6px',
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <span>🔍 自选横盘标的 · 专属起爆成色体检</span>
-                  <span
-                    style={{
-                      fontSize: '11px',
-                      padding: '1px 7px',
-                      borderRadius: '99px',
-                      background: 'var(--info-bg)',
-                      color: 'var(--info-d)',
-                      fontWeight: 700,
-                    }}
-                  >
-                    输入任意个股六维体检
-                  </span>
+          {/* 紧致单行六维起爆体检条（有结果时再展开全息体检卡） */}
+          <div className="ign-diag-strip">
+            <div className="ign-diag-bar">
+              <div className="ign-diag-form">
+                <span className="ign-diag-label">
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <circle cx="7.2" cy="7.2" r="4.7" stroke="currentColor" strokeWidth="1.5" />
+                    <path d="M10.8 10.8 14 14" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+                  </svg>
+                  <span>单股六维体检</span>
                 </span>
-                <div style={{ fontSize: '11.5px', color: 'var(--mute)', marginTop: '3px' }}>
-                  按「首板试盘 + 月放量 + 周向上 + 日缩量 + 均线震仓 + 底座防守」六维全景体检，并一键加入自选或跟踪。
-                </div>
+                <input
+                  type="text"
+                  className="ignition-diag-input"
+                  aria-label="输入任意股票代码或名称进行六维起爆体检"
+                  placeholder="输入代码 / 名称（如 000417 / 合百集团）"
+                  value={diagQuery}
+                  onChange={(e) => setDiagQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') handleRunDiag();
+                  }}
+                />
+                <button
+                  type="button"
+                  className="ign-btn is-primary is-compact"
+                  onClick={() => handleRunDiag()}
+                  disabled={diagLoading}
+                >
+                  {diagLoading ? '深度体检中…' : '起爆体检'}
+                </button>
+                {diagResult && (
+                  <button
+                    type="button"
+                    className="ign-btn is-compact"
+                    onClick={() => setDiagResult(null)}
+                  >
+                    收起报告
+                  </button>
+                )}
               </div>
 
-              {/* 快速诊断预设标的 */}
               <div className="ignition-preset-strip">
-                <span style={{ fontSize: '11px', color: 'var(--mute)', flexShrink: 0 }}>快速体检:</span>
+                <span style={{ fontSize: '11.5px', color: 'var(--sub)', flexShrink: 0 }}>快检:</span>
                 {[
                   ...pool.slice(0, 3).map((s) => ({ q: s.code, label: s.name })),
                   { q: '000417', label: '合百集团' },
@@ -949,16 +882,8 @@ export default function IgnitionPage({
                     <button
                       key={item.q}
                       type="button"
-                      className="mini"
+                      className="ign-preset-chip"
                       onClick={() => handleRunDiag(item.q)}
-                      style={{
-                        marginLeft: 0,
-                        fontSize: '11px',
-                        padding: '2px 8px',
-                        background: 'var(--card)',
-                        border: '1px solid var(--line2)',
-                        flexShrink: 0,
-                      }}
                     >
                       {item.label}
                     </button>
@@ -966,55 +891,21 @@ export default function IgnitionPage({
               </div>
             </div>
 
-            {/* 输入与诊断按钮 */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <div style={{ position: 'relative', flex: '1 1 200px', maxWidth: '420px' }}>
-                <input
-                  type="text"
-                  className="ignition-diag-input"
-                  placeholder="输入股票代码 / 名称（如 000417 / 合百集团）"
-                  value={diagQuery}
-                  onChange={(e) => setDiagQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') handleRunDiag();
-                  }}
-                />
-              </div>
-              <button
-                type="button"
-                className="mini primary"
-                onClick={() => handleRunDiag()}
-                disabled={diagLoading}
-                style={{ marginLeft: 0, padding: '7px 16px', fontSize: '12.5px', fontWeight: 800, borderRadius: '7px' }}
-              >
-                {diagLoading ? '⏳ 正在深度体检…' : '🔍 开始起爆体检'}
-              </button>
-              {diagResult && (
-                <button
-                  type="button"
-                  className="mini"
-                  onClick={() => setDiagResult(null)}
-                  style={{ marginLeft: 0, padding: '7px 10px', fontSize: '11.5px', color: 'var(--sub)' }}
-                >
-                  ✕ 收起
-                </button>
-              )}
-            </div>
-
             {diagError && (
-              <div style={{ marginTop: '8px', fontSize: '12px', color: '#dc2626' }}>⚠️ {diagError}</div>
+              <div style={{ marginTop: '6px', fontSize: '12px', color: 'var(--risk-d)' }}>
+                体检异常：{diagError}
+              </div>
             )}
 
             {/* 诊断结果全息卡 */}
             {diagResult && (
               <div
                 style={{
-                  marginTop: '12px',
+                  marginTop: '10px',
                   background: 'var(--card)',
                   border: '1px solid var(--line2)',
-                  borderRadius: '10px',
+                  borderRadius: 'var(--radius-card, 10px)',
                   padding: '14px 16px',
-                  boxShadow: '0 4px 14px rgba(0,0,0,0.05)',
                 }}
               >
                 <div
@@ -1024,42 +915,31 @@ export default function IgnitionPage({
                     alignItems: 'center',
                     flexWrap: 'wrap',
                     gap: '12px',
-                    paddingBottom: '12px',
+                    paddingBottom: '10px',
                     borderBottom: '1px solid var(--line)',
                   }}
                 >
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '18px', fontWeight: 900, color: 'var(--text)' }}>
+                      <span style={{ fontSize: '17px', fontWeight: 800, color: 'var(--text)' }}>
                         {diagResult.name}
                       </span>
-                      <span style={{ fontFamily: 'monospace', fontSize: '14px', color: 'var(--mute)', fontWeight: 700 }}>
+                      <span style={{ fontFamily: 'var(--font-mono)', fontSize: '13px', color: 'var(--sub)', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
                         {diagResult.code}
                       </span>
                       <span
+                        className="ign-badge-primary"
                         style={{
-                          padding: '3px 10px',
-                          borderRadius: '6px',
                           background: diagResult.badgeBg,
                           color: diagResult.badgeColor,
                           border: `1px solid ${diagResult.badgeBorder}`,
-                          fontWeight: 800,
-                          fontSize: '12px',
                         }}
                       >
                         {diagResult.stageLabel}
                       </span>
                       {diagResult.dragonStars != null && (
                         <span
-                          style={{
-                            padding: '3px 9px',
-                            borderRadius: '6px',
-                            background: diagResult.dragonStars >= 4.0 ? 'var(--warn-bg)' : 'var(--surface)',
-                            color: diagResult.dragonStars >= 4.0 ? 'var(--warn-d)' : 'var(--sub)',
-                            border: `1px solid ${diagResult.dragonStars >= 4.0 ? 'var(--warn-b)' : 'var(--line2)'}`,
-                            fontWeight: 800,
-                            fontSize: '12px',
-                          }}
+                          className={`ign-badge-factor ${diagResult.dragonStars >= 4.0 ? 'is-strong' : ''}`}
                           title={(diagResult.dragonDims || []).map((d) => `${d.label}:${d.star}★ (${d.desc})`).join(' ｜ ')}
                         >
                           {diagResult.dragonLabel || `${diagResult.dragonStars}★`} ({diagResult.dragonStars}★)
@@ -1074,35 +954,37 @@ export default function IgnitionPage({
                         flexWrap: 'wrap',
                         marginTop: '6px',
                         fontSize: '12px',
-                        fontFamily: 'monospace',
+                        fontFamily: 'var(--font-mono)',
+                        fontVariantNumeric: 'tabular-nums',
                       }}
                     >
                       <span>
-                        现价: <b style={{ fontSize: '15px' }}>¥{f2(diagResult.price)}</b>
+                        现价 <b style={{ fontSize: '14.5px' }}>¥{f2(diagResult.price)}</b>
                       </span>
-                      <span style={{ color: chgColor(diagResult.dayChg), fontWeight: 800 }}>
+                      <span style={{ color: chgColor(diagResult.dayChg), fontWeight: 700 }}>
                         {fmtSignedPct(diagResult.dayChg)}
                       </span>
-                      <span style={{ color: 'var(--sub)' }}>换手: {diagResult.turnover}%</span>
-                      <span style={{ color: 'var(--sub)' }}>成交: {diagResult.amountYi}亿</span>
-                      <span style={{ color: 'var(--sub)' }}>市值: {diagResult.mcapYi}亿</span>
+                      <span style={{ color: 'var(--sub)' }}>换手 {diagResult.turnover}%</span>
+                      <span style={{ color: 'var(--sub)' }}>成交 {diagResult.amountYi}亿</span>
+                      <span style={{ color: 'var(--sub)' }}>市值 {diagResult.mcapYi}亿</span>
                     </div>
                   </div>
 
                   <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
-                    <div>
-                      <div style={{ fontSize: '11px', color: 'var(--mute)' }}>起爆综合评分</div>
+                    <div style={{ textAlign: 'right' }}>
+                      <div style={{ fontSize: '11px', color: 'var(--sub)' }}>起爆综合评分</div>
                       <div
                         style={{
-                          fontSize: '26px',
-                          fontWeight: 900,
-                          fontFamily: 'monospace',
+                          fontSize: '24px',
+                          fontWeight: 800,
+                          fontFamily: 'var(--font-mono)',
+                          fontVariantNumeric: 'tabular-nums',
                           color:
                             diagResult.ignitionScore >= 75
                               ? 'var(--up)'
                               : diagResult.ignitionScore >= 60
                               ? 'var(--warn-d)'
-                              : 'var(--mute)',
+                              : 'var(--sub)',
                         }}
                       >
                         {diagResult.ignitionScore}{' '}
@@ -1149,7 +1031,7 @@ export default function IgnitionPage({
                               onClick={() => onJumpDiagnosis(diagResult.code)}
                               title="跳转到全景诊股查看210日筹码峰并划定硬止损入池"
                             >
-                              🩺 全景终审
+                              全景终审
                             </button>
                           )}
                           <button
@@ -1158,7 +1040,7 @@ export default function IgnitionPage({
                             onClick={() => handleCopyDiagReport(diagResult)}
                             title="复制六维体检报告"
                           >
-                            📋 复制报告
+                            复制报告
                           </button>
                         </>
                       }
@@ -1178,13 +1060,13 @@ export default function IgnitionPage({
                     padding: '8px 12px',
                     background: 'var(--surface)',
                     border: '1px solid var(--line)',
-                    borderRadius: '8px',
+                    borderRadius: 'var(--radius-inner, 6px)',
                     fontSize: '12px',
                     lineHeight: 1.5,
                     color: 'var(--sub)',
                   }}
                 >
-                  <b style={{ color: 'var(--text)' }}>💡 智能诊断总评：</b>
+                  <b style={{ color: 'var(--text)' }}>诊断总评：</b>
                   {diagResult.stageTip}
                 </div>
 
@@ -1193,22 +1075,22 @@ export default function IgnitionPage({
                     display: 'grid',
                     gridTemplateColumns: 'repeat(auto-fit, minmax(235px, 1fr))',
                     gap: '10px',
-                    marginTop: '12px',
+                    marginTop: '10px',
                   }}
                 >
                   {(diagResult.checklist || []).map((item) => {
                     const isPass = item.passed === true;
                     const isWarn = item.passed === 'warn';
-                    const icon = isPass ? '✅' : isWarn ? '⚠️' : '❌';
-                    const cardBorder = isPass ? 'var(--down-b)' : isWarn ? 'var(--warn-b)' : 'var(--up-b)';
-                    const cardBg = isPass ? 'var(--down-bg)' : isWarn ? 'var(--warn-bg)' : 'var(--up-bg)';
-                    const badgeCls = isPass ? 'var(--down-d)' : isWarn ? 'var(--warn-d)' : '#dc2626';
+                    const icon = isPass ? '✓' : isWarn ? '!' : '×';
+                    const cardBorder = isPass ? 'var(--safe-b)' : isWarn ? 'var(--warn-b)' : 'var(--risk-b)';
+                    const cardBg = isPass ? 'var(--safe-bg)' : isWarn ? 'var(--warn-bg)' : 'var(--risk-bg)';
+                    const badgeCls = isPass ? 'var(--safe-d)' : isWarn ? 'var(--warn-d)' : 'var(--risk-d)';
                     return (
                       <div
                         key={item.id}
                         style={{
                           padding: '10px 12px',
-                          borderRadius: '8px',
+                          borderRadius: 'var(--radius-inner, 6px)',
                           background: cardBg,
                           border: `1px solid ${cardBorder}`,
                           fontSize: '11.5px',
@@ -1219,29 +1101,30 @@ export default function IgnitionPage({
                             display: 'flex',
                             justifyContent: 'space-between',
                             alignItems: 'center',
-                            marginBottom: '5px',
+                            marginBottom: '4px',
                           }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', gap: '5px' }}>
-                            <span>{icon}</span>
+                            <span style={{ fontWeight: 800, color: badgeCls }}>{icon}</span>
                             <b style={{ color: 'var(--text)', fontSize: '12px' }}>{item.title}</b>
                           </div>
-                          <span style={{ fontWeight: 800, fontSize: '11px', color: badgeCls }}>
+                          <span style={{ fontWeight: 700, fontSize: '11px', color: badgeCls }}>
                             {item.badge}
                           </span>
                         </div>
                         <div
                           style={{
-                            fontFamily: 'monospace',
+                            fontFamily: 'var(--font-mono)',
                             fontWeight: 700,
                             fontSize: '12px',
                             color: 'var(--text)',
                             marginBottom: '3px',
+                            fontVariantNumeric: 'tabular-nums',
                           }}
                         >
                           {item.val}
                         </div>
-                        <div style={{ fontSize: '11px', color: 'var(--sub)', lineHeight: 1.4 }}>
+                        <div style={{ fontSize: '11.5px', color: 'var(--sub)', lineHeight: 1.45 }}>
                           {item.detail}
                         </div>
                       </div>
@@ -1251,10 +1134,10 @@ export default function IgnitionPage({
 
                 <div
                   style={{
-                    marginTop: '12px',
+                    marginTop: '10px',
                     padding: '10px 14px',
-                    borderRadius: '8px',
-                    background: 'var(--warn-bg)',
+                    borderRadius: 'var(--radius-inner, 6px)',
+                    background: 'var(--surface)',
                     border: '1px solid var(--warn-b)',
                     fontSize: '11.5px',
                   }}
@@ -1266,182 +1149,114 @@ export default function IgnitionPage({
                       alignItems: 'center',
                       flexWrap: 'wrap',
                       gap: '8px',
-                      marginBottom: '6px',
+                      marginBottom: '5px',
                     }}
                   >
-                    <span style={{ fontWeight: 800, color: '#9a3412', fontSize: '12px' }}>
-                      🎯 专属实战操盘 SOP 预案：
+                    <span style={{ fontWeight: 700, color: 'var(--warn-d)', fontSize: '12px' }}>
+                      操盘 SOP 预案
                     </span>
-                    <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', fontSize: '11px' }}>
+                    <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', fontSize: '11.5px', fontVariantNumeric: 'tabular-nums' }}>
                       <span>
-                        买入参考 <b style={{ fontFamily: 'monospace' }}>¥{f2(diagResult.sop?.refPrice)}</b>
+                        参考 <b style={{ fontFamily: 'var(--font-mono)' }}>¥{f2(diagResult.sop?.refPrice)}</b>
                       </span>
-                      <span style={{ color: '#dc2626' }}>
-                        🛡️ 防守线 <b style={{ fontFamily: 'monospace' }}>¥{f2(diagResult.sop?.defensePrice)}</b> (-4.5%)
+                      <span style={{ color: 'var(--risk-d)' }}>
+                        止损 <b style={{ fontFamily: 'var(--font-mono)' }}>¥{f2(diagResult.sop?.defensePrice)}</b> (-4.5%)
                       </span>
-                      <span style={{ color: 'var(--down-d)' }}>
-                        🏹 倒T1 <b style={{ fontFamily: 'monospace' }}>¥{f2(diagResult.sop?.targetT1)}</b> (+5%)
+                      <span style={{ color: 'var(--safe-d)' }}>
+                        倒T1 <b style={{ fontFamily: 'var(--font-mono)' }}>¥{f2(diagResult.sop?.targetT1)}</b> (+5%)
                       </span>
                       <span style={{ color: 'var(--warn-d)' }}>
-                        🏁 目标2 <b style={{ fontFamily: 'monospace' }}>¥{f2(diagResult.sop?.targetT2)}</b> (+10%)
+                        目标2 <b style={{ fontFamily: 'var(--font-mono)' }}>¥{f2(diagResult.sop?.targetT2)}</b> (+10%)
                       </span>
                     </div>
                   </div>
-                  <div style={{ color: '#7c2d12', lineHeight: 1.45 }}>{diagResult.sop?.advice}</div>
+                  <div style={{ color: 'var(--text)', lineHeight: 1.45 }}>{diagResult.sop?.advice}</div>
                 </div>
               </div>
             )}
           </div>
 
-          {bRegime && (
-            <div
-              style={{
-                padding: '10px 14px',
-                marginBottom: '10px',
-                background:
-                  bRegime.mode === 'BEAR_STRICT'
-                    ? 'var(--down-bg)'
-                    : bRegime.mode === 'RANGE_SELECTIVE'
-                    ? 'var(--info-bg)'
-                    : 'var(--up-bg)',
-                border: `1px solid ${
-                  bRegime.mode === 'BEAR_STRICT'
-                    ? 'var(--down-b)'
-                    : bRegime.mode === 'RANGE_SELECTIVE'
-                    ? 'var(--info-b)'
-                    : 'var(--up-b)'
-                }`,
-                borderRadius: '10px',
-                fontSize: '12px',
-                display: 'flex',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-                flexWrap: 'wrap',
-                gap: '10px',
-              }}
-            >
-              <div style={{ flex: '1 1 520px', lineHeight: 1.55 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <b
-                    style={{
-                      color:
-                        bRegime.mode === 'BEAR_STRICT'
-                          ? 'var(--down-d)'
-                          : bRegime.mode === 'RANGE_SELECTIVE'
-                          ? 'var(--info-d)'
-                          : 'var(--up)',
-                      fontSize: '12.5px',
-                    }}
-                  >
-                    {bRegime.label}
-                  </b>
-                  <span
-                    style={{
-                      fontFamily: 'monospace',
-                      fontSize: '11px',
-                      padding: '1px 6px',
-                      borderRadius: '4px',
-                      background: 'var(--card)',
-                      border: '1px solid var(--line2)',
-                      color: 'var(--sub)',
-                    }}
-                  >
-                    上证 {bRegime.indexStructureLabel || '—'} · 今日 {fmtSignedPct(bRegime.shChg1d)} · 5日 {fmtSignedPct(bRegime.shChg5d)}
-                  </span>
-                  {(bRegime.filteredOutCount || 0) > 0 && (
+          {/* 合并天时模式 + 漏斗摘要 + 板块/窗口控制条 */}
+          <div
+            className={`ign-cmd-bar ${
+              bRegime?.mode === 'BEAR_STRICT'
+                ? 'is-bear'
+                : bRegime?.mode === 'BULL_NORMAL'
+                  ? 'is-bull'
+                  : ''
+            }`}
+          >
+            <div className="ign-cmd-left">
+              <div className="ign-cmd-row">
+                {bRegime && (
+                  <>
                     <span
-                      style={{
-                        fontSize: '11px',
-                        fontWeight: 700,
-                        padding: '1px 7px',
-                        borderRadius: '99px',
-                        background: 'var(--card)',
-                        border: '1px solid var(--line2)',
-                        color: 'var(--text)',
-                      }}
+                      className={`ign-cmd-regime ${
+                        bRegime.mode === 'BEAR_STRICT'
+                          ? 'is-bear'
+                          : bRegime.mode === 'RANGE_SELECTIVE'
+                            ? 'is-range'
+                            : 'is-bull'
+                      }`}
                     >
-                      🧹 已剔除跟跌杂毛 {bRegime.filteredOutCount} 只
+                      {bRegime.label}
                     </span>
+                    <span className="ign-meta-chip">
+                      上证 {bRegime.indexStructureLabel || '—'} · 今日 {fmtSignedPct(bRegime.shChg1d)} · 5日 {fmtSignedPct(bRegime.shChg5d)}
+                    </span>
+                  </>
+                )}
+                <span className="ign-cmd-funnel">
+                  漏斗: 近{lookbackDays}日种子 <b>{breakoutData.stats?.seedCount ?? '—'}</b> → 日缩{' '}
+                  <b>{breakoutData.stats?.dailyPassedCount ?? '—'}</b> → 月放周升{' '}
+                  <b>{breakoutData.stats?.rawQualifiedCount ?? breakoutItems.length}</b> → 活跃{' '}
+                  <b>{breakoutItems.length}</b>
+                  {((breakoutData.stats?.filteredOutCount || 0) > 0 || (breakoutData.stats?.extendedDivertedCount || 0) > 0) && (
+                    <>
+                      {' '}（
+                      {(breakoutData.stats?.filteredOutCount || 0) > 0 && `剔弱 ${breakoutData.stats.filteredOutCount}`}
+                      {(breakoutData.stats?.filteredOutCount || 0) > 0 && (breakoutData.stats?.extendedDivertedCount || 0) > 0 && ' · '}
+                      {(breakoutData.stats?.extendedDivertedCount || 0) > 0 && `分流 ${breakoutData.stats.extendedDivertedCount}`}
+                      ）
+                    </>
                   )}
-                </div>
-                <div style={{ color: 'var(--sub)', marginTop: '3px' }}>{bRegime.advice}</div>
+                </span>
               </div>
+              {bRegime?.advice && (
+                <div className="ign-cmd-advice">{bRegime.advice}</div>
+              )}
+            </div>
 
-              {bRegime.mode === 'BEAR_STRICT' && (
+            <div className="ign-cmd-controls">
+              {bRegime?.mode === 'BEAR_STRICT' && (
                 <button
                   type="button"
-                  className="mini"
+                  className="ign-btn is-compact"
                   onClick={() => setSubTab('dip')}
-                  style={{
-                    marginLeft: 0,
-                    fontWeight: 800,
-                    background: 'var(--card)',
-                    color: 'var(--down-d)',
-                    border: '1px solid var(--down-b)',
-                    padding: '5px 10px',
-                  }}
                 >
-                  🛟 切看方向二：深跌龙头抗跌 →
+                  切看方向二：深跌龙头 →
                 </button>
               )}
-            </div>
-          )}
 
-          <div
-            style={{
-              padding: '10px 14px',
-              marginBottom: '12px',
-              background: 'var(--warn-bg)',
-              border: '1px solid var(--warn-b)',
-              borderRadius: '10px',
-              fontSize: '12px',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: '10px',
-            }}
-          >
-            <div style={{ color: '#9a3412', lineHeight: 1.5 }}>
-              <b>漏斗机制：</b>近 {lookbackDays} 日涨停种子 <b>{breakoutData.stats?.seedCount ?? '—'}</b> 只 → 日线缩量防守筛出{' '}
-              <b>{breakoutData.stats?.dailyPassedCount ?? '—'}</b> 只 → 月放量(≥1.25x)+周向上初筛{' '}
-              <b>{breakoutData.stats?.rawQualifiedCount ?? breakoutItems.length}</b> 只
-              {(breakoutData.stats?.filteredOutCount || 0) > 0 && (
-                <>
-                  {' '}→ 天时抗跌硬筛保留 <b>{breakoutItems.length}</b> 只（剔除 {breakoutData.stats.filteredOutCount} 只跟跌杂毛）
-                </>
-              )}
-              。
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-              <label
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '4px',
-                  cursor: 'pointer',
-                  fontWeight: 700,
-                  color: '#7c2d12',
-                }}
-              >
+              <label className="ign-check-label">
                 <input
                   type="checkbox"
                   checked={includeCyb}
-                  onChange={(e) => setIncludeCyb(e.target.checked)}
+                  onChange={(e) => {
+                    setIncludeCyb(e.target.checked);
+                    if (stageFilter === 'EXTENDED' || stageFilter === 'INVALIDATED') setStageFilter('all');
+                  }}
                 />
                 <span>含双创 (300/688)</span>
               </label>
 
               <select
+                className="ign-select"
+                aria-label="涨停回看天数范围"
                 value={lookbackDays}
-                onChange={(e) => setLookbackDays(Number(e.target.value))}
-                style={{
-                  padding: '4px 8px',
-                  fontSize: '12px',
-                  borderRadius: '6px',
-                  border: '1px solid var(--warn-b)',
-                  background: 'var(--card)',
+                onChange={(e) => {
+                  setLookbackDays(Number(e.target.value));
+                  if (stageFilter === 'EXTENDED' || stageFilter === 'INVALIDATED') setStageFilter('all');
                 }}
               >
                 <option value={10}>近10日涨停</option>
@@ -1451,66 +1266,121 @@ export default function IgnitionPage({
             </div>
           </div>
 
-          {/* 五星游龙、逆势抗跌与右侧确认分档过滤 */}
-          <div className="ignition-filter-pills">
+          <IgnitionSessionBanner
+            sessionBaseline={sessionBaseline}
+            dataDate={data?.date}
+            isSnapshot={data?.isSnapshot}
+            activeFallbackCount={breakoutItems.length}
+            activeFilter={stageFilter}
+            onSelectFilter={(nextFilter) => setStageFilter(nextFilter)}
+            disabled={loading || syncingLive}
+            onResetBaseline={() => loadScan(true, { resetBaseline: true })}
+          />
+
+          {/* 特征分档过滤（盘中四态分流已上移至基准池交互条；若无基准池则自动回退展示流转胶囊） */}
+          <div className="ignition-filter-pills" role="group" aria-label="按技术形态与强弱特征筛选">
             {[
-              { k: 'all', label: `全部 (${breakoutItems.length})` },
+              { k: 'all', label: `全部活跃 (${breakoutItems.length})` },
+              ...(!sessionBaseline
+                ? [
+                    {
+                      k: 'ACTIVE_IGNITING',
+                      label: `盘中点火 (${bCounts.ignitingCount ?? breakoutItems.filter((x) => x.sessionStatus === 'ACTIVE_IGNITING').length})`,
+                    },
+                  ]
+                : []),
               {
                 k: 'RESILIENT',
-                label: `🛡️ 逆势抗跌活口 (${bCounts.resilientCount ?? breakoutItems.filter((x) => x.isResilient).length})`,
+                label: `逆势抗跌 (${bCounts.resilientCount ?? breakoutItems.filter((x) => x.isResilient).length})`,
               },
               {
                 k: 'RIGHT_CONFIRMED',
-                label: `✅ 右侧阳线确认 (${bCounts.rightConfirmedCount ?? breakoutItems.filter((x) => x.rightSideConfirm).length})`,
+                label: `右侧确认 (${bCounts.rightConfirmedCount ?? breakoutItems.filter((x) => x.rightSideConfirm).length})`,
               },
               {
                 k: 'DRAGON_4P',
-                label: `🐉 五星/准游龙 ≥4★ (${bCounts.fourPlusDragon || breakoutItems.filter((x) => (x.dragonStars || 0) >= 4).length})`,
+                label: `游龙 ≥4★ (${bCounts.fourPlusDragon || breakoutItems.filter((x) => (x.dragonStars || 0) >= 4).length})`,
               },
               {
                 k: 'MAIN_THEME',
-                label: `🎯 热点主线共振 (${bCounts.mainThemeResonance || breakoutItems.filter((x) => x.isMainTheme).length})`,
+                label: `主线共振 (${bCounts.mainThemeResonance || breakoutItems.filter((x) => x.isMainTheme).length})`,
               },
-              { k: 'SHAKEOUT_READY', label: `🔥 震仓完成·待起爆 (${bCounts.shakeoutReady || 0})` },
-              { k: 'CONVERGED_WAIT', label: `⏳ 均线粘合·缩量蓄势 (${bCounts.convergedWait || 0})` },
-              { k: 'DIGESTING', label: `👀 试盘缩量消化 (${bCounts.digesting || 0})` },
-              { k: 'PULLBACK_RISK', label: `⚠️ 急拉防回调 (${bCounts.pullbackRisk || 0})` },
+              { k: 'SHAKEOUT_READY', label: `震仓待爆 (${bCounts.shakeoutReady || 0})` },
+              { k: 'CONVERGED_WAIT', label: `均线粘合 (${bCounts.convergedWait || 0})` },
+              { k: 'DIGESTING', label: `试盘消化 (${bCounts.digesting || 0})` },
+              ...(!sessionBaseline && retiredBreakoutItems.length > 0
+                ? [
+                    {
+                      k: 'EXTENDED',
+                      label: `已拉升勿追 (${bCounts.extendedCount ?? retiredBreakoutItems.filter((x) => x.sessionStatus === 'EXTENDED').length})`,
+                    },
+                    {
+                      k: 'INVALIDATED',
+                      label: `盘中失效 (${bCounts.invalidatedCount ?? retiredBreakoutItems.filter((x) => x.sessionStatus === 'INVALIDATED').length})`,
+                    },
+                  ]
+                : []),
             ].map((tab) => (
               <button
                 key={tab.k}
                 type="button"
-                className={`mini ${stageFilter === tab.k ? 'primary' : ''}`}
+                className={`ign-pill ${stageFilter === tab.k ? 'is-active' : ''}`}
+                aria-pressed={stageFilter === tab.k}
                 onClick={() => setStageFilter(tab.k)}
-                style={{ marginLeft: 0 }}
               >
                 {tab.label}
               </button>
             ))}
           </div>
 
-          <div className="ign-table-scroll">
+          <div className="ign-table-scroll" tabIndex={0} role="region" aria-label="横盘试盘起爆标的列表">
             <div className="ign-breakout-inner">
               <div className="ign-breakout-header">
                 <div>标的 / 现价 / 排雷</div>
-                <div>状态分档与操盘提示</div>
+                <div>状态分档与核心因子</div>
                 <div>试盘涨停 / 前置横盘</div>
                 <div>月线放量 / 周线趋势</div>
-                <div>日线缩量 / 均线粘合与震仓</div>
-                <div>起爆分</div>
+                <div>日线缩量 / 均线震仓</div>
+                <div style={{ textAlign: 'right' }}>起爆分</div>
                 <div style={{ textAlign: 'right' }}>快捷操作</div>
               </div>
 
               {loading && !data && (
-                <div style={{ padding: '28px', textAlign: 'center', color: 'var(--mute)', fontSize: '13px' }}>
-                  正在扫描近 {lookbackDays} 日涨停池并核验月/周/日三周期共振，请稍候（约 6~10 秒）…
+                <div role="status" aria-live="polite">
+                  {[0, 1, 2, 3, 4].map((sk) => (
+                    <div key={`skel-${sk}`} className="ign-skeleton-row" aria-hidden="true">
+                      <div style={{ display: 'grid', gap: '6px' }}>
+                        <div className="ign-skel-bar" style={{ width: '78%' }} />
+                        <div className="ign-skel-bar" style={{ width: '58%' }} />
+                      </div>
+                      <div style={{ display: 'grid', gap: '6px' }}>
+                        <div className="ign-skel-bar" style={{ width: '88%' }} />
+                        <div className="ign-skel-bar" style={{ width: '66%' }} />
+                      </div>
+                      <div className="ign-skel-bar" style={{ width: '82%' }} />
+                      <div className="ign-skel-bar" style={{ width: '74%' }} />
+                      <div className="ign-skel-bar" style={{ width: '84%' }} />
+                      <div className="ign-skel-bar" style={{ width: '70%', marginLeft: 'auto' }} />
+                      <div className="ign-skel-bar" style={{ width: '85%', marginLeft: 'auto' }} />
+                    </div>
+                  ))}
+                  <div style={{ padding: '10px 14px', textAlign: 'center', color: 'var(--sub)', fontSize: '12px' }}>
+                    正在扫描近 {lookbackDays} 日涨停池并核验月/周/日三周期共振（约 6~10 秒）…
+                  </div>
                 </div>
               )}
 
               {!loading && filteredBreakout.length === 0 && (
                 <div style={{ padding: '28px', textAlign: 'center', color: 'var(--sub)', fontSize: '13px', lineHeight: 1.6 }}>
-                  {bRegime?.mode === 'BEAR_STRICT' ? (
+                  {stageFilter === 'EXTENDED' ? (
+                    '今日暂无已大幅拉升偏离潜伏买点的流转标的。'
+                  ) : stageFilter === 'INVALIDATED' ? (
+                    '今日基准池标的均保持在轨，暂无盘中破位或被退潮过滤移出的标的。'
+                  ) : stageFilter === 'ACTIVE_IGNITING' ? (
+                    '当前活跃基准池中暂无已触发盘中放量点火/右侧确认的标的，可继续观察缩量潜伏标的。'
+                  ) : bRegime?.mode === 'BEAR_STRICT' ? (
                     <>
-                      🛡️ 当前上证处于下跌结构/退潮期，已开启<b>逆势严选宁缺毋滥过滤</b>
+                      当前上证处于下跌结构/退潮期，已开启<b>逆势严选宁缺毋滥过滤</b>
                       {bRegime.filteredOutCount > 0 ? `（已自动剔除 ${bRegime.filteredOutCount} 只跟跌杂毛）` : ''}。
                       当下暂无同时满足「站稳20日线 + 5日显著跑赢大盘 + 极致缩量防守」的活口，建议空仓观望或切换至「方向二：深跌龙头抄底」。
                     </>
@@ -1522,57 +1392,76 @@ export default function IgnitionPage({
 
               {filteredBreakout.map((item, idx) => {
                 const stStyle = STAGE_STYLE[item.stage] || STAGE_STYLE.DIGESTING;
+                const sessStyle = SESSION_STATUS_STYLE[item.sessionStatus] || null;
+                const isRetiredRow = item.sessionStatus === 'EXTENDED' || item.sessionStatus === 'INVALIDATED';
+                const rowStatusCls =
+                  item.sessionStatus === 'ACTIVE_IGNITING'
+                    ? 'is-igniting'
+                    : item.sessionStatus === 'EXTENDED'
+                      ? 'is-extended'
+                      : item.sessionStatus === 'INVALIDATED'
+                        ? 'is-invalidated'
+                        : '';
                 const rk = riskBadge(item.riskLevel);
                 const bd = boardBadge(item.code);
                 const inT = inPoolCodes.has(item.code);
                 return (
                   <div
-                    key={item.code}
-                    className={`ign-breakout-row ${idx % 2 === 1 ? 'is-alt' : ''}`}
+                    key={`${item.sessionStatus || 'act'}-${item.code}`}
+                    className={`ign-breakout-row ${idx % 2 === 1 ? 'is-alt' : ''} ${rowStatusCls}`}
                     style={{
                       borderBottom:
                         idx === filteredBreakout.length - 1 ? 'none' : '1px solid var(--line)',
                     }}
                   >
                     <div className="igr-col-ident">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
                         <span
+                          className="ign-board-tag"
                           style={{
-                            fontSize: '10px',
-                            padding: '0 4px',
-                            borderRadius: '3px',
                             background: bd.bg,
                             color: bd.color,
                             border: `1px solid ${bd.border}`,
-                            fontWeight: 700,
                           }}
                         >
                           {bd.text}
                         </span>
-                        <b style={{ fontSize: '13.5px' }}>{item.name}</b>
-                        <span style={{ fontFamily: 'monospace', fontSize: '11px', color: 'var(--mute)' }}>
+                        <b style={{ fontSize: '13.5px', color: 'var(--text)' }}>{item.name}</b>
+                        <span style={{ fontFamily: 'var(--font-mono)', fontSize: '11px', color: 'var(--sub)', fontVariantNumeric: 'tabular-nums' }}>
                           {item.code}
                         </span>
                       </div>
-                      <div style={{ fontFamily: 'monospace', fontSize: '12px', marginTop: '3px' }}>
-                        <b>¥{f2(item.price)}</b>{' '}
+                      <div style={{ fontFamily: 'var(--font-mono)', fontSize: '12.5px', marginTop: '3px', fontVariantNumeric: 'tabular-nums' }}>
+                        <b style={{ color: 'var(--text)' }}>¥{f2(item.price)}</b>{' '}
                         <span style={{ color: chgColor(item.chg), fontWeight: 700 }}>
                           {fmtSignedPct(item.chg)}
                         </span>
                       </div>
+                      {item.firstSeenAt ? (
+                        <div style={{ fontSize: '11px', color: 'var(--sub)', marginTop: '2px', fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums' }}>
+                          {item.isNewInSession ? '新入 ' : ''}
+                          {item.firstSeenAt} ¥{f2(item.firstSeenPrice)}
+                          {item.intradayDeltaPct ? (
+                            <span style={{ color: chgColor(item.intradayDeltaPct), fontWeight: 700, marginLeft: '4px' }}>
+                              ({fmtSignedPct(item.intradayDeltaPct, 1)})
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : isRetiredRow ? (
+                        <div style={{ fontSize: '11px', color: 'var(--sub)', marginTop: '2px' }}>
+                          初筛偏离·未入潜伏池
+                        </div>
+                      ) : null}
                       <div style={{ marginTop: '3px', display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
-                        <span style={{ color: 'var(--info-d)', fontSize: '10.5px', fontWeight: 600 }}>
+                        <span style={{ color: 'var(--info-d)', fontSize: '11px', fontWeight: 600 }}>
                           {item.hybk}
                         </span>
                         <span
+                          className="ign-board-tag"
                           style={{
-                            fontSize: '10px',
-                            padding: '1px 5px',
-                            borderRadius: '3px',
                             background: rk.bg,
                             color: rk.color,
                             border: `1px solid ${rk.border}`,
-                            fontWeight: 700,
                           }}
                         >
                           {rk.text}
@@ -1581,14 +1470,23 @@ export default function IgnitionPage({
                     </div>
 
                     <div className="igr-col-stage">
+                      {/* Tier 1: 主状态胶囊（最多 2 枚） */}
                       <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap' }}>
+                        {sessStyle && item.sessionStatusLabel && (
+                          <span
+                            className="ign-badge-primary"
+                            style={{
+                              background: sessStyle.bg,
+                              color: sessStyle.color,
+                              border: `1px solid ${sessStyle.border}`,
+                            }}
+                          >
+                            {item.sessionStatusLabel}
+                          </span>
+                        )}
                         <span
+                          className="ign-badge-primary"
                           style={{
-                            display: 'inline-block',
-                            fontSize: '11px',
-                            fontWeight: 800,
-                            padding: '2px 7px',
-                            borderRadius: '4px',
                             background: stStyle.bg,
                             color: stStyle.color,
                             border: `1px solid ${stStyle.border}`,
@@ -1596,120 +1494,123 @@ export default function IgnitionPage({
                         >
                           {item.stageLabel}
                         </span>
+                        {item.retainedByHysteresis && !isRetiredRow && (
+                          <span
+                            className="ign-badge-factor"
+                            title="该标的已在今日基准池中，当前处于临界缓冲区内，已自动滞回保留观察"
+                          >
+                            滞回保留
+                          </span>
+                        )}
+                      </div>
+
+                      {/* Tier 2: 克制因子元数据条 */}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '5px', flexWrap: 'wrap', marginTop: '4px' }}>
                         {item.dragonStars != null && (
                           <span
-                            style={{
-                              fontSize: '10.5px',
-                              fontWeight: 800,
-                              padding: '1px 6px',
-                              borderRadius: '4px',
-                              background: item.dragonStars >= 4.0 ? 'var(--warn-bg)' : 'var(--surface)',
-                              color: item.dragonStars >= 4.0 ? 'var(--warn-d)' : 'var(--sub)',
-                              border: `1px solid ${item.dragonStars >= 4.0 ? 'var(--warn-b)' : 'var(--line2)'}`,
-                              fontVariantNumeric: 'tabular-nums',
-                            }}
+                            className={`ign-badge-factor ${item.dragonStars >= 4.0 ? 'is-strong' : ''}`}
                             title={(item.dragonDims || []).map((d) => `${d.label}:${d.star}★ (${d.desc})`).join(' ｜ ')}
                           >
-                            {item.dragonStars >= 4.5 ? '🐉 五星游龙' : item.dragonStars >= 4.0 ? '⭐ 四星游龙' : `${item.dragonStars}★`} {item.dragonStars}★
+                            {item.dragonStars >= 4.5 ? '五星游龙' : item.dragonStars >= 4.0 ? '四星游龙' : '游龙'} {item.dragonStars}★
                           </span>
                         )}
                         {item.isMainTheme && (
                           <span
-                            style={{
-                              fontSize: '10.5px',
-                              fontWeight: 800,
-                              padding: '1px 6px',
-                              borderRadius: '4px',
-                              background: 'var(--up-bg)',
-                              color: 'var(--up)',
-                              border: '1px solid var(--up-b)',
-                            }}
+                            className="ign-badge-factor is-theme"
                             title={`命中热点主线：${item.mainThemeName} (${item.mainThemeStageLabel || ''})`}
                           >
-                            🎯 主线·{item.mainThemeName}
+                            主线·{item.mainThemeName}
                           </span>
                         )}
                         {item.rs5d != null && (
                           <span
-                            style={{
-                              fontSize: '10.5px',
-                              fontWeight: 800,
-                              padding: '1px 6px',
-                              borderRadius: '4px',
-                              fontFamily: 'monospace',
-                              background: item.isResilient ? 'var(--down-bg)' : 'var(--surface)',
-                              color: item.isResilient ? 'var(--down-d)' : chgColor(item.rs5d),
-                              border: `1px solid ${item.isResilient ? 'var(--down-b)' : 'var(--line2)'}`,
-                            }}
+                            className={`ign-badge-factor ${item.isResilient ? 'is-safe' : ''}`}
+                            style={{ fontFamily: 'var(--font-mono)' }}
                             title={`近5日相对上证超额收益 ${fmtSignedPct(item.rs5d, 1)} ｜ 今日超额 ${fmtSignedPct(item.rs1d, 1)}`}
                           >
-                            {item.isResilient ? '🛡️ 抗跌RS ' : 'RS '}
+                            {item.isResilient ? '抗跌RS ' : 'RS '}
                             {fmtSignedPct(item.rs5d, 1)}
                           </span>
                         )}
-                        {item.entryModeLabel && (
-                          <span
-                            style={{
-                              fontSize: '10.5px',
-                              fontWeight: 800,
-                              padding: '1px 6px',
-                              borderRadius: '4px',
-                              background: item.rightSideConfirm ? 'var(--up-bg)' : 'var(--surface2)',
-                              color: item.rightSideConfirm ? 'var(--up)' : 'var(--sub)',
-                              border: `1px solid ${item.rightSideConfirm ? 'var(--up-b)' : 'var(--line2)'}`,
-                            }}
-                          >
+                        {!isRetiredRow && item.entryModeLabel && (
+                          <span className={`ign-badge-factor ${item.rightSideConfirm ? 'is-up' : ''}`}>
                             {item.entryModeLabel}
                           </span>
                         )}
                       </div>
-                      <div style={{ fontSize: '11px', color: 'var(--sub)', marginTop: '4px', lineHeight: 1.4 }}>
-                        {item.stageTip}
-                        {item.conc90 ? ` · 90%筹码集中度 ${item.conc90}%` : ''}
+
+                      <div style={{ fontSize: '11.5px', color: isRetiredRow ? 'var(--text)' : 'var(--sub)', marginTop: '4px', lineHeight: 1.45 }}>
+                        {isRetiredRow ? (
+                          <>
+                            <b>流转原因：</b>
+                            {item.sessionStatusReason || item.stageTip}
+                          </>
+                        ) : (
+                          <>
+                            {item.stageTip}
+                            {item.conc90 ? ` · 90%筹码 ${item.conc90}%` : ''}
+                          </>
+                        )}
                       </div>
                     </div>
 
-                    <div className="igr-col-zt" style={{ fontFamily: 'monospace', fontSize: '11px', lineHeight: 1.5 }}>
-                      <div>
-                        板日: <b>{item.ztDate}</b> ({item.daysSinceZt}天前)
+                    <div className="igr-col-zt" style={{ fontFamily: 'var(--font-mono)', fontSize: '11.5px', lineHeight: 1.55, fontVariantNumeric: 'tabular-nums' }}>
+                      <div style={{ whiteSpace: 'nowrap' }}>
+                        <b style={{ color: 'var(--text)' }}>{item.ztDate || '—'}</b>
+                        {item.daysSinceZt != null ? (
+                          <span style={{ color: 'var(--sub)' }}> ({item.daysSinceZt}天)</span>
+                        ) : null}
                       </div>
                       <div>
-                        距起点:{' '}
+                        距起点{' '}
                         <b style={{ color: chgColor(item.distToStartPct) }}>
                           {fmtSignedPct(item.distToStartPct)}
                         </b>
                       </div>
-                      <div style={{ color: 'var(--mute)' }}>板前振幅 {item.preBoxAmp}%</div>
+                      <div style={{ color: 'var(--sub)' }}>
+                        板前振幅 {item.preBoxAmp != null ? `${item.preBoxAmp}%` : '—'}
+                      </div>
                     </div>
 
-                    <div className="igr-col-wm" style={{ fontSize: '11px', lineHeight: 1.5 }}>
+                    <div className="igr-col-wm" style={{ fontSize: '11.5px', lineHeight: 1.55, fontVariantNumeric: 'tabular-nums' }}>
                       <div>
-                        月放量:{' '}
-                        <b style={{ fontFamily: 'monospace', color: 'var(--warn-d)' }}>{item.monthVolRatio}x</b>
+                        月放量{' '}
+                        <b style={{ fontFamily: 'var(--font-mono)', color: 'var(--warn-d)' }}>
+                          {item.monthVolRatio != null ? `${item.monthVolRatio}x` : '—'}
+                        </b>
                         {item.monthHighWarn ? (
-                          <span style={{ color: '#dc2626', marginLeft: '4px' }}>(月高位)</span>
+                          <span style={{ color: 'var(--risk-d)', marginLeft: '4px' }}>(月高位)</span>
                         ) : (
                           ''
                         )}
                       </div>
-                      <div style={{ color: 'var(--down-d)', fontWeight: 700 }}>{item.weeklyTrendDesc}</div>
-                      <div style={{ color: 'var(--mute)', fontFamily: 'monospace' }}>
-                        月位 {item.monthPricePosPct}%
+                      <div style={{ color: 'var(--safe-d)', fontWeight: 600 }}>{item.weeklyTrendDesc || '—'}</div>
+                      <div style={{ color: 'var(--sub)', fontFamily: 'var(--font-mono)' }}>
+                        月位 {item.monthPricePosPct != null ? `${item.monthPricePosPct}%` : '—'}
                       </div>
                     </div>
 
-                    <div className="igr-col-daily" style={{ fontSize: '11px', lineHeight: 1.5 }}>
+                    <div className="igr-col-daily" style={{ fontSize: '11.5px', lineHeight: 1.55, fontVariantNumeric: 'tabular-nums' }}>
                       <div>
-                        缩至板:{' '}
-                        <b style={{ fontFamily: 'monospace', color: 'var(--accent-d)' }}>{item.volShrinkPct}%</b>{' '}
-                        (连缩{item.shrinkStreak}日)
+                        缩至板{' '}
+                        <b style={{ fontFamily: 'var(--font-mono)', color: 'var(--accent-d)' }}>
+                          {item.volShrinkPct != null ? `${item.volShrinkPct}%` : '—'}
+                        </b>
+                        {item.shrinkStreak != null ? (
+                          <span style={{ color: 'var(--sub)' }}> (连缩{item.shrinkStreak}日)</span>
+                        ) : null}
                       </div>
-                      <div style={{ fontFamily: 'monospace' }}>
-                        均线极差 {item.maSpreadPct}% · 乖离 {fmtSignedPct(item.biasMa5, 1)}
+                      {item.isIntradayIgniting && (
+                        <div style={{ color: 'var(--up-d)', fontWeight: 700, fontFamily: 'var(--font-mono)' }}>
+                          放量点火 {item.intradayVolRatio}x 昨均
+                        </div>
+                      )}
+                      <div style={{ fontFamily: 'var(--font-mono)', color: 'var(--sub)' }}>
+                        极差 {item.maSpreadPct != null ? `${item.maSpreadPct}%` : '—'} · 乖离 {fmtSignedPct(item.biasMa5, 1)}
                       </div>
                       {item.shakeoutSignals && item.shakeoutSignals.length > 0 && (
-                        <div style={{ color: 'var(--up)', fontWeight: 700 }}>
-                          ⚡ {item.shakeoutSignals.join(' + ')}
+                        <div style={{ color: 'var(--up-d)', fontWeight: 600 }}>
+                          {item.shakeoutSignals.join(' + ')}
                         </div>
                       )}
                       <KlinePatternBadges klinePatterns={item.klinePatterns} variant="compact" />
@@ -1718,7 +1619,6 @@ export default function IgnitionPage({
                     <div
                       className="igr-col-score"
                       style={{
-                        fontFamily: 'monospace',
                         fontSize: '16px',
                         fontWeight: 800,
                         color: item.ignitionScore >= 80 ? 'var(--up)' : 'var(--accent-d)',
@@ -1738,27 +1638,29 @@ export default function IgnitionPage({
                             strategy: 'ignition',
                             subType: item.stage,
                             verdict: item.stageLabel,
-                            price: item.price,
+                            price: Number(item.price) || 0,
                             hybk: item.hybk,
                           })
                         }
                         onJumpHerd={() => setSubTab('tracking')}
-                        onAddSingle={() =>
+                        onAddSingle={() => {
+                          const safePx = Number(item.price) || 0;
+                          const safeFloor = Number(item.supportFloor) || 0;
                           handleAddInPlace(item.code, {
                             strategyTag: item.dragonStars >= 4.0 ? `游龙${item.dragonStars}★` : '起爆',
                             strategy: 'ignition',
                             dragonStars: item.dragonStars,
                             isMainTheme: item.isMainTheme,
                             mainThemeName: item.mainThemeName,
-                            refPrice: item.price,
-                            stopPrice: Number((item.supportFloor > 0 ? Math.max(item.supportFloor * 0.985, item.price * 0.945) : item.price * 0.955).toFixed(2)),
-                            targetPrice: Number((item.price * 1.05).toFixed(2)),
-                            targetPrice2: Number((item.price * 1.1).toFixed(2)),
+                            refPrice: safePx,
+                            stopPrice: safePx > 0 ? Number((safeFloor > 0 ? Math.max(safeFloor * 0.985, safePx * 0.945) : safePx * 0.955).toFixed(2)) : 0,
+                            targetPrice: safePx > 0 ? Number((safePx * 1.05).toFixed(2)) : 0,
+                            targetPrice2: safePx > 0 ? Number((safePx * 1.1).toFixed(2)) : 0,
                             stageLabel: item.stageLabel,
                             stage: item.stage,
-                            advice: item.stageTip,
-                          })
-                        }
+                            advice: item.sessionStatusReason || item.stageTip,
+                          });
+                        }}
                         onSelectStock={onSelectStock}
                         allowAllBoardsTrack
                         trackTitle="加入在轨跟踪池"
@@ -1767,32 +1669,71 @@ export default function IgnitionPage({
                       />
                     </div>
 
-                    {/* 操盘SOP结构化预案条 */}
-                    <div className="igr-sop-bar">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                        <span style={{ fontWeight: 700, color: 'var(--text)' }}>🎯 操盘SOP：</span>
-                        <span>
-                          参考 <b style={{ fontFamily: 'monospace' }}>¥{f2(item.price)}</b>
-                        </span>
-                        <span style={{ color: '#dc2626' }}>
-                          🛡️ 止损 <b style={{ fontFamily: 'monospace' }}>¥{f2(item.price * 0.955)}</b> (-4.5%)
-                        </span>
-                        <span style={{ color: 'var(--down-d)' }}>
-                          🏹 倒T1 <b style={{ fontFamily: 'monospace' }}>¥{f2(item.price * 1.05)}</b> (+5%)
-                        </span>
-                        <span style={{ color: 'var(--warn-d)' }}>
-                          🏁 目标2 <b style={{ fontFamily: 'monospace' }}>¥{f2(item.price * 1.1)}</b> (+10%)
-                        </span>
+                    {/* 精简行内 SOP 栏（流转/失效标的展示风控警示） */}
+                    {isRetiredRow ? (
+                      <div className="igr-sop-bar is-retired">
+                        <div style={{ color: item.sessionStatus === 'EXTENDED' ? 'var(--warn-d)' : 'var(--sub)', fontWeight: 600 }}>
+                          {item.sessionStatus === 'EXTENDED'
+                            ? '已拉升偏离潜伏买点：请勿追高接盘，已持仓者按移动止盈/倒T处理'
+                            : '已触发盘中失效或严选过滤：退出潜伏观察，严禁盲目抄底'}
+                        </div>
+                        <button
+                          type="button"
+                          className="ign-btn is-compact"
+                          onClick={() => handleRunDiag(item.code)}
+                        >
+                          单股复核体检
+                        </button>
                       </div>
-                      <div style={{ color: 'var(--sub)' }}>
-                        {inT ? '✓ 已在自选池实时盯盘（点「✓已自选」直达作战台）' : '点「＋自选」原位入池不跳走，可连续多选'}
+                    ) : (
+                      <div className="igr-sop-bar">
+                        {(() => {
+                          const rowPx = Number(item.price) || 0;
+                          const rowFloor = Number(item.supportFloor) || 0;
+                          const rowStopPx = rowPx > 0
+                            ? Number((rowFloor > 0 ? Math.max(rowFloor * 0.985, rowPx * 0.945) : rowPx * 0.955).toFixed(2))
+                            : 0;
+                          const rowStopPct = rowPx > 0 && rowStopPx > 0
+                            ? (((rowStopPx - rowPx) / rowPx) * 100).toFixed(1)
+                            : '-4.5';
+                          return (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', color: 'var(--sub)' }}>
+                              <span style={{ fontWeight: 700, color: 'var(--text)' }}>SOP</span>
+                              <span>
+                                参考 <b style={{ fontFamily: 'var(--font-mono)', color: 'var(--text)' }}>¥{f2(rowPx)}</b>
+                              </span>
+                              <span style={{ color: 'var(--risk-d)' }}>
+                                止损 <b style={{ fontFamily: 'var(--font-mono)' }}>¥{f2(rowStopPx)}</b> ({rowStopPct}%)
+                              </span>
+                              <span style={{ color: 'var(--safe-d)' }}>
+                                倒T1 <b style={{ fontFamily: 'var(--font-mono)' }}>¥{f2(rowPx * 1.05)}</b> (+5%)
+                              </span>
+                              <span style={{ color: 'var(--warn-d)' }}>
+                                目标2 <b style={{ fontFamily: 'var(--font-mono)' }}>¥{f2(rowPx * 1.1)}</b> (+10%)
+                              </span>
+                            </div>
+                          );
+                        })()}
+                        {inT && (
+                          <span className="ign-meta-chip is-safe">已在自选池盯盘</span>
+                        )}
                       </div>
-                    </div>
+                    )}
                   </div>
                 );
               })}
             </div>
           </div>
+
+          {!isViewingRetiredTab && (
+            <IgnitionRetiredDrawer
+              items={filteredRetiredSummary}
+              open={showRetiredDrawer}
+              onToggle={() => setShowRetiredDrawer((v) => !v)}
+              onRunDiag={handleRunDiag}
+              onJumpFilter={(target) => setStageFilter(target)}
+            />
+          )}
         </div>
       )}
 
@@ -1909,37 +1850,46 @@ export default function IgnitionPage({
               >
                 <input
                   type="text"
+                  aria-label="自定义映射主题名称"
                   placeholder="主题名(如: 航运)"
                   value={draftTheme}
                   onChange={(e) => setDraftTheme(e.target.value)}
                   style={{
-                    padding: '4px 8px',
+                    padding: '5px 8px',
                     borderRadius: '6px',
-                    border: '1px solid var(--line)',
+                    border: '1px solid var(--line2)',
+                    background: 'var(--card)',
+                    color: 'var(--text)',
                     width: '125px',
                   }}
                 />
                 <input
                   type="text"
+                  aria-label="映射美股代码"
                   placeholder="美股代码(如: ZIM,MATX)"
                   value={draftUsSym}
                   onChange={(e) => setDraftUsSym(e.target.value)}
                   style={{
-                    padding: '4px 8px',
+                    padding: '5px 8px',
                     borderRadius: '6px',
-                    border: '1px solid var(--line)',
+                    border: '1px solid var(--line2)',
+                    background: 'var(--card)',
+                    color: 'var(--text)',
                     width: '160px',
                   }}
                 />
                 <input
                   type="text"
+                  aria-label="映射A股板块关键词"
                   placeholder="A股板块词(如: 航运,港口)"
                   value={draftKeywords}
                   onChange={(e) => setDraftKeywords(e.target.value)}
                   style={{
-                    padding: '4px 8px',
+                    padding: '5px 8px',
                     borderRadius: '6px',
-                    border: '1px solid var(--line)',
+                    border: '1px solid var(--line2)',
+                    background: 'var(--card)',
+                    color: 'var(--text)',
                     width: '165px',
                   }}
                 />
@@ -1968,6 +1918,7 @@ export default function IgnitionPage({
                     {cm.themeName} ({cm.usSymbols.map((s) => s.symbol).join('/')})
                     <button
                       type="button"
+                      aria-label={`移除外盘映射 ${cm.themeName}`}
                       onClick={() => handleRemoveCustomMapping(cm.themeId)}
                       style={{
                         border: 'none',
@@ -1988,23 +1939,9 @@ export default function IgnitionPage({
           </div>
 
           {/* 2. 参数滑块与信号过滤 */}
-          <div
-            style={{
-              padding: '10px 14px',
-              marginBottom: '10px',
-              background: 'var(--down-bg)',
-              border: '1px solid var(--down-b)',
-              borderRadius: '10px',
-              fontSize: '12px',
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: '12px',
-            }}
-          >
+          <div className="ign-cmd-bar is-accent">
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: 'var(--text)' }}>
                 <b>板块回撤 ≥ {sectorDdMin}%</b>
                 <input
                   type="range"
@@ -2015,7 +1952,7 @@ export default function IgnitionPage({
                   onChange={(e) => setSectorDdMin(Number(e.target.value))}
                 />
               </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', color: 'var(--text)' }}>
                 <b>个股回撤 ≥ {stockDdMin}%</b>
                 <input
                   type="range"
@@ -2028,31 +1965,29 @@ export default function IgnitionPage({
               </label>
               <button
                 type="button"
-                className="mini"
+                className="ign-btn is-compact"
                 onClick={() => {
                   setSectorDdMin(50);
                   setStockDdMin(50);
                 }}
-                style={{ marginLeft: 0 }}
                 title="严格卡板块与个股腰斩级回撤"
               >
                 腰斩档(50%)
               </button>
               <button
                 type="button"
-                className="mini"
+                className="ign-btn is-compact"
                 onClick={() => {
                   setSectorDdMin(30);
                   setStockDdMin(40);
                 }}
-                style={{ marginLeft: 0 }}
               >
                 均衡默认(30/40%)
               </button>
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', cursor: 'pointer' }}>
+              <label className="ign-check-label">
                 <input
                   type="checkbox"
                   checked={hideKnife}
@@ -2067,19 +2002,19 @@ export default function IgnitionPage({
           <div className="ignition-filter-pills">
             {[
               { k: 'all', label: `全部信号 (${dipItems.length})` },
-              { k: 'ANTI_DROP_BOTTOM', label: `🟢 利空抗跌·底部试探 (${dCounts.antiDrop || 0})` },
-              { k: 'SHRINK_WATCH', label: `🟡 深跌缩量·磨底观察 (${dCounts.shrinkWatch || 0})` },
+              { k: 'ANTI_DROP_BOTTOM', label: `利空抗跌·底部试探 (${dCounts.antiDrop || 0})` },
+              { k: 'SHRINK_WATCH', label: `深跌缩量·磨底观察 (${dCounts.shrinkWatch || 0})` },
               {
                 k: 'DIGESTING_DROP',
-                label: `⚪ 等待缩量 (${dipItems.filter((x) => x.dipSignal === 'DIGESTING_DROP').length})`,
+                label: `等待缩量 (${dipItems.filter((x) => x.dipSignal === 'DIGESTING_DROP').length})`,
               },
             ].map((t) => (
               <button
                 key={t.k}
                 type="button"
-                className={`mini ${dipSignalFilter === t.k ? 'primary' : ''}`}
+                className={`ign-pill ${dipSignalFilter === t.k ? 'is-active' : ''}`}
+                aria-pressed={dipSignalFilter === t.k}
                 onClick={() => setDipSignalFilter(t.k)}
-                style={{ marginLeft: 0 }}
               >
                 {t.label}
               </button>
@@ -2087,16 +2022,11 @@ export default function IgnitionPage({
 
             {deepBoards.length > 0 && (
               <select
+                className="ign-select"
+                aria-label="按深跌板块筛选"
                 value={selectedBoard}
                 onChange={(e) => setSelectedBoard(e.target.value)}
-                style={{
-                  padding: '4px 8px',
-                  fontSize: '12px',
-                  borderRadius: '6px',
-                  border: '1px solid var(--line)',
-                  background: 'var(--surface2)',
-                  maxWidth: '100%',
-                }}
+                style={{ maxWidth: '100%' }}
               >
                 <option value="all">全部深跌板块 ({deepBoards.length})</option>
                 {deepBoards.map((b) => (
@@ -2108,7 +2038,7 @@ export default function IgnitionPage({
             )}
           </div>
 
-          <div className="ign-table-scroll">
+          <div className="ign-table-scroll" tabIndex={0} role="region" aria-label="深跌龙头抄底标的列表">
             <div className="ign-dip-inner">
               <div className="ign-dip-header">
                 <div>核心龙头 / 市值 / 排雷</div>
@@ -2116,7 +2046,7 @@ export default function IgnitionPage({
                 <div>板块与个股回撤深度</div>
                 <div>量能枯竭度</div>
                 <div>今日对比(外盘/板块 vs 个股)</div>
-                <div>抄底分</div>
+                <div style={{ textAlign: 'right' }}>抄底分</div>
                 <div style={{ textAlign: 'right' }}>快捷操作</div>
               </div>
 
@@ -2233,7 +2163,7 @@ export default function IgnitionPage({
                         5日/峰值:{' '}
                         <b style={{ fontFamily: 'monospace', color: 'var(--accent-d)' }}>{item.volExhaustPct}%</b>
                       </div>
-                      <div style={{ color: item.notNewLow ? 'var(--down-d)' : '#dc2626', fontWeight: 700 }}>
+                      <div style={{ color: item.notNewLow ? 'var(--safe-d)' : 'var(--risk-d)', fontWeight: 700 }}>
                         {item.notNewLow ? '✓ 未破近5日低' : '✗ 仍在破位新低'}
                       </div>
                     </div>
@@ -2304,25 +2234,22 @@ export default function IgnitionPage({
                       />
                     </div>
 
-                    <div
-                      className="igr-sop-bar"
-                      style={{ background: 'var(--down-bg)', borderColor: 'var(--down-b)' }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-                        <span style={{ fontWeight: 700, color: 'var(--down-d)' }}>🛟 抄底SOP：</span>
+                    <div className="igr-sop-bar">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', color: 'var(--sub)' }}>
+                        <span style={{ fontWeight: 700, color: 'var(--safe-d)' }}>抄底SOP</span>
                         <span>
-                          建仓参考 <b style={{ fontFamily: 'monospace' }}>¥{f2(item.price)}</b>
+                          建仓参考 <b style={{ fontFamily: 'var(--font-mono)', color: 'var(--text)' }}>¥{f2(item.price)}</b>
                         </span>
-                        <span style={{ color: '#dc2626' }}>
-                          🛡️ 防守线 <b style={{ fontFamily: 'monospace' }}>¥{f2(item.price * 0.94)}</b> (-6%)
+                        <span style={{ color: 'var(--risk-d)' }}>
+                          防守线 <b style={{ fontFamily: 'var(--font-mono)' }}>¥{f2(item.price * 0.94)}</b> (-6%)
                         </span>
-                        <span style={{ color: 'var(--down-d)' }}>
-                          🏹 反弹目标 <b style={{ fontFamily: 'monospace' }}>¥{f2(item.price * 1.08)}</b> (+8%)
+                        <span style={{ color: 'var(--safe-d)' }}>
+                          反弹目标 <b style={{ fontFamily: 'var(--font-mono)' }}>¥{f2(item.price * 1.08)}</b> (+8%)
                         </span>
                       </div>
-                      <div style={{ color: 'var(--down-d)' }}>
-                        {inT ? '✓ 已在自选池持续盯盘（点「✓已自选」直达作战台）' : '点「＋自选」原位入池不跳走，可连续多选'}
-                      </div>
+                      {inT && (
+                        <span className="ign-meta-chip is-safe">已在自选池盯盘</span>
+                      )}
                     </div>
                   </div>
                 );
@@ -2335,187 +2262,81 @@ export default function IgnitionPage({
       {/* ========================= 方向三：在轨跟踪池 & 操盘指引 ========================= */}
       {subTab === 'tracking' && (
         <div>
-          <div
-            style={{
-              background: 'linear-gradient(135deg, #091e3a 0%, #0f3460 100%)',
-              color: '#fff',
-              borderRadius: '12px',
-              padding: '15px 18px',
-              marginBottom: '12px',
-              boxShadow: '0 4px 14px rgba(0,0,0,0.08)',
-            }}
-          >
+          <div className="ign-track-hero">
             <div
               style={{
                 display: 'flex',
                 justifyContent: 'space-between',
                 alignItems: 'center',
                 flexWrap: 'wrap',
-                gap: '12px',
-                marginBottom: '12px',
+                gap: '10px',
+                marginBottom: '10px',
               }}
             >
               <div>
-                <div
-                  style={{
-                    fontSize: '15px',
-                    fontWeight: 800,
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <span>🎯 挖掘标的在轨全生命周期跟踪池</span>
-                  <span
-                    style={{
-                      fontSize: '11px',
-                      padding: '2px 8px',
-                      borderRadius: '99px',
-                      background: 'rgba(255,255,255,0.2)',
-                    }}
-                  >
-                    起爆 · 抄底 · 字辈 · 尾盘统一汇入
-                  </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                  <h2 style={{ margin: 0, fontSize: '15px', fontWeight: 700, color: 'var(--text)' }}>
+                    挖掘标的在轨全生命周期跟踪池
+                  </h2>
+                  <span className="ign-meta-chip is-info">起爆 · 抄底 · 字辈 · 尾盘统一汇入</span>
                 </div>
-                <div
-                  style={{
-                    fontSize: '12px',
-                    color: 'var(--line2)',
-                    marginTop: '4px',
-                    lineHeight: 1.55,
-                    maxWidth: '960px',
-                  }}
-                >
-                  全天候跟踪系统自动保全与你手动点击「📌跟踪」加入的所有标的（含主板与 300/688），动态计算累计盈亏与生命周期阶段，实时生成倒T止盈与止损防守 SOP。
+                <div style={{ fontSize: '12px', color: 'var(--sub)', marginTop: '4px', lineHeight: 1.5, maxWidth: '960px' }}>
+                  全天候跟踪系统自动保全与手动加入的所有在轨标的（含主板与 300/688），动态计算累计盈亏与生命周期阶段，实时生成倒T止盈与止损防守 SOP。
                 </div>
               </div>
               <button
                 type="button"
-                className="mini"
+                className="ign-btn is-primary"
                 onClick={() => handleRefreshTracking(false)}
                 disabled={trackingRefreshing}
-                style={{
-                  marginLeft: 0,
-                  background: 'rgba(255,255,255,0.15)',
-                  color: '#fff',
-                  border: '1px solid rgba(255,255,255,0.3)',
-                  padding: '7px 14px',
-                  fontSize: '12px',
-                  fontWeight: 700,
-                  borderRadius: '8px',
-                }}
               >
-                {trackingRefreshing ? '⏳ 正在毫秒拉取行情…' : '⟳ 毫秒刷新现价与SOP'}
+                {trackingRefreshing ? '正在刷新行情…' : '刷新现价与 SOP'}
               </button>
             </div>
 
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))',
-                gap: '8px',
-                paddingTop: '12px',
-                borderTop: '1px solid rgba(255,255,255,0.15)',
-              }}
-            >
-              <div style={{ background: 'rgba(255,255,255,0.08)', borderRadius: '8px', padding: '9px 11px' }}>
-                <div style={{ fontSize: '11px', color: '#94a3b8' }}>跟踪标的总数</div>
-                <div style={{ fontSize: '18px', fontWeight: 800, fontFamily: 'monospace', marginTop: '2px' }}>
+            <div className="ign-track-kpis">
+              <div className="ign-track-kpi">
+                <div className="ign-track-kpi-lab">跟踪标的总数</div>
+                <div className="ign-track-kpi-val">
                   {trackingSummary.totalCount || trackingItems.length}{' '}
-                  <span style={{ fontSize: '11px', fontWeight: 400 }}>只</span>
+                  <span style={{ fontSize: '11px', fontWeight: 500, color: 'var(--sub)' }}>只</span>
                 </div>
               </div>
-              <div
-                style={{
-                  background: 'rgba(220, 38, 38, 0.15)',
-                  borderRadius: '8px',
-                  padding: '9px 11px',
-                  border: '1px solid rgba(239, 68, 68, 0.3)',
-                }}
-              >
-                <div style={{ fontSize: '11px', color: 'var(--up-b)' }}>🚀 放量起爆 / 大胜</div>
-                <div
-                  style={{
-                    fontSize: '18px',
-                    fontWeight: 800,
-                    fontFamily: 'monospace',
-                    color: 'var(--up-b)',
-                    marginTop: '2px',
-                  }}
-                >
+              <div className="ign-track-kpi" style={{ borderColor: 'var(--up-b)' }}>
+                <div className="ign-track-kpi-lab">放量起爆 / 大胜</div>
+                <div className="ign-track-kpi-val" style={{ color: 'var(--up-d)' }}>
                   {trackingSummary.ignitedCount || 0}{' '}
-                  <span style={{ fontSize: '11px', fontWeight: 400 }}>只</span>
+                  <span style={{ fontSize: '11px', fontWeight: 500, color: 'var(--sub)' }}>只</span>
                 </div>
               </div>
-              <div
-                style={{
-                  background: 'rgba(56, 189, 248, 0.12)',
-                  borderRadius: '8px',
-                  padding: '9px 11px',
-                  border: '1px solid rgba(56, 189, 248, 0.25)',
-                }}
-              >
-                <div style={{ fontSize: '11px', color: 'var(--info-b)' }}>⏳ 缩量蓄势中</div>
-                <div
-                  style={{
-                    fontSize: '18px',
-                    fontWeight: 800,
-                    fontFamily: 'monospace',
-                    color: 'var(--info-b)',
-                    marginTop: '2px',
-                  }}
-                >
+              <div className="ign-track-kpi" style={{ borderColor: 'var(--info-b)' }}>
+                <div className="ign-track-kpi-lab">缩量蓄势中</div>
+                <div className="ign-track-kpi-val" style={{ color: 'var(--info-d)' }}>
                   {trackingSummary.waitingCount || 0}{' '}
-                  <span style={{ fontSize: '11px', fontWeight: 400 }}>只</span>
+                  <span style={{ fontSize: '11px', fontWeight: 500, color: 'var(--sub)' }}>只</span>
                 </div>
               </div>
-              <div
-                style={{
-                  background: 'rgba(148, 163, 184, 0.12)',
-                  borderRadius: '8px',
-                  padding: '9px 11px',
-                  border: '1px solid rgba(148, 163, 184, 0.2)',
-                }}
-              >
-                <div style={{ fontSize: '11px', color: 'var(--line2)' }}>🛑 触及防守线</div>
-                <div
-                  style={{
-                    fontSize: '18px',
-                    fontWeight: 800,
-                    fontFamily: 'monospace',
-                    color: 'var(--line)',
-                    marginTop: '2px',
-                  }}
-                >
+              <div className="ign-track-kpi">
+                <div className="ign-track-kpi-lab">触及防守线</div>
+                <div className="ign-track-kpi-val" style={{ color: 'var(--sub)' }}>
                   {trackingSummary.stoppedCount || 0}{' '}
-                  <span style={{ fontSize: '11px', fontWeight: 400 }}>只</span>
+                  <span style={{ fontSize: '11px', fontWeight: 500, color: 'var(--sub)' }}>只</span>
                 </div>
               </div>
-              <div style={{ background: 'rgba(255,255,255,0.08)', borderRadius: '8px', padding: '9px 11px' }}>
-                <div style={{ fontSize: '11px', color: '#94a3b8' }}>历史推荐胜率</div>
+              <div className="ign-track-kpi">
+                <div className="ign-track-kpi-lab">历史推荐胜率</div>
                 <div
-                  style={{
-                    fontSize: '18px',
-                    fontWeight: 800,
-                    fontFamily: 'monospace',
-                    color: (trackingSummary.winRate || 0) >= 50 ? 'var(--down-b)' : '#fde047',
-                    marginTop: '2px',
-                  }}
+                  className="ign-track-kpi-val"
+                  style={{ color: (trackingSummary.winRate || 0) >= 50 ? 'var(--safe-d)' : 'var(--warn-d)' }}
                 >
                   {trackingSummary.winRate != null ? `${trackingSummary.winRate.toFixed(1)}%` : '—'}
                 </div>
               </div>
-              <div style={{ background: 'rgba(255,255,255,0.08)', borderRadius: '8px', padding: '9px 11px' }}>
-                <div style={{ fontSize: '11px', color: '#94a3b8' }}>平均持仓盈亏</div>
+              <div className="ign-track-kpi">
+                <div className="ign-track-kpi-lab">平均持仓盈亏</div>
                 <div
-                  style={{
-                    fontSize: '18px',
-                    fontWeight: 800,
-                    fontFamily: 'monospace',
-                    color: (trackingSummary.avgGainPct || 0) >= 0 ? 'var(--up-b)' : 'var(--down-b)',
-                    marginTop: '2px',
-                  }}
+                  className="ign-track-kpi-val"
+                  style={{ color: (trackingSummary.avgGainPct || 0) >= 0 ? 'var(--up)' : 'var(--down)' }}
                 >
                   {fmtSignedPct(trackingSummary.avgGainPct)}
                 </div>
@@ -2526,23 +2347,23 @@ export default function IgnitionPage({
           <div className="ignition-filter-pills">
             {[
               { k: 'all', label: `全部标的 (${trackingItems.length})` },
-              { k: 'IGNITED', label: `🚀 放量起爆 / 大胜 (${trackingSummary.ignitedCount || 0})` },
-              { k: 'WAITING', label: `⏳ 缩量蓄势 (${trackingSummary.waitingCount || 0})` },
-              { k: 'STOPPED', label: `🛑 触及防守 (${trackingSummary.stoppedCount || 0})` },
+              { k: 'IGNITED', label: `放量起爆 / 大胜 (${trackingSummary.ignitedCount || 0})` },
+              { k: 'WAITING', label: `缩量蓄势 (${trackingSummary.waitingCount || 0})` },
+              { k: 'STOPPED', label: `触及防守 (${trackingSummary.stoppedCount || 0})` },
             ].map((tab) => (
               <button
                 key={tab.k}
                 type="button"
-                className={`mini ${trackFilter === tab.k ? 'primary' : ''}`}
+                className={`ign-pill ${trackFilter === tab.k ? 'is-active' : ''}`}
+                aria-pressed={trackFilter === tab.k}
                 onClick={() => setTrackFilter(tab.k)}
-                style={{ marginLeft: 0 }}
               >
                 {tab.label}
               </button>
             ))}
           </div>
 
-          <div className="ign-table-scroll">
+          <div className="ign-table-scroll" tabIndex={0} role="region" aria-label="在轨跟踪池标的列表">
             <div className="ign-track-inner">
               <div className="ign-track-header">
                 <div>标的 / 板块</div>
@@ -2704,20 +2525,20 @@ export default function IgnitionPage({
                         }}
                       >
                         <span>
-                          🛡️ 防守:{' '}
-                          <b style={{ fontFamily: 'monospace', color: '#dc2626' }}>
+                          防守:{' '}
+                          <b style={{ fontFamily: 'var(--font-mono)', color: 'var(--risk-d)' }}>
                             ¥{f2(sop.defensePrice)}
                           </b>
                         </span>
                         <span>
-                          🏹 做T1:{' '}
-                          <b style={{ fontFamily: 'monospace', color: 'var(--down-d)' }}>
+                          做T1:{' '}
+                          <b style={{ fontFamily: 'var(--font-mono)', color: 'var(--safe-d)' }}>
                             ¥{f2(sop.targetT1)}
                           </b>
                         </span>
                         <span>
-                          🏁 目标2:{' '}
-                          <b style={{ fontFamily: 'monospace', color: 'var(--warn-d)' }}>
+                          目标2:{' '}
+                          <b style={{ fontFamily: 'var(--font-mono)', color: 'var(--warn-d)' }}>
                             ¥{f2(sop.targetT2)}
                           </b>
                         </span>
@@ -2752,10 +2573,11 @@ export default function IgnitionPage({
                             <button
                               type="button"
                               className="board-act-btn score"
+                              aria-label="复制操盘SOP指南到剪贴板"
                               onClick={() => handleCopySOP(item)}
                               title="复制操盘SOP指南到剪贴板"
                             >
-                              📋
+                              复制
                             </button>
                             <button
                               type="button"

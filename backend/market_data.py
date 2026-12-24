@@ -118,6 +118,14 @@ class BoundedTTLCache(Generic[K, V]):
         async with self._lock:
             self._store.clear()
 
+    async def delete_matching(self, predicate) -> int:
+        removed = 0
+        async with self._lock:
+            for k in [k for k in self._store.keys() if predicate(k)]:
+                self._store.pop(k, None)
+                removed += 1
+        return removed
+
     def __len__(self) -> int:
         return len(self._store)
 
