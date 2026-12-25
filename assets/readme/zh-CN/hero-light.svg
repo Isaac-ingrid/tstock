@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="440" viewBox="0 0 1200 440" role="img" aria-labelledby="tstock-hero-light-title tstock-hero-light-desc">
+  <title id="tstock-hero-light-title">A股做T与量化风控工作台系统架构图</title>
+  <desc id="tstock-hero-light-desc">展示 tstock 从 T0 盘后无前视选股、T+1 三因子 1R 以损定仓、盘中分时与 MA60 执行风控到 680 日无偏回放与双轨复盘的四阶段链路及三因子门禁公式。</desc>
+
+  <!-- Outer architectural frame -->
+  <g id="frame">
+    <rect x="12" y="12" width="1176" height="416" rx="20" fill="#F7F7F5" stroke="#DFDFE4" stroke-width="1.5"/>
+  </g>
+
+  <!-- Left hero identity & verified proof bar -->
+  <g id="hero-copy">
+    <text x="56" y="72" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="700" letter-spacing="1.0" fill="#2B4270" data-theme-role="accent-text">TSTOCK · A-SHARE QUANT WORKBENCH</text>
+    <text x="56" y="124" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="44" font-weight="700" letter-spacing="-1" fill="#131620">A 股做 T 与量化风控工作台</text>
+    <text x="56" y="164" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="20" font-weight="500" fill="#383E4C">无前视 PIT 选股 · 三因子 1R 定仓 · 680 日双轨回放验证</text>
+    <text x="56" y="196" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="400" fill="#676F82">Next.js 静态前端 + FastAPI 量化金库后端 + Node 盘后流水线</text>
+
+    <rect x="56" y="218" width="588" height="38" rx="8" fill="#ECEEF2"/>
+    <text x="72" y="243" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="600" fill="#131620">Core-2 0.25%滑点: +19.53% · Sharpe 0.55 · PF 1.33</text>
+  </g>
+
+  <!-- Right focal proof sheet: Three-Factor Sizing Gate -->
+  <g id="focal-gate">
+    <rect x="664" y="44" width="480" height="212" rx="14" fill="#FFFFFF" stroke="#131620" stroke-width="1.5" data-theme-role="focal-card"/>
+    <text x="688" y="78" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" font-weight="700" letter-spacing="0.8" fill="#2B4270" data-theme-role="accent-text">THREE-FACTOR SIZING GATE</text>
+    <line x1="688" y1="92" x2="1120" y2="92" stroke="#E6E7EC" stroke-width="1"/>
+
+    <rect x="688" y="104" width="432" height="34" rx="6" fill="#EDF1F8"/>
+    <text x="700" y="127" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" font-weight="700" fill="#131620">effectiveR = min(trustR, regimeR, auctionR)</text>
+
+    <text x="688" y="168" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700" fill="#131620">L0~L3 策略可信度</text>
+    <text x="876" y="168" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="400" fill="#383E4C">双轨 EWMA 急性失血锁 0R</text>
+
+    <text x="688" y="202" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700" fill="#131620">五态市场总阀门禁</text>
+    <text x="876" y="202" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="400" fill="#383E4C">普涨 / 分化 / 红灯 0~80%</text>
+
+    <text x="688" y="236" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700" fill="#131620">起爆 09:25 竞价窗</text>
+    <text x="876" y="236" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="400" fill="#383E4C">0.0% ~ +2.5% 红开确认</text>
+  </g>
+
+  <!-- Section separator -->
+  <line x1="56" y1="280" x2="1144" y2="280" stroke="#E6E7EC" stroke-width="1"/>
+
+  <!-- Bottom 4-stage pipeline -->
+  <g id="pipeline-stages">
+    <!-- Stage 1 -->
+    <rect x="56" y="300" width="248" height="100" rx="10" fill="#FFFFFF" stroke="#DFDFE4" stroke-width="1"/>
+    <text x="74" y="329" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#2B4270" data-theme-role="accent-text">01 · T0 盘后选股</text>
+    <text x="74" y="359" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700" fill="#131620">六步法 · 尾盘 · 稳健</text>
+    <text x="74" y="385" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="400" fill="#676F82">PIT 流通市值与换手率</text>
+
+    <!-- Arrow 1->2 -->
+    <line x1="308" y1="350" x2="324" y2="350" stroke="#2B4270" stroke-width="2"/>
+    <polygon points="322,344 333,350 322,356" fill="#2B4270"/>
+
+    <!-- Stage 2 (Highlighted focal stage) -->
+    <rect x="336" y="300" width="248" height="100" rx="10" fill="#EDF1F8" stroke="#2B4270" stroke-width="1.5"/>
+    <text x="354" y="329" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#2B4270" data-theme-role="accent-text">02 · T+1 三因子定仓</text>
+    <text x="354" y="359" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700" fill="#131620">1R 以损定仓 · 整手</text>
+    <text x="354" y="385" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="400" fill="#383E4C">红灯 / L0 / 绿开锁 0R</text>
+
+    <!-- Arrow 2->3 -->
+    <line x1="588" y1="350" x2="604" y2="350" stroke="#2B4270" stroke-width="2"/>
+    <polygon points="602,344 613,350 602,356" fill="#2B4270"/>
+
+    <!-- Stage 3 -->
+    <rect x="616" y="300" width="248" height="100" rx="10" fill="#FFFFFF" stroke="#DFDFE4" stroke-width="1"/>
+    <text x="634" y="329" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#2B4270" data-theme-role="accent-text">03 · 盘中执行防守</text>
+    <text x="634" y="359" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700" fill="#131620">分时做 T · 稳健 MA60</text>
+    <text x="634" y="385" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="400" fill="#676F82">节前控仓 · 防上头锁</text>
+
+    <!-- Arrow 3->4 -->
+    <line x1="868" y1="350" x2="884" y2="350" stroke="#2B4270" stroke-width="2"/>
+    <polygon points="882,344 893,350 882,356" fill="#2B4270"/>
+
+    <!-- Stage 4 -->
+    <rect x="896" y="300" width="248" height="100" rx="10" fill="#FFFFFF" stroke="#DFDFE4" stroke-width="1"/>
+    <text x="914" y="329" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" fill="#2B4270" data-theme-role="accent-text">04 · 680d 双轨复盘</text>
+    <text x="914" y="359" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700" fill="#131620">保守撮合 · 滑点压测</text>
+    <text x="914" y="385" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="400" fill="#676F82">89 + 46 + 266 自动校验</text>
+  </g>
+</svg>
