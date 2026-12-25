@@ -408,13 +408,14 @@ async def fetch_em_klines(
     global _EM_HIS_FAIL_COUNT, _EM_HIS_COOLDOWN_UNTIL
 
     cache_key = (secid, klt, lmt)
-    cached = await _KLINE_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    if float(ttl) > 0.0:
+        cached = await _KLINE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
 
-    sup = await _KLINE_SUPERSLICE_CACHE.get((secid, klt))
-    if sup is not None and sup[0] >= lmt and len(sup[1]) >= min(lmt, 15):
-        return sup[1][-lmt:]
+        sup = await _KLINE_SUPERSLICE_CACHE.get((secid, klt))
+        if sup is not None and sup[0] >= lmt and len(sup[1]) >= min(lmt, 15):
+            return sup[1][-lmt:]
 
     p_map = {101: "day", 102: "week", 103: "month"}
     period = p_map.get(klt, "day")

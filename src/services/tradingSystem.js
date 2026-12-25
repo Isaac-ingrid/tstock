@@ -5,6 +5,9 @@
 
 export {
   resolveStockTradePlan,
+  deriveRotationGateFromSentiment,
+  evaluateIgnitionAuctionGate,
+  resolvePositionRMultiplier,
   maxAffordableLotsByCash,
   computeOneRSizing,
 } from './positionSizing.js';

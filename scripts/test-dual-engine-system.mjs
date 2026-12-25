@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   resolveStockTradePlan,
+  resolvePositionRMultiplier,
   computeOneRSizing,
   countHeldTradeDays,
   evaluateHoldingLifecycle,
@@ -414,4 +415,647 @@ test('M3(正T越权标签落盘)、S1(时间倒序/长线隔离/固化1R/尾盘�
     posRules: { riskPerTradePct: 1.5, scorecardFreezeWindow: 3, scorecardFreezeAvgR: -0.8 },
   });
   assert.equal(relaxedCard.tailOvernight.freezeWarn, false);
+});
+
+test('resolvePositionRMultiplier 与 computeOneRSizing 联动五态分化门禁及 L0~L3 策略可信度系数', () => {
+  const tradeMorning = new Date('2026-12-22T10:15:00+08:00');
+  const ignStock = {
+    code: '601908',
+    name: '京运通',
+    tier: 'short',
+    strategyTag: '起爆',
+    planStrategy: 'ignition',
+    shares: 0,
+    price: 10.0,
+    stopPrice: 9.4,
+    ignitionMeta: {
+      strategy: 'ignition',
+      refPrice: 10.0,
+      stopPrice: 9.4,
+      targetPrice: 10.6,
+      ignitionScore: 85,
+      isMainTheme: true,
+      rs5d: 3.2,
+    },
+  };
+
+  // 1) 无上下文默认 1.0R 满额兼容（20万资产，1.5% = 3000元，每股风险 0.6 -> 5000股）
+  const plain = computeOneRSizing({
+    stock: ignStock,
+    entryPrice: 10.0,
+    totalAssets: 200000,
+    availableCash: 120000,
+    currentMktVal: 0,
+    allowedCapPct: 80,
+    now: tradeMorning,
+  });
+  assert.equal(plain.rPolicy.hasContext, false);
+  assert.equal(plain.effectiveR, 1.0);
+  assert.equal(plain.recommendedShares, 5000);
+
+  // 2) L2 (1.0R) + 结构分化期严选达标 -> 维持 1.0R (5000股)
+  const l2RotPass = computeOneRSizing({
+    stock: ignStock,
+    entryPrice: 10.0,
+    totalAssets: 200000,
+    availableCash: 120000,
+    currentMktVal: 0,
+    allowedCapPct: 80,
+    sentiment: {
+      riskValve: 'GREEN',
+      rotationGate: {
+        fiveState: 'STRUCTURAL_ROTATION',
+        fiveStateLabel: '🎯 结构分化期',
+        shortGateOpen: true,
+      },
+    },
+    trustGates: {
+      ignition: { tier: 'L2', recR: 1.0, badge: '✅ L2 跨周期可信 (1.0R)' },
+    },
+    now: tradeMorning,
+  });
+  assert.equal(l2RotPass.effectiveR, 1.0);
+  assert.equal(l2RotPass.recommendedShares, 5000);
+
+  // 3) 结构分化期但个股未达起爆严选（非主线且 RS5d=0.3 < 1.5%） -> 折半至 0.5R (2500股)，满额输入触发 exceedsEffectiveR
+  const weakIgnStock = {
+    ...ignStock,
+    ignitionMeta: {
+      ...ignStock.ignitionMeta,
+      isMainTheme: false,
+      rs5d: 0.3,
+      ignitionScore: 77,
+      rotationStrictQualified: false,
+    },
+  };
+  const halfByRot = computeOneRSizing({
+    stock: weakIgnStock,
+    entryPrice: 10.0,
+    totalAssets: 200000,
+    availableCash: 120000,
+    currentMktVal: 0,
+    allowedCapPct: 80,
+    sentiment: {
+      riskValve: 'GREEN',
+      rotationGate: {
+        fiveState: 'STRUCTURAL_ROTATION',
+        fiveStateLabel: '🎯 结构分化期',
+        shortGateOpen: true,
+      },
+    },
+    trustGates: {
+      ignition: { tier: 'L2', recR: 1.0, badge: '✅ L2 跨周期可信 (1.0R)' },
+    },
+    now: tradeMorning,
+  });
+  assert.equal(halfByRot.effectiveR, 0.5);
+  assert.equal(halfByRot.limitingKey, 'r_gate');
+  assert.equal(halfByRot.recommendedShares, 2500);
+  assert.equal(halfByRot.evalForQty(2500).exceedsEffectiveR, false);
+  assert.equal(halfByRot.evalForQty(5000).exceedsEffectiveR, true);
+
+  // 4) 短线做T在分化期未满足双门禁（派发日 CAUTION 或上涨占比 <48% -> shortGateOpen=false） -> 0R (0股)
+  const shortStock = {
+    code: '002255',
+    name: '海陆重工',
+    tier: 'short',
+    poolTag: '短线',
+    shares: 0,
+    price: 10.0,
+    stopPrice: 9.5,
+  };
+  const shortBlocked = computeOneRSizing({
+    stock: shortStock,
+    entryPrice: 10.0,
+    totalAssets: 200000,
+    availableCash: 120000,
+    currentMktVal: 0,
+    allowedCapPct: 80,
+    sentiment: {
+      riskValve: 'GREEN',
+      rotationGate: {
+        fiveState: 'STRUCTURAL_ROTATION',
+        fiveStateLabel: '🎯 结构分化期',
+        shortGateOpen: false,
+        shortGateReason: '上证派发日为 CAUTION 且上涨占比 43% < 48%',
+      },
+    },
+    trustGates: {
+      short: { tier: 'L1', recR: 0.5, badge: '⚖️ L1 顺风试错 (0.5R)' },
+    },
+    now: tradeMorning,
+  });
+  assert.equal(shortBlocked.plan.strategyKey, 'short');
+  assert.equal(shortBlocked.effectiveR, 0);
+  assert.equal(shortBlocked.recommendedShares, 0);
+
+  // 5) 尾盘隔夜 L0 日线代理保护：实盘前向未满20笔时不死锁为0，按 0.5R 试错；若实盘已满25笔仍 L0 负期望则严格锁 0R
+  const tailCand = { code: '002100', name: '尾盘测试', isTailActive: true, shares: 0, price: 10.0, stop: 9.7 };
+  const tailProxyFallback = resolvePositionRMultiplier({
+    stock: tailCand,
+    trustGates: { tail: { tier: 'L0', recR: 0.0, liveClosedCount: 6 } },
+  });
+  assert.equal(tailProxyFallback.isDailyProxyFallback, true);
+  assert.equal(tailProxyFallback.effectiveR, 0.5);
+
+  const tailLiveFrozen = resolvePositionRMultiplier({
+    stock: tailCand,
+    trustGates: { tail: { tier: 'L0', recR: 0.0, liveClosedCount: 25 } },
+  });
+  assert.equal(tailLiveFrozen.isDailyProxyFallback, false);
+  assert.equal(tailLiveFrozen.effectiveR, 0);
+
+  // 6) TailSection 尾盘建仓 computeOneRSizing 双因子联动（isTailBuy=true + 五态环境 + 可信度折算）
+  const tailDay1440 = new Date('2026-12-22T14:40:00+08:00');
+  // (a) 结构分化期 + 实盘未满20笔 L0 代理保护 -> effectiveR=0.5 (10万资产, 1R=1500, 0.5R=750, 止损距0.3 -> 2500股, 再与10%单票顶格1000股取严=1000股; 若资产30万, 0.5R=2250 -> 7500股 vs 单票3万=3000股; 若止损距0.5即9.5, 10万资产 1R=3000股, 0.5R=1500股, 设 singleMaxPct=30 则 r_gate=1500 胜出)
+  const tailHalfSizing = computeOneRSizing({
+    stock: { code: '002100', name: '尾盘黑马A', shares: 0, isTailActive: true, stop: 9.5, tp1: 10.25 },
+    entryPrice: 10.0,
+    stopPrice: 9.5,
+    totalAssets: 100000,
+    availableCash: 50000,
+    currentMktVal: 10000,
+    allowedCapPct: 80,
+    posRules: { riskPerTradePct: 1.5, singleMaxPct: 30 },
+    isTailBuy: true,
+    sentiment: {
+      riskValve: 'GREEN',
+      rotationGate: { fiveState: 'STRUCTURAL_ROTATION', fiveStateLabel: '🎯 结构分化期', shortGateOpen: true },
+    },
+    trustGates: { tail: { tier: 'L0', recR: 0.0, liveClosedCount: 5 } },
+    now: tailDay1440,
+  });
+  assert.equal(tailHalfSizing.plan.strategyKey, 'tail');
+  assert.equal(tailHalfSizing.effectiveR, 0.5);
+  assert.equal(tailHalfSizing.limitingKey, 'r_gate');
+  assert.equal(tailHalfSizing.recommendedShares, 1500);
+  assert.equal(tailHalfSizing.evalForQty(2500).exceedsEffectiveR, true);
+
+  // (b) 普跌下行/退潮期 (wbLatest BAD / BROAD_SELLOFF) -> 尾盘建仓严格折算为 0R (0股)
+  const tailSelloffZero = computeOneRSizing({
+    stock: { code: '002100', name: '尾盘黑马A', shares: 0, isTailActive: true, stop: 9.8, tp1: 10.25 },
+    entryPrice: 10.0,
+    stopPrice: 9.8,
+    totalAssets: 100000,
+    availableCash: 50000,
+    currentMktVal: 0,
+    allowedCapPct: 40,
+    isTailBuy: true,
+    wbLatest: {
+      env: {
+        level: 'BAD',
+        rotationGate: { fiveState: 'BROAD_SELLOFF', fiveStateLabel: '🌧️ 普跌下行·退潮期', shortGateOpen: false },
+      },
+    },
+    trustGates: { tail: { tier: 'L1', recR: 0.5, liveClosedCount: 22 } },
+    now: tailDay1440,
+  });
+  assert.equal(tailSelloffZero.effectiveR, 0);
+  assert.equal(tailSelloffZero.recommendedShares, 0);
+});
+
+test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串现金、0R越权、长线转轨与跨策略隔离', () => {
+  // 1) tail 日线代理保护在真实后端返回 todayEnvStats(todayRecR=0) 时不得被压成 0R
+  const tailProxyRes = resolvePositionRMultiplier({
+    stock: { code: '600001', category: 'tail', isTailActive: true, price: 10 },
+    sentiment: {
+      riskValve: 'GREEN',
+      rotationGate: { fiveState: 'STRUCTURAL_ROTATION', fiveStateLabel: '结构分化', shortGateOpen: true },
+    },
+    trustGates: {
+      tail: {
+        tier: 'L0',
+        recR: 0,
+        liveClosedCount: 3,
+        todayMarketState: 'STRUCTURAL_ROTATION',
+        todayRecR: 0,
+        todayEnvStats: { count: 12, avgR: -0.2 },
+      },
+    },
+  });
+  assert.equal(tailProxyRes.isDailyProxyFallback, true);
+  assert.equal(tailProxyRes.effectiveR, 0.5);
+
+  // 2) availableCash="" 不得隐式转为 0 锁死股数
+  const emptyCashSizing = computeOneRSizing({
+    stock: { code: '600001', price: 10, cost: 10 },
+    totalAssets: 100000,
+    availableCash: '',
+    allowedCapPct: 80,
+  });
+  assert.ok(emptyCashSizing.recommendedShares >= 100);
+  assert.notEqual(emptyCashSizing.limitingKey, 'cash');
+
+  // 3) 0R 暂停期只要买任意股数 (>0) 即判 exceedsEffectiveR=true（不留 +0.15R 宽容度）
+  const zeroRSizing = computeOneRSizing({
+    stock: { code: '600002', price: 10, stop: 9.5 },
+    entryPrice: 10,
+    stopPrice: 9.5,
+    totalAssets: 200000,
+    allowedCapPct: 80,
+    sentiment: {
+      riskValve: 'RED',
+      rotationGate: { fiveState: 'BROAD_SELLOFF', fiveStateLabel: '普跌退潮', shortGateOpen: false },
+    },
+  });
+  assert.equal(zeroRSizing.effectiveR, 0);
+  assert.equal(zeroRSizing.evalForQty(100).exceedsEffectiveR, true);
+  assert.equal(zeroRSizing.evalForQty(0).exceedsEffectiveR, false);
+
+  // 4) explicitRMultiplier > 1.0 (如 1.5R) 必须真正放大 recommendedShares，不再被 1r 卡死
+  const boostSizing = computeOneRSizing({
+    stock: { code: '600003', price: 10, stop: 9.5 },
+    entryPrice: 10,
+    stopPrice: 9.5,
+    totalAssets: 200000,
+    allowedCapPct: 80,
+    posRules: { riskPerTradePct: 1.5, singleMaxPct: 60 },
+    rMultiplier: 1.5,
+  });
+  assert.equal(boostSizing.effectiveR, 1.5);
+  assert.ok(boostSizing.recommendedShares > boostSizing.oneRShares);
+
+  // 5) 起爆转长线底仓 (category='long' 且残留 ignitionMeta.stopPrice) 保持 steady/long 分类
+  const convertedLongPlan = resolveStockTradePlan({
+    code: '600004',
+    category: 'long',
+    tier: 'long',
+    price: 20,
+    ignitionMeta: { stopPrice: 18.8, strategy: 'ignition' },
+  });
+  assert.equal(convertedLongPlan.engine, 'long');
+  assert.equal(convertedLongPlan.strategyKey, 'steady');
+
+  // 6) 起爆标的不受短线 wbLatest.candidates.rotationStrictPass=false 跨策略污染，且需满足第 3 项条件
+  const ignNotPolluted = resolvePositionRMultiplier({
+    stock: {
+      code: '600005',
+      planStrategy: 'ignition',
+      price: 10,
+      isMainTheme: true,
+      rs5d: 1.8,
+      score: 84,
+      stage: 'SHAKEOUT_READY',
+    },
+    sentiment: {
+      riskValve: 'GREEN',
+      rotationGate: { fiveState: 'STRUCTURAL_ROTATION', fiveStateLabel: '结构分化', shortGateOpen: false },
+    },
+    wbLatest: {
+      candidates: [{ code: '600005', rotationStrictPass: false }],
+    },
+  });
+  assert.equal(ignNotPolluted.effectiveR, 1.0);
+
+  const ignMissingStage3 = resolvePositionRMultiplier({
+    stock: {
+      code: '600006',
+      planStrategy: 'ignition',
+      price: 10,
+      isMainTheme: true,
+      rs5d: 0.2,
+      score: 84,
+      stage: 'CONVERGED_WAIT',
+    },
+    sentiment: {
+      riskValve: 'GREEN',
+      rotationGate: { fiveState: 'STRUCTURAL_ROTATION', fiveStateLabel: '结构分化', shortGateOpen: true },
+    },
+  });
+  assert.equal(ignMissingStage3.effectiveR, 0.5);
+
+  // 7) 离线 wbLatest WARN->YELLOW(0.5R), UNKNOWN->0R，以及大盘 DOWNTREND 兜底 0R
+  const warnWb = resolvePositionRMultiplier({
+    stock: { code: '600007', category: 'short', price: 10, rotationStrictPass: true },
+    wbLatest: {
+      env: {
+        level: 'WARN',
+        rotationGate: { fiveState: 'STRUCTURAL_ROTATION', fiveStateLabel: '结构分化', shortGateOpen: true },
+      },
+    },
+  });
+  assert.equal(warnWb.effectiveR, 0.5);
+
+  const unknownWb = resolvePositionRMultiplier({
+    stock: { code: '600008', category: 'short', price: 10 },
+    wbLatest: { env: { level: 'UNKNOWN', text: '缺少 plan' } },
+  });
+  assert.equal(unknownWb.effectiveR, 0);
+
+  const downGuard = resolvePositionRMultiplier({
+    stock: { code: '600009', category: 'short', price: 10, rotationStrictPass: true },
+    sentiment: {
+      riskValve: 'GREEN',
+      macroTiming: { structure: 'DOWNTREND', posture: 'HOLD_FIRE' },
+      rotationGate: { fiveState: 'STRUCTURAL_ROTATION', fiveStateLabel: '结构分化', shortGateOpen: true },
+    },
+  });
+  assert.equal(downGuard.fiveState, 'BROAD_SELLOFF');
+  assert.equal(downGuard.effectiveR, 0);
+
+  // 8) 尾盘/打板代理保护严堵早期失血漏洞：实盘满 8 笔但未满 20 笔时若已明显失血 (liveAvgR <= -0.25R) 立即锁死 0R
+  const tailEarlyBleed = resolvePositionRMultiplier({
+    stock: { code: '002100', name: '尾盘失血样本', isTailActive: true, shares: 0, price: 10.0, stop: 9.8 },
+    sentiment: {
+      riskValve: 'GREEN',
+      rotationGate: { fiveState: 'STRUCTURAL_ROTATION', fiveStateLabel: '结构分化', shortGateOpen: true },
+    },
+    trustGates: {
+      tail: {
+        tier: 'L0',
+        recR: 0.0,
+        liveClosedCount: 10,
+        liveStats: { count: 10, avgR: -0.42 },
+        recentAvgR: -0.45,
+      },
+    },
+  });
+  assert.equal(tailEarlyBleed.isDailyProxyFallback, false);
+  assert.equal(tailEarlyBleed.effectiveR, 0);
+
+  // 9) 680日长周期已证伪负期望 (allowProxyTrial=false 或 closedCount>=20 且 histStats.avgR<=0) 时，哪怕实盘 <20 笔也必须严格锁死 0R
+  const tailHistFalsified = resolvePositionRMultiplier({
+    stock: { code: '002100', name: '尾盘长周期负期望', isTailActive: true, shares: 0, price: 10.0, stop: 9.8 },
+    sentiment: {
+      riskValve: 'GREEN',
+      rotationGate: { fiveState: 'STRUCTURAL_ROTATION', fiveStateLabel: '结构分化', shortGateOpen: true },
+    },
+    trustGates: {
+      tail: {
+        tier: 'L0',
+        recR: 0.0,
+        closedCount: 698,
+        liveClosedCount: 5,
+        histFalsified: true,
+        allowProxyTrial: false,
+        histStats: { count: 698, avgR: -0.33, meanNetPct: -0.66 },
+      },
+    },
+  });
+  assert.equal(tailHistFalsified.isDailyProxyFallback, false);
+  assert.equal(tailHistFalsified.effectiveR, 0);
+
+  // 10) Exp-A 前端对齐：稳健长线底仓 (category='long') 持仓满20日浮盈仅+1%时不触发短线 TIME_STOP，仅在有效跌破 MA60 时预警 MA60_TREND_BROKEN
+  const ksHealthy60 = Array.from({ length: 60 }, (_, idx) => ({
+    date: `2026-10-${String((idx % 28) + 1).padStart(2, '0')}`,
+    close: 20.0,
+  }));
+  const steadyHealthy = evaluateHoldingLifecycle(
+    {
+      code: '601318',
+      name: '中国平安',
+      category: 'long',
+      tier: 'long',
+      shares: 1000,
+      cost: 20.0,
+      price: 20.2,
+      entryDate: '2026-11-20',
+      _ks: ksHealthy60,
+    },
+    { now: new Date('2026-12-24T14:00:00+08:00') }
+  );
+  assert.equal(steadyHealthy.engine, 'long');
+  assert.equal(steadyHealthy.timeStopDue, false);
+  assert.equal(steadyHealthy.ma60TrendBroken, false);
+  assert.equal(steadyHealthy.phase, 'HOLD_LURK');
+
+  const ksBroken60 = [
+    ...ksHealthy60.slice(0, 58),
+    { date: '2026-12-23', close: 19.65 },
+    { date: '2026-12-24', close: 19.60 },
+  ];
+  const steadyBroken = evaluateHoldingLifecycle(
+    {
+      code: '601318',
+      name: '中国平安',
+      category: 'long',
+      tier: 'long',
+      shares: 1000,
+      cost: 20.0,
+      price: 19.6,
+      entryDate: '2026-11-20',
+      _ks: ksBroken60,
+    },
+    { now: new Date('2026-12-24T14:00:00+08:00') }
+  );
+  assert.equal(steadyBroken.ma60TrendBroken, true);
+  assert.equal(steadyBroken.phase, 'MA60_TREND_BROKEN');
+
+  // 11) 横盘起爆 T+1 09:25 集合竞价温和红开门禁 (0%~+2.5%) 硬接入 computeOneRSizing，且盘后/T0当日不误拦
+  const auctionMorning = new Date('2026-12-22T09:26:00+08:00');
+  const afterClose = new Date('2026-12-22T16:10:00+08:00');
+  const ignBase = {
+    code: '601908',
+    name: '京运通',
+    planStrategy: 'ignition',
+    strategyTag: '起爆',
+    signalDate: '2026-12-21',
+    shares: 0,
+    prevClose: 10.0,
+    price: 10.0,
+    stopPrice: 9.5,
+    isMainTheme: true,
+    rs5d: 2.5,
+    score: 86,
+    stage: 'SHAKEOUT_READY',
+  };
+  const ignGreenOpen = computeOneRSizing({
+    stock: { ...ignBase, open: 9.92, price: 9.92 },
+    entryPrice: 9.92,
+    stopPrice: 9.45,
+    totalAssets: 200000,
+    availableCash: 100000,
+    allowedCapPct: 80,
+    trustGates: { ignition: { tier: 'L2', recR: 1.0 } },
+    now: auctionMorning,
+  });
+  assert.equal(ignGreenOpen.rPolicy.ignAuctionGate?.status, 'SKIP_WEAK');
+  assert.equal(ignGreenOpen.effectiveR, 0);
+  assert.equal(ignGreenOpen.recommendedShares, 0);
+
+  const ignHotGap = computeOneRSizing({
+    stock: { ...ignBase, open: 10.32, price: 10.32 },
+    entryPrice: 10.32,
+    stopPrice: 9.8,
+    totalAssets: 200000,
+    availableCash: 100000,
+    allowedCapPct: 80,
+    trustGates: { ignition: { tier: 'L2', recR: 1.0 } },
+    now: auctionMorning,
+  });
+  assert.equal(ignHotGap.rPolicy.ignAuctionGate?.status, 'SKIP_GAP');
+  assert.equal(ignHotGap.effectiveR, 0);
+  assert.equal(ignHotGap.recommendedShares, 0);
+
+  const ignSweetOpen = computeOneRSizing({
+    stock: { ...ignBase, open: 10.12, price: 10.12 },
+    entryPrice: 10.12,
+    stopPrice: 9.6,
+    totalAssets: 200000,
+    availableCash: 100000,
+    allowedCapPct: 80,
+    trustGates: { ignition: { tier: 'L2', recR: 1.0 } },
+    now: auctionMorning,
+  });
+  assert.equal(ignSweetOpen.rPolicy.ignAuctionGate?.status, 'QUALIFIED');
+  assert.equal(ignSweetOpen.effectiveR, 1.0);
+  assert.ok(ignSweetOpen.recommendedShares >= 100);
+
+  // 盘后复盘 (16:10) 不得误拿当日 T0 开盘价锁死明日计划；T0 当日信号亦不得误判
+  const ignAfterClose = computeOneRSizing({
+    stock: { ...ignBase, open: 9.8, price: 10.0 },
+    entryPrice: 10.0,
+    stopPrice: 9.5,
+    totalAssets: 200000,
+    availableCash: 100000,
+    allowedCapPct: 80,
+    trustGates: { ignition: { tier: 'L2', recR: 1.0 } },
+    now: afterClose,
+  });
+  assert.equal(ignAfterClose.rPolicy.ignAuctionGate, null);
+  assert.equal(ignAfterClose.effectiveR, 1.0);
+
+  const ignSameDay = computeOneRSizing({
+    stock: { ...ignBase, signalDate: '2026-12-22', open: 9.8, price: 10.0 },
+    entryPrice: 10.0,
+    stopPrice: 9.5,
+    totalAssets: 200000,
+    availableCash: 100000,
+    allowedCapPct: 80,
+    trustGates: { ignition: { tier: 'L2', recR: 1.0 } },
+    now: auctionMorning,
+  });
+  assert.equal(ignSameDay.rPolicy.ignAuctionGate, null);
+  assert.equal(ignSameDay.effectiveR, 1.0);
+});
+
+test('Code Review Must-Fix 回归与决策矩阵穷举格：昨日BEAR_STRICT不劫持实时多头、竞价边界、MA60对齐与SYSTEM_VIOLATION_TAGS', () => {
+  // 1) 昨日静态 wbLatest BEAR_STRICT 绝不劫持今日实时多头 sentiment
+  const liveRallySent = {
+    riskValve: 'GREEN',
+    upRatio: 72.5,
+    macroTiming: { structure: 'UPTREND', posture: 'FULL_ATTACK' },
+    rotationGate: { fiveState: 'BROAD_RALLY', fiveStateLabel: '🔥 普涨共振期', shortGateOpen: true },
+  };
+  const staleBearWb = {
+    env: { level: 'BAD', regimeMode: 'BEAR_STRICT', text: '昨日大盘下行' },
+  };
+  const polRally = resolvePositionRMultiplier({
+    stock: { code: '601908', planStrategy: 'ignition', shares: 0, isMainTheme: true, score: 85, rs5d: 2.0 },
+    sentiment: liveRallySent,
+    wbLatest: staleBearWb,
+    trustGates: { ignition: { tier: 'L2', recR: 1.0 } },
+  });
+  assert.equal(polRally.fiveState, 'BROAD_RALLY');
+  assert.equal(polRally.effectiveR, 1.0);
+
+  // 2) Sweep Grid：WASHOUT_BOUNCE + RED 必须锁死非抄底策略为 0R；未知 fiveState 绝不 Fail-Open 为 1.0R
+  for (const strat of ['ignition', 'short', 'tail', 'board', 'steady']) {
+    const washRed = resolvePositionRMultiplier({
+      stock: { code: '600001', planStrategy: strat, tier: strat === 'steady' ? 'long' : 'short', shares: 0 },
+      sentiment: {
+        riskValve: 'RED',
+        rotationGate: { fiveState: 'WASHOUT_BOUNCE', fiveStateLabel: '🛟 冰点修复期', shortGateOpen: false },
+      },
+    });
+    assert.equal(washRed.regimeR, 0.0, `WASHOUT_BOUNCE+RED 下 ${strat} 必须返回 0R`);
+  }
+  const washRedBottom = resolvePositionRMultiplier({
+    stock: { code: '600001', planStrategy: 'bottom', strategyTag: '抄底', shares: 0 },
+    sentiment: {
+      riskValve: 'RED',
+      rotationGate: { fiveState: 'WASHOUT_BOUNCE', fiveStateLabel: '🛟 冰点修复期', shortGateOpen: false },
+    },
+  });
+  assert.equal(washRedBottom.regimeR, 0.5);
+
+  const unknownStatePol = resolvePositionRMultiplier({
+    stock: { code: '600001', planStrategy: 'ignition', shares: 0 },
+    sentiment: { riskValve: 'GREEN', rotationGate: { fiveState: 'MYSTERY_STATE' } },
+  });
+  assert.ok(unknownStatePol.regimeR <= 0.5, '未知五态枚举绝不 Fail-Open 为 1.0R');
+
+  // tail/board 代理试错不得绕过历史因果 FREEZE
+  const frozenTailProxy = resolvePositionRMultiplier({
+    stock: { code: '600001', isTailActive: true, shares: 0 },
+    trustGates: {
+      tail: { tier: 'L0', recR: 0.0, liveClosedCount: 3, closedCount: 80, histStats: { avgR: 0.02, meanNetPct: 0.1 }, causalHealth: { histAction: 'FREEZE' } },
+    },
+  });
+  assert.equal(frozenTailProxy.trustR, 0.0);
+
+  // 3) 竞价门禁边界：精确 +2.50% (12.30/12.00) 必须 QUALIFIED；09:20 未定盘不触发；非 ISO signalDate 不可绕过；非法时钟不漏放
+  const at0926 = new Date('2026-12-22T09:26:00+08:00');
+  const at0920 = new Date('2026-12-22T09:20:00+08:00');
+  const ignExact25 = computeOneRSizing({
+    stock: { code: '601908', planStrategy: 'ignition', signalDate: '2026-12-21', shares: 0, prevClose: 12.0, open: 12.3, price: 12.3, stopPrice: 11.4 },
+    entryPrice: 12.3,
+    stopPrice: 11.4,
+    totalAssets: 200000,
+    availableCash: 100000,
+    now: at0926,
+  });
+  assert.equal(ignExact25.rPolicy.ignAuctionGate?.status, 'QUALIFIED');
+
+  const ignPre0925 = computeOneRSizing({
+    stock: { code: '601908', planStrategy: 'ignition', signalDate: '2026-12-21', shares: 0, prevClose: 12.0, open: 11.8, price: 11.8, stopPrice: 11.4 },
+    entryPrice: 11.8,
+    stopPrice: 11.4,
+    totalAssets: 200000,
+    now: at0920,
+  });
+  assert.equal(ignPre0925.rPolicy.ignAuctionGate, null);
+
+  const ignBadSigDate = computeOneRSizing({
+    stock: { code: '601908', planStrategy: 'ignition', signalDate: '2026/12/21', shares: 0, prevClose: 10.0, open: 9.8, price: 9.8, stopPrice: 9.5 },
+    entryPrice: 9.8,
+    stopPrice: 9.5,
+    totalAssets: 200000,
+    now: at0926,
+  });
+  assert.equal(ignBadSigDate.rPolicy.ignAuctionGate?.status, 'SKIP_WEAK');
+
+  const ignInvalidDate = computeOneRSizing({
+    stock: { code: '601908', planStrategy: 'ignition', signalDate: '2026-12-21', shares: 0, prevClose: 10.0, open: 9.8, price: 9.8, stopPrice: 9.5 },
+    entryPrice: 9.8,
+    stopPrice: 9.5,
+    totalAssets: 200000,
+    now: new Date('invalid'),
+  });
+  assert.equal(ignInvalidDate.rPolicy.ignAuctionGate, null);
+
+  // 显式 short 携带 stopPrice 不得误归类为 ignition
+  const shortPlan = resolveStockTradePlan({
+    code: '600111',
+    planStrategy: 'short',
+    tier: 'short',
+    price: 10.0,
+    ignitionMeta: { stopPrice: 9.6 },
+  });
+  assert.equal(shortPlan.strategyKey, 'short');
+
+  // 4) evaluateHoldingLifecycle MA60：当 _ks 末根为 T-1（不含当日）时，必须拿 T-1 而非 T-2 构成两日破线判定
+  const ksPrevDayOnly = Array.from({ length: 60 }, (_, idx) => ({
+    date: idx === 58 ? '2026-12-22' : idx === 59 ? '2026-12-23' : `2026-09-${String((idx % 28) + 1).padStart(2, '0')}`,
+    close: idx === 59 ? 19.6 : 20.0, // T-2=20.0 在线上, T-1=19.6 破线 (<19.8)
+  }));
+  const lcBrokenT1 = evaluateHoldingLifecycle(
+    {
+      code: '601318',
+      category: 'long',
+      tier: 'long',
+      shares: 1000,
+      cost: 20.0,
+      price: 19.65, // 今日 19.65 也破线 (<19.79)，与 T-1 构成连续两日破 MA60*0.99
+      entryDate: '2026-11-20',
+      _ks: ksPrevDayOnly,
+    },
+    { now: new Date('2026-12-24T14:00:00+08:00') }
+  );
+  assert.equal(lcBrokenT1.ma60TrendBroken, true);
+  assert.equal(lcBrokenT1.phase, 'MA60_TREND_BROKEN');
+
+  // 5) SYSTEM_VIOLATION_TAGS 纳入 overcap / single_overcap 对齐 PerfPage L3 人机对账
+  assert.ok(SYSTEM_VIOLATION_TAGS.has('overcap'));
+  assert.ok(SYSTEM_VIOLATION_TAGS.has('single_overcap'));
 });

@@ -150,3 +150,91 @@ test('data/latest.json 已包含 evaluationCoverage 与 dataProvenance 标准契
   assert.equal(parsed.dataProvenance?.schema_version, '1.0');
   assert.equal(parsed.dataProvenance?.timezone, 'Asia/Shanghai');
 });
+
+test('macro_gate.js STRUCTURAL_ROTATION 分化期双门禁与短线个股严选核验与 Python 后端口径一致', () => {
+  const gateOpen = macroGate.evaluateRotationStrictGate({
+    upRatioPct: 51.5,
+    shDdRisk: 'NORMAL',
+    envLevel: 'OK',
+    shStructure: 'RANGE',
+  });
+  assert.equal(gateOpen.fiveState, 'STRUCTURAL_ROTATION');
+  assert.equal(gateOpen.shortGateOpen, true);
+
+  const gateLowBreadth = macroGate.evaluateRotationStrictGate({
+    upRatioPct: 44.2,
+    shDdRisk: 'NORMAL',
+    envLevel: 'OK',
+  });
+  assert.equal(gateLowBreadth.shortGateOpen, false);
+
+  const gateCautionDd = macroGate.evaluateRotationStrictGate({
+    upRatioPct: 56.0,
+    shDdRisk: 'CAUTION',
+    envLevel: 'OK',
+  });
+  assert.equal(gateCautionDd.shortGateOpen, false);
+
+  const candPass = macroGate.evaluateShortCandidateRotation(
+    { score: 83, bull: true, amp: 4.5, isMainTheme: false, rs5d: 2.6 },
+    gateOpen
+  );
+  assert.equal(candPass.qualified, true);
+
+  const candWeakRs = macroGate.evaluateShortCandidateRotation(
+    { score: 83, bull: true, amp: 4.5, isMainTheme: false, rs5d: 0.9 },
+    gateOpen
+  );
+  assert.equal(candWeakRs.qualified, false);
+
+  // 五态边界对齐：冰点修复 WASHOUT_BOUNCE、DOWNTREND/BEAR_STRICT 禁放行、空串不转 0、顶背离优先进 CLIMAX_TRANSITION
+  const gateWash = macroGate.evaluateRotationStrictGate({
+    upRatioPct: 55.0,
+    shDdRisk: 'NORMAL',
+    envLevel: 'BAD',
+    shStructure: 'DOWNTREND',
+    bottomDivergence: true,
+  });
+  assert.equal(gateWash.fiveState, 'WASHOUT_BOUNCE');
+  assert.equal(gateWash.shortGateOpen, false);
+
+  const gateBearWarn = macroGate.evaluateRotationStrictGate({
+    upRatioPct: 55.0,
+    shDdRisk: 'NORMAL',
+    envLevel: 'WARN',
+    shStructure: 'DOWNTREND',
+    regimeMode: 'BEAR_STRICT',
+  });
+  assert.equal(gateBearWarn.fiveState, 'BROAD_SELLOFF');
+  assert.equal(gateBearWarn.shortGateOpen, false);
+
+  const gateEmptyStr = macroGate.evaluateRotationStrictGate({
+    upRatioPct: '',
+    shDdRisk: 'NORMAL',
+    envLevel: 'OK',
+    shStructure: 'RANGE',
+  });
+  assert.equal(gateEmptyStr.fiveState, 'STRUCTURAL_ROTATION');
+  assert.equal(gateEmptyStr.upRatioPct, null);
+  assert.equal(gateEmptyStr.shortGateOpen, false);
+
+  // Must-Fix Fail-Closed：即使 envLevel=OK 且 shStructure=UPTREND，缺少市场广度时亦绝不放行分化短线门禁
+  const gateNullUpTrend = macroGate.evaluateRotationStrictGate({
+    upRatioPct: null,
+    shDdRisk: 'NORMAL',
+    envLevel: 'OK',
+    shStructure: 'UPTREND',
+  });
+  assert.equal(gateNullUpTrend.fiveState, 'STRUCTURAL_ROTATION');
+  assert.equal(gateNullUpTrend.breadthGe48, false);
+  assert.equal(gateNullUpTrend.shortGateOpen, false);
+
+  const gateTopDivRally = macroGate.evaluateRotationStrictGate({
+    upRatioPct: 70.0,
+    shDdRisk: 'NORMAL',
+    envLevel: 'OK',
+    topDivergence: true,
+  });
+  assert.equal(gateTopDivRally.fiveState, 'CLIMAX_TRANSITION');
+  assert.equal(gateTopDivRally.shortGateOpen, false);
+});

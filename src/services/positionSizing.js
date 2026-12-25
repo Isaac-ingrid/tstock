@@ -1,94 +1,24 @@
 /* ============================================================
-   建仓契约解析与 1R 以损定仓引擎 (positionSizing.js)
-   统一服务于：QuickTModal 建仓弹窗、BattleCardGrid 算手数、TailSection 尾盘建仓、ledger.js 对账基准
+   1R 以损定仓引擎 (positionSizing.js)
+   契约解析与三因子策略已拆分至 positionPlan.js / positionPolicy.js，本文件保持 100% 向后兼容再导出
    ============================================================ */
 
-import { calculateAShareFees, resolveStockCategory } from './utils.js';
+import { calculateAShareFees } from './utils.js';
 import { getCNClock, isAShareTradeDay } from './calendar.js';
 import { DEFAULT_POS_RULES } from './risk.js';
+import { resolveFiniteNum, resolveStockTradePlan, round2 } from './positionPlan.js';
+import {
+  deriveRotationGateFromSentiment,
+  evaluateIgnitionAuctionGate,
+  resolvePositionRMultiplier,
+} from './positionPolicy.js';
 
-function round2(n) {
-  return Math.round((Number(n) || 0) * 100) / 100;
-}
-
-function resolveFiniteNum(val, fallback) {
-  if (val === null || val === undefined || val === '') return fallback;
-  const n = Number(val);
-  return Number.isFinite(n) ? n : fallback;
-}
-
-/**
- * 统一解析任意股票身上的建仓契约（起爆潜伏 / 深跌抄底 / 尾盘隔夜 / 底仓做T）
- */
-export function resolveStockTradePlan(stock = {}, calcSnap = null, posRules = null) {
-  const rules = { ...DEFAULT_POS_RULES, ...(posRules || {}) };
-  const cat = resolveStockCategory(stock);
-  const ign = stock?.ignitionMeta || {};
-  const strat = String(stock?.planStrategy || ign?.strategy || '').trim();
-  const tag = String(stock?.strategyTag || '').trim();
-
-  const isTail = cat === 'tail' || Boolean(stock?.isTailActive);
-  const isDip = strat === 'bottom' || tag.includes('抄底');
-  const isIgnition =
-    !isTail &&
-    (strat === 'ignition' ||
-      isDip ||
-      tag.includes('起爆') ||
-      tag.includes('游龙') ||
-      cat === 'short');
-
-  const engine = isTail ? 'tail' : isIgnition ? 'ignition' : 'long';
-  const refPrice = round2(
-    +(ign?.refPrice || stock?.initialCost || stock?.cost || stock?.price || calcSnap?.inA || 0)
-  );
-  const rawStop =
-    +(stock?.stopPrice || 0) ||
-    +(stock?.manual?.stop || 0) ||
-    +(ign?.stopPrice || 0) ||
-    +(stock?.stop || 0) ||
-    +(calcSnap?.slA || 0);
-  const fallbackStopRatio = isTail ? 0.98 : isDip ? 0.94 : 0.955;
-  const stopPrice = round2(rawStop > 0 ? rawStop : refPrice > 0 ? refPrice * fallbackStopRatio : 0);
-
-  const rawTp1 = +(stock?.tp1 || 0) || +(ign?.targetPrice || 0) || +(calcSnap?.tp1 || 0);
-  const rawTp2 = +(stock?.tp2 || 0) || +(ign?.targetPrice2 || 0) || +(calcSnap?.tp2 || 0);
-  const tp1 = round2(rawTp1 > 0 ? rawTp1 : refPrice > 0 ? refPrice * (isTail ? 1.025 : 1.05) : 0);
-  const tp2 = round2(rawTp2 > 0 ? rawTp2 : refPrice > 0 ? refPrice * (isTail ? 1.045 : 1.1) : 0);
-
-  const defaultIgnDays = Math.max(2, Math.round(resolveFiniteNum(rules.ignitionMaxHoldDays, 5)));
-  const maxHoldDays = isTail ? 1 : Math.max(1, parseInt(ign?.maxDays, 10) || defaultIgnDays);
-
-  const sourceLabel = isTail
-    ? '尾盘隔夜契约'
-    : isDip
-    ? '深跌抄底契约'
-    : strat === 'ignition' || tag.includes('起爆') || tag.includes('游龙') || +(ign?.stopPrice || 0) > 0
-    ? '横盘起爆契约'
-    : cat === 'long'
-    ? '稳健底仓契约'
-    : '短线作战契约';
-
-  return {
-    engine,
-    category: cat,
-    sourceLabel,
-    verdict: ign?.stageLabel || ign?.dipLabel || tag || sourceLabel,
-    refPrice,
-    stopPrice,
-    tp1,
-    tp2,
-    maxHoldDays,
-    hasExplicitContract: Boolean(
-      isTail ||
-        isDip ||
-        strat === 'ignition' ||
-        tag.includes('起爆') ||
-        tag.includes('游龙') ||
-        +(stock?.stopPrice || 0) > 0 ||
-        +(ign?.stopPrice || 0) > 0
-    ),
-  };
-}
+export {
+  resolveStockTradePlan,
+  deriveRotationGateFromSentiment,
+  evaluateIgnitionAuctionGate,
+  resolvePositionRMultiplier,
+};
 
 function estimateAtr14Pct(stock) {
   const ks = Array.isArray(stock?._ks) ? stock._ks : [];
@@ -122,7 +52,7 @@ export function maxAffordableLotsByCash(entryPx, cashLimit) {
 }
 
 /**
- * 1R 以损定仓 + 单票上限 + 天时总仓(严格尊重 0% 红灯空仓) + 可用现金(含A股手续费) + 交易日 14:30 前尾盘弹药预留
+ * 1R 以损定仓 + 五态门禁/L0~L3可信度/起爆竞价系数折算 + 单票上限 + 天时总仓(严格尊重 0% 红灯空仓) + 可用现金(含A股手续费) + 交易日 14:30 前尾盘弹药预留
  */
 export function computeOneRSizing({
   stock = null,
@@ -137,22 +67,32 @@ export function computeOneRSizing({
   riskPctOverride = null,
   tailReservePct = null,
   isTailBuy = false,
+  sentiment = null,
+  wbLatest = null,
+  trustGates = null,
+  rMultiplier = null,
+  auctionOpenPct = null,
   now = null,
   nowMins = null,
 } = {}) {
   const rules = { ...DEFAULT_POS_RULES, ...(posRules || {}) };
   const assets = Math.max(1, Number(totalAssets) || 100000);
   const plan = resolveStockTradePlan(stock || {}, calcSnap, rules);
-  const ePx = Math.max(0.01, Number(entryPrice) || Number(stock?.price) || plan.refPrice || 1);
+  const rawEntry = resolveFiniteNum(entryPrice, 0);
+  const rawStockPx = resolveFiniteNum(stock?.price, 0);
+  const ePx = Math.max(0.01, rawEntry > 0 ? rawEntry : rawStockPx > 0 ? rawStockPx : plan.refPrice > 0 ? plan.refPrice : 1);
 
-  const explicitStopNum = resolveFiniteNum(stopPrice, 0);
-  const explicitStopInvalid = explicitStopNum > 0 && explicitStopNum >= ePx;
+  const hasExplicitStop = stopPrice !== null && stopPrice !== undefined && stopPrice !== '' && stopPrice !== 0;
+  const explicitStopNum = resolveFiniteNum(stopPrice, NaN);
+  const explicitStopInvalid =
+    hasExplicitStop && (!Number.isFinite(explicitStopNum) || explicitStopNum < 0 || explicitStopNum >= ePx);
+  const fallbackRatio = isTailBuy || plan.engine === 'tail' ? 0.98 : plan.strategyKey === 'steady' ? 0.93 : 0.955;
   const resolvedStop =
-    explicitStopNum > 0 && explicitStopNum < ePx
+    Number.isFinite(explicitStopNum) && explicitStopNum > 0 && explicitStopNum < ePx
       ? explicitStopNum
       : plan.stopPrice > 0 && plan.stopPrice < ePx
       ? plan.stopPrice
-      : round2(ePx * (isTailBuy || plan.engine === 'tail' ? 0.98 : 0.955));
+      : round2(ePx * fallbackRatio);
 
   const riskPct = Math.max(
     0.3,
@@ -182,14 +122,41 @@ export function computeOneRSizing({
 
   const singleCapShares = Math.floor(singleCapAmt / (ePx * 100)) * 100;
   const totalCapShares = Math.floor(totalCapAmt / (ePx * 100)) * 100;
-  const hasCashLimit = availableCash !== null && availableCash !== undefined && Number.isFinite(Number(availableCash));
+  const hasCashLimit =
+    availableCash !== null &&
+    availableCash !== undefined &&
+    availableCash !== '' &&
+    Number.isFinite(Number(availableCash));
   const cashNum = hasCashLimit ? Math.max(0, Number(availableCash)) : Infinity;
   const cashCapShares = hasCashLimit ? maxAffordableLotsByCash(ePx, cashNum) : Infinity;
 
+  const rPolicy = resolvePositionRMultiplier({
+    stock,
+    plan,
+    calcSnap,
+    sentiment,
+    wbLatest,
+    trustGates,
+    explicitRMultiplier: rMultiplier,
+    auctionOpenPct,
+    now,
+    nowMins,
+  });
+  const policyTargetShares =
+    rPolicy.effectiveR <= 0
+      ? 0
+      : Math.max(0, Math.floor((oneRAmount * rPolicy.effectiveR) / effRiskPerShare / 100) * 100);
+
+  const useExplicitBoost = rPolicy.hasContext && rPolicy.effectiveR > 1.0;
   const candidates = [
-    { key: '1r', label: `1R以损定仓(${riskPct}%)`, shares: oneRShares },
+    useExplicitBoost
+      ? { key: 'r_gate', label: `准入系数(${rPolicy.shortTag})`, shares: policyTargetShares }
+      : { key: '1r', label: `1R以损定仓(${riskPct}%)`, shares: oneRShares },
     { key: 'single', label: `单票上限(${singleMaxPct}%)`, shares: singleCapShares },
     { key: 'total', label: `天时总仓(${capPct}%)`, shares: totalCapShares },
+    ...(rPolicy.hasContext && rPolicy.effectiveR < 1.0
+      ? [{ key: 'r_gate', label: `准入系数(${rPolicy.shortTag})`, shares: policyTargetShares }]
+      : []),
     ...(hasCashLimit ? [{ key: 'cash', label: '可用现金上限', shares: cashCapShares }] : []),
   ];
   candidates.sort((a, b) => a.shares - b.shares);
@@ -200,11 +167,12 @@ export function computeOneRSizing({
     Math.min(singleCapShares, totalCapShares, hasCashLimit ? cashCapShares : Infinity)
   );
 
-  // 仅在交易日 14:30 前（或测试显式指定 nowMins 且未传入休市日期）提示尾盘隔夜预留弹药
   const ck = getCNClock(now || new Date());
-  const tradeDayActive = now ? isAShareTradeDay(ck.dateStr) : (nowMins !== null ? true : isAShareTradeDay(ck.dateStr));
-  const ckMins = nowMins !== null && Number.isFinite(Number(nowMins)) ? Number(nowMins) : ck.mins;
-  const isBeforeTailWindow = tradeDayActive && ckMins < 870; // < 14:30
+  const hasExplicitNowMins =
+    nowMins !== null && nowMins !== undefined && nowMins !== '' && Number.isFinite(Number(nowMins));
+  const tradeDayActive = now ? isAShareTradeDay(ck.dateStr) : hasExplicitNowMins ? true : isAShareTradeDay(ck.dateStr);
+  const ckMins = hasExplicitNowMins ? Number(nowMins) : ck.mins;
+  const isBeforeTailWindow = tradeDayActive && Number.isFinite(ckMins) && ckMins < 870; // < 14:30
   const effTailReservePct = Math.max(
     0,
     Math.min(40, resolveFiniteNum(tailReservePct, resolveFiniteNum(rules.tailReservePct, 15)))
@@ -226,11 +194,19 @@ export function computeOneRSizing({
     const tp1 = plan.tp1 > ePx ? plan.tp1 : round2(ePx * 1.05);
     const rrRatio = ePx > resolvedStop ? round2((tp1 - ePx) / (ePx - resolvedStop)) : 0;
     const qtyDipsIntoTailAmmo = tailAmmoGateActive && q > safePreTailShares;
-    return { actualRiskAmt, actualRiskR, rrRatio, tp1, qtyDipsIntoTailAmmo };
+    const exceedsEffectiveR =
+      rPolicy.hasContext &&
+      rPolicy.effectiveR < 1.0 &&
+      q > 0 &&
+      (rPolicy.effectiveR <= 0 ? true : actualRiskR > rPolicy.effectiveR + 0.15);
+    return { actualRiskAmt, actualRiskR, rrRatio, tp1, qtyDipsIntoTailAmmo, exceedsEffectiveR };
   };
 
   return {
     plan,
+    rPolicy,
+    effectiveR: rPolicy.effectiveR,
+    policyTargetShares: Math.min(policyTargetShares, maxAllowedShares),
     entryPrice: ePx,
     stopPrice: resolvedStop,
     explicitStopInvalid,

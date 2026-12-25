@@ -37,6 +37,7 @@ from backend.auth import (
 )
 from backend.coach import get_coach_config, test_coach_connection, generate_coach_review
 from backend.diagnosis import get_stock_diagnosis
+from backend.historical_replay import run_historical_replay
 from backend.ignition import (
     _fetch_stock_notice_risk,
     diagnose_ignition_stock,
@@ -50,10 +51,20 @@ from backend.internal_auth import (
     resolve_internal_cron_token,
 )
 from backend.limitup import get_limitup_pool, invalidate_limitup_cache
+from backend.market_breadth import (
+    FIVE_STATE_META,
+    FIVE_STATE_ORDER,
+    ensure_market_breadth_ledger,
+    load_saved_market_breadth,
+)
 from backend.market_data import build_tencent_fqkline_payload, fetch_em_klines, to_em_secid
 from backend.meme_radar import get_meme_radar_overview, diagnose_stock_meme
 from backend.storage import resolve_data_dir
-from backend.strategy_ledger import get_strategy_performance, snapshot_strategies
+from backend.strategy_ledger import (
+    get_strategy_performance,
+    invalidate_strategy_perf_cache,
+    snapshot_strategies,
+)
 from backend.strong_herd import mutate_herd_pool
 from backend.subprocess_utils import run_subprocess_capture
 from backend.trade_calendar import cn_now_str, cn_today, get_market_calendar_snapshot
@@ -690,13 +701,138 @@ async def stock_strategy_perf(
         raise HTTPException(status_code=500, detail=f"策略战绩统计失败: {exc}") from exc
 
 
+class PerfBacktestRunReq(BaseModel):
+    days: int = Field(default=680, ge=60, le=900)
+    universeSize: int = Field(default=180, ge=40, le=500)
+    initialCapital: float = Field(default=100000.0, ge=10000.0, le=50000000.0)
+    riskPerTradePct: float = Field(default=1.5, ge=0.3, le=5.0)
+    forceRefreshKlines: bool = False
+
+
+_perf_backtest_lock = asyncio.Lock()
+_perf_backtest_gen = 0
+
+
+async def _require_user_or_cron(request: Request, *, owner_only: bool = False) -> bool:
+    """统一鉴权助手：内部定时任务密钥直接放行，否则校验已登录用户或主理人账号。返回是否为内部定时调用。"""
+    has_cron_hdr = bool((request.headers.get("X-Internal-Cron-Token") or "").strip())
+    is_internal_cron = has_cron_hdr and await asyncio.to_thread(is_valid_internal_cron_request, request)
+    if is_internal_cron:
+        return True
+    if owner_only:
+        await _require_owner(request)
+    else:
+        await _require_user(request)
+    return False
+
+
+@app.post("/api/stock/perf_backtest_run")
+async def stock_perf_backtest_run(
+    request: Request,
+    payload: Optional[PerfBacktestRunReq] = None,
+) -> dict[str, object]:
+    """触发近 2.5~3 年跨周期五态环境回溯与 L2 影子标准账户仿真（需登录或内部定时密钥；覆写全局账本或强刷 K 线仅限主理人/内部定时任务）"""
+    global _perf_backtest_gen
+    req = payload or PerfBacktestRunReq()
+    is_full_global_run = bool(req.days >= 500 and req.universeSize >= 120)
+    need_owner = bool(req.forceRefreshKlines or is_full_global_run)
+    is_cron = await _require_user_or_cron(request, owner_only=need_owner)
+    # 仅主理人或内部定时任务且满足全周期样本门槛时才允许覆写全局 historical_replay_ledger.json
+    allow_persist = bool((is_cron or need_owner) and is_full_global_run)
+
+    if _perf_backtest_lock.locked():
+        return {
+            "ok": False,
+            "busy": True,
+            "detail": "跨周期历史回溯正在后台计算中，请稍候刷新查看结果…",
+        }
+    async with _perf_backtest_lock:
+        _perf_backtest_gen += 1
+        my_gen = _perf_backtest_gen
+        try:
+            http_client = getattr(request.app.state, "http", None)
+            res = await asyncio.wait_for(
+                run_historical_replay(
+                    http_client=http_client,
+                    days=req.days,
+                    universe_size=req.universeSize,
+                    initial_capital=req.initialCapital,
+                    risk_per_trade_pct=req.riskPerTradePct,
+                    force_refresh_klines=req.forceRefreshKlines,
+                    persist=allow_persist,
+                ),
+                timeout=300.0,
+            )
+            if my_gen == _perf_backtest_gen:
+                invalidate_strategy_perf_cache()
+            # 剥离 4000+ 全量明细 records，前端会立即重新拉取 strategy_perf 聚合视图
+            return {k: v for k, v in res.items() if k != "records"}
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(status_code=504, detail="跨周期历史回溯超时，请缩小窗口或稍后重试") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"跨周期历史回溯执行失败: {exc}") from exc
+
+
+@app.get("/api/stock/market_breadth")
+async def stock_market_breadth(
+    request: Request,
+    days: int = Query(default=680, ge=30, le=900),
+    refresh: bool = Query(default=False),
+) -> dict[str, object]:
+    """获取跨周期全市场五态宽度与环境标定账本（refresh=true 或冷启动重建均需登录/内部定时密钥）"""
+    if refresh:
+        await _require_user_or_cron(request)
+    try:
+        if not refresh:
+            saved = await asyncio.to_thread(load_saved_market_breadth)
+            if saved and saved.get("ok"):
+                base_out = {k: v for k, v in saved.items() if k != "byDate"}
+                if isinstance(base_out.get("days"), list) and len(base_out["days"]) > days:
+                    sliced = base_out["days"][-days:]
+                    base_out["days"] = sliced
+                    base_out["totalDays"] = len(sliced)
+                    base_out["startDate"] = sliced[0]["date"] if sliced else base_out.get("startDate", "")
+                    base_out["endDate"] = sliced[-1]["date"] if sliced else base_out.get("endDate", "")
+                    s_counts: dict[str, int] = {k: 0 for k in FIVE_STATE_ORDER}
+                    for d_item in sliced:
+                        st_k = str(d_item.get("marketState") or "STRUCTURAL_ROTATION")
+                        s_counts[st_k] = s_counts.get(st_k, 0) + 1
+                    base_out["stateCounts"] = s_counts
+                    tot_s = max(1, len(sliced))
+                    base_out["stateDistribution"] = [
+                        {
+                            **FIVE_STATE_META[k],
+                            "days": s_counts.get(k, 0),
+                            "sharePct": round((s_counts.get(k, 0) / tot_s) * 100.0, 1),
+                        }
+                        for k in FIVE_STATE_ORDER
+                    ]
+                return base_out
+            # 冷启动缓存缺失/损坏时严禁匿名触发 184 路外部抓取与落盘 DoS
+            await _require_user_or_cron(request)
+        http_client = getattr(request.app.state, "http", None)
+        built = await asyncio.wait_for(
+            ensure_market_breadth_ledger(
+                http_client=http_client,
+                days=days,
+                force_refresh=refresh,
+                persist=bool(days >= 500),
+            ),
+            timeout=180.0,
+        )
+        return {k: v for k, v in built.items() if k != "byDate"}
+    except HTTPException:
+        raise
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="全市场五态宽度重建超时，请稍后重试") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"全市场五态宽度查询失败: {exc}") from exc
+
+
 @app.post("/api/stock/strategy_snapshot")
 async def stock_strategy_snapshot(request: Request) -> dict[str, object]:
     """触发一次全策略建档快照并更新 data/strategy_ledger.json（仅允许携带内部密钥头的定时任务或已登录用户）"""
-    has_cron_hdr = bool((request.headers.get("X-Internal-Cron-Token") or "").strip())
-    is_internal_cron = has_cron_hdr and await asyncio.to_thread(is_valid_internal_cron_request, request)
-    if not is_internal_cron:
-        await _require_user(request)
+    await _require_user_or_cron(request)
     try:
         http_client = getattr(request.app.state, "http", None)
         return await snapshot_strategies(http_client=http_client)

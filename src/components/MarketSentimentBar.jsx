@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { fetchLimitUpPool } from '../services/api.js';
 import { isAShareLiveWatchNow } from '../services/calendar.js';
+import { deriveRotationGateFromSentiment } from '../services/positionSizing.js';
 
 /**
  * 全市场超短情绪温度计 & 炸板率风控总阀（Phase 3 紧凑 Bento 指标卡版）
@@ -86,14 +87,38 @@ export default function MarketSentimentBar({
     limitDownCount = 0,
     upCount = 0,
     downCount = 0,
-    upRatio = 0,
+    upRatio = null,
     maxLadder = 0,
     yesterdayPremiumMean,
     yesterdayPremiumMedian,
     promotionRate,
     promotionSample,
     macroTiming = null,
+    rotationGate = null,
   } = sentiment;
+
+  // 复用 positionPolicy.js 单一真源，杜绝 upRatio 默认 0 误报 BROAD_SELLOFF 与多处五态规则漂移
+  const effRotationGate = (() => {
+    if (rotationGate && typeof rotationGate === 'object') return rotationGate;
+    if (!macroTiming) return null;
+    const { rotGate } = deriveRotationGateFromSentiment(sentiment, null);
+    if (!rotGate) return null;
+    const shortOpen = Boolean(rotGate.shortGateOpen);
+    return {
+      ...rotGate,
+      shortGateLabel:
+        rotGate.shortGateLabel ||
+        (shortOpen
+          ? rotGate.fiveState === 'BROAD_RALLY'
+            ? '✅ 短线顺风放行'
+            : '✅ 分化短线门禁放行'
+          : rotGate.fiveState === 'STRUCTURAL_ROTATION'
+          ? '🟠 分化短线收紧'
+          : '🛑 短线接力暂停'),
+      ignitionRuleHint:
+        rotGate.ignitionRuleHint || '起爆严选：主线或 RS5d≥+1.5% + 评分≥80 + (震仓点火或 RS5d≥+0.8%)',
+    };
+  })();
 
   const isDanger = riskValve === 'RED' || macroTiming?.posture === 'HOLD_FIRE';
   const isWarn = riskValve === 'YELLOW';
@@ -113,7 +138,7 @@ export default function MarketSentimentBar({
           <div className="msb-metrics num-mono">
             <span title="上涨家数 : 下跌家数">
               涨跌 <b className="c-up">{upCount}</b>:<b className="c-down">{downCount}</b>
-              <small>({Number(upRatio || 0).toFixed(0)}%)</small>
+              <small>({upRatio !== null && upRatio !== undefined && Number.isFinite(Number(upRatio)) ? `${Number(upRatio).toFixed(0)}%` : '—'})</small>
             </span>
             <span className="msb-dot" aria-hidden="true" />
             <span title={`涨停 ${limitUpCount} 家 / 炸板 ${brokenBoardCount} 家`}>
@@ -176,6 +201,25 @@ export default function MarketSentimentBar({
                 )}
               </>
             )}
+            {effRotationGate && (
+              <>
+                <span className="msb-dot" aria-hidden="true" />
+                <span
+                  title={`${effRotationGate.fiveStateLabel} ｜ ${effRotationGate.shortGateReason} ｜ ${effRotationGate.ignitionRuleHint || ''}`}
+                  style={{
+                    fontSize: '11px',
+                    padding: '1px 6px',
+                    borderRadius: '4px',
+                    fontWeight: 700,
+                    background: effRotationGate.shortGateOpen ? 'var(--safe-bg)' : 'var(--warn-bg)',
+                    color: effRotationGate.shortGateOpen ? 'var(--safe-d)' : 'var(--warn-d)',
+                    border: `1px solid ${effRotationGate.shortGateOpen ? 'var(--safe-b)' : 'var(--warn-b)'}`,
+                  }}
+                >
+                  {effRotationGate.shortGateLabel}
+                </span>
+              </>
+            )}
             {coverage && coverage.verdict !== 'complete' && (
               <>
                 <span className="msb-dot" aria-hidden="true" />
@@ -206,6 +250,7 @@ export default function MarketSentimentBar({
               onClick={() => loadSentiment(false)}
               disabled={loading}
               title="刷新全市场情绪与炸板率"
+              aria-label="刷新全市场情绪与炸板率"
             >
               {loading ? '…' : '↻'}
             </button>
@@ -258,6 +303,18 @@ export default function MarketSentimentBar({
                   <span>{macroTiming.oneilRegime.summary}</span>
                   <span style={{ color: 'var(--mute)', marginLeft: '6px' }}>（技术启发式预警，非校准胜率概率）</span>
                 </div>
+              )}
+            </div>
+          )}
+          {effRotationGate && (
+            <div className="msb-cmd-line" style={{ marginTop: '4px', fontSize: '11.5px', color: 'var(--text)' }}>
+              <b>🔬 五态分化严选门禁（{effRotationGate.fiveStateLabel}）：</b>
+              <span style={{ color: effRotationGate.shortGateOpen ? 'var(--safe-d)' : 'var(--warn-d)', fontWeight: 700 }}>
+                {effRotationGate.shortGateLabel}
+              </span>
+              <span> — {effRotationGate.shortGateReason}。</span>
+              {effRotationGate.ignitionRuleHint && (
+                <span style={{ color: 'var(--sub)', marginLeft: '6px' }}>｜ {effRotationGate.ignitionRuleHint}</span>
               )}
             </div>
           )}

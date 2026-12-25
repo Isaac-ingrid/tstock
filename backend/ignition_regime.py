@@ -99,10 +99,17 @@ def resolve_market_regime(macro_timing: Dict[str, Any], risk_valve: str) -> Dict
         label = "🔥 大盘顺势·常态起爆模式"
         advice = "上证上升结构与情绪共振：可围绕前排主线震仓/粘合标的回踩均线积极布局"
 
+    rotation_rule_hint = (
+        "680日回溯验证严选：聚焦热点主线或 RS5d≥+1.5%、起爆分≥80 且处于震仓点火或 RS5d≥+0.8% 的抗跌前排，规避5日时间止损磨损"
+        if mode != "BULL_NORMAL"
+        else "680日回溯顺风窗口：主线前排震仓与均线粘合标的均可按 1R 标准契约回踩布局"
+    )
+
     return {
         "mode": mode,
         "label": label,
         "advice": advice,
+        "rotationRuleHint": rotation_rule_hint,
         "indexStructure": macro_struct,
         "indexStructureLabel": macro_struct_lbl,
         "riskValve": risk_valve,
@@ -256,6 +263,35 @@ def apply_regime_hysteresis_filter(
         else:
             item["entryMode"] = "RIGHT_CONFIRMED" if rt_conf else "NORMAL_AMBUSH"
             item["entryModeLabel"] = "✅ 右侧点火" if rt_conf else "🎯 缩量潜伏窗口"
+
+        # 挂载 680 日回溯验证的「结构分化期/拐点期真主线强RS严选准入」标记（不破坏既有基准池滞回留存）
+        is_main_th = bool(item.get("isMainTheme"))
+        ig_sc = float(item.get("ignitionScore") or 0.0)
+        is_shk_ready = str(item.get("stage") or "") == "SHAKEOUT_READY" or bool(item.get("isIntradayIgniting"))
+        is_climax_or_def = bool(
+            str(item.get("marketState") or "") in ("CLIMAX_TRANSITION", "WASHOUT_BOUNCE")
+            or regime_mode == "BEAR_STRICT"
+        )
+        if is_climax_or_def:
+            rot_qualified = bool(
+                (is_main_th and rs_5d >= 1.2 and ig_sc >= 82.0)
+                or (is_shk_ready and rs_5d >= 1.5 and ig_sc >= 82.0)
+            )
+        else:
+            rot_qualified = bool((is_main_th or rs_5d >= 1.5) and ig_sc >= 80.0 and (is_shk_ready or rs_5d >= 0.8))
+        item["rotationStrictQualified"] = rot_qualified
+        if rot_qualified:
+            item["rotationGateTag"] = "🎯 分化严选达标"
+            item["rotationGateReason"] = (
+                f"命中 680 日验证分化期正期望准入：{'主线共振' if is_main_th else f'强抗跌 RS5d {rs_5d:+.1f}%'} + "
+                f"评分 {ig_sc:.0f}≥80 + {'震仓点火' if is_shk_ready else '跑赢大盘拒绝跟跌'}"
+            )
+        else:
+            item["rotationGateTag"] = "⚠️ 分化慎入·防时间止损" if regime_mode != "BULL_NORMAL" else "顺势观察"
+            item["rotationGateReason"] = (
+                f"未达分化期严选门槛（需主线或RS5d≥+1.5% [当前{rs_5d:+.1f}%]、评分≥80 [当前{ig_sc:.0f}] 且RS5d≥+0.8%/震仓），"
+                "震荡分化市易陷入5日时间止损磨损，建议等放量点火右侧确认"
+            )
 
         item["retainedByHysteresis"] = used_hyst
         filtered_qual.append(item)

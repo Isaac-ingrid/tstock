@@ -4,7 +4,7 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { f2, pct, money, toastOk, toastWarn, toastErr } from '../services/utils.js';
 import { getUpcomingHolidayReminder, syncRemoteTradeCalendar, getCNClock, isAShareTradeDay } from '../services/calendar.js';
 import { evaluatePreTradeHolidayGuard, loadPosRules } from '../services/risk.js';
-import { computeOneRSizing } from '../services/tradingSystem.js';
+import { computeOneRSizing, resolvePositionRMultiplier } from '../services/tradingSystem.js';
 import { getTailBuyCandidates } from '../services/tail.js';
 import {
   runTailScan,
@@ -24,6 +24,8 @@ export default function TailSection({
   posRules = null,
   actives = [],
   wbLatest,
+  sentiment = null,
+  trustGates = null,
   tiltState = null,
   onUpdateTotalAssets = null,
   onUpdateCash = null,
@@ -78,6 +80,17 @@ export default function TailSection({
         ? { ...(wbLatest || {}), tail: liveTailOverride.tail, tailMeta: liveTailOverride.tailMeta }
         : wbLatest,
     [wbLatest, liveTailOverride]
+  );
+
+  const tailGatePolicy = useMemo(
+    () =>
+      resolvePositionRMultiplier({
+        stock: { isTailActive: true, planStrategy: 'tail', strategyTag: '尾盘' },
+        sentiment,
+        wbLatest: effectiveWb,
+        trustGates,
+      }),
+    [sentiment, effectiveWb, trustGates]
   );
 
   const allCandidates = useMemo(
@@ -228,13 +241,46 @@ export default function TailSection({
     setInputQtys((prev) => ({ ...prev, [code]: val }));
   };
 
-  const handleBuy = (cand, fallbackQty = null) => {
+  const handleBuy = (cand, fallbackQty = null, sizingSnap = null) => {
     if (isTiltLocked) {
       toastWarn('🔒 单日防上头熔断保护中：今日已锁定尾盘新开仓，防止亏损日尾盘博弈加码');
       return;
     }
     const px = parseFloat(inputPrices[cand.code]) || cand.price;
-    const qty = parseInt(inputQtys[cand.code], 10) || fallbackQty || cand.recShares;
+    const rawQty = inputQtys[cand.code];
+    const qty =
+      rawQty !== undefined && rawQty !== ''
+        ? parseInt(rawQty, 10) || 0
+        : fallbackQty !== null
+        ? fallbackQty
+        : cand.recShares;
+    if (!(px > 0) || !(qty >= 100) || qty % 100 !== 0) {
+      toastWarn(
+        sizingSnap?.rPolicy?.hasContext && sizingSnap.effectiveR <= 0
+          ? '🛑 当前处于 0R 暂停开仓期（默认股数已置 0）；若确需补录真实成交，请先输入 100 股整数倍股数'
+          : '请输入有效的尾盘买入价格与 100 股整数倍股数'
+      );
+      return;
+    }
+    const extraOverrideTags = [];
+    const confirmBlocks = [];
+    if (sizingSnap?.rPolicy?.hasContext) {
+      if (sizingSnap.effectiveR <= 0) {
+        confirmBlocks.push(
+          `🛑【五态门禁/可信度 0R 暂停提示】${sizingSnap.rPolicy.reason || '当前市场阶段与策略准入建议暂停尾盘新开仓'}（强行建仓将记入逆势越权）`
+        );
+        extraOverrideTags.push('against_trend');
+      } else {
+        const qEval = sizingSnap.evalForQty(qty);
+        if (qEval?.exceedsEffectiveR) {
+          const capLot = Math.min(cand.recShares || Infinity, sizingSnap.recommendedShares || 0);
+          confirmBlocks.push(
+            `⚖️【准入系数超限提示】当前上限 ${sizingSnap.effectiveR}R（建议 ≤${capLot} 股），本次输入 ${qty} 股风险达 ${qEval.actualRiskR}R`
+          );
+          extraOverrideTags.push('overcap');
+        }
+      }
+    }
     const preGuard = evaluatePreTradeHolidayGuard({
       currentMkt: effectiveCurrentMkt,
       buyAmt: Math.max(0, (px || 0) * (qty || 0)),
@@ -246,11 +292,16 @@ export default function TailSection({
       stockName: cand.name || cand.code,
     });
     if (preGuard.willExceedCap) {
-      if (!window.confirm(preGuard.confirmPromptText)) {
-        return;
-      }
+      confirmBlocks.push(`🟨【节前控仓提示】${preGuard.confirmPromptText}`);
+      extraOverrideTags.push('pre_holiday_overcap');
     }
-    onExecTailBuy(cand, px, qty);
+    if (confirmBlocks.length > 0 && typeof window !== 'undefined' && typeof window.confirm === 'function') {
+      const okAll = window.confirm(
+        `${confirmBlocks.join('\n\n')}\n\n是否仍按 ${qty} 股执行 ${cand.name || cand.code} 尾盘建仓？`
+      );
+      if (!okAll) return;
+    }
+    onExecTailBuy(cand, px, qty, Array.from(new Set(extraOverrideTags)));
   };
 
   const handleManualScan = async () => {
@@ -502,6 +553,59 @@ export default function TailSection({
         </span>
       </div>
 
+      {tailGatePolicy.hasContext && (
+        <div
+          style={{
+            marginBottom: '12px',
+            padding: '7px 12px',
+            borderRadius: '8px',
+            fontSize: '12px',
+            lineHeight: 1.5,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '6px',
+            background:
+              tailGatePolicy.effectiveR <= 0
+                ? 'var(--risk-bg)'
+                : tailGatePolicy.effectiveR < 1.0
+                ? 'var(--warn-bg)'
+                : 'var(--safe-bg)',
+            border: `1px solid ${
+              tailGatePolicy.effectiveR <= 0
+                ? 'var(--risk-b)'
+                : tailGatePolicy.effectiveR < 1.0
+                ? 'var(--warn-b)'
+                : 'var(--safe-b)'
+            }`,
+            color:
+              tailGatePolicy.effectiveR <= 0
+                ? 'var(--risk-d)'
+                : tailGatePolicy.effectiveR < 1.0
+                ? 'var(--warn-d)'
+                : 'var(--safe-d)',
+          }}
+        >
+          <div>
+            <b>🔬 尾盘双因子仓位准入：{tailGatePolicy.badge}</b>
+            {tailGatePolicy.fiveStateLabel ? ` · ${tailGatePolicy.fiveStateLabel}` : ''}
+            {tailGatePolicy.trustBadge ? ` · ${tailGatePolicy.trustBadge}` : ''}
+            {tailGatePolicy.reason ? ` — ${tailGatePolicy.reason}` : ''}
+          </div>
+          {onTabChange && (
+            <button
+              type="button"
+              className="mini"
+              style={{ marginLeft: 0, fontSize: '11px', padding: '2px 8px' }}
+              onClick={() => onTabChange('/perf')}
+            >
+              查看战绩准入 →
+            </button>
+          )}
+        </div>
+      )}
+
       {/* 1. 正在持仓中的隔夜标的 */}
       {actives && actives.length > 0 && (
         <div style={{ marginBottom: '16px' }}>
@@ -676,9 +780,7 @@ export default function TailSection({
         ) : (
           candidates.map((cand) => {
             const defaultPrice = inputPrices[cand.code] !== undefined ? inputPrices[cand.code] : cand.price;
-            const defaultQty = inputQtys[cand.code] !== undefined ? inputQtys[cand.code] : cand.recShares;
             const curBuyPx = parseFloat(defaultPrice) || cand.price || 0;
-            const curBuyQty = parseInt(defaultQty, 10) || 0;
             const candCode6 = String(cand.code || '').padStart(6, '0');
             const heldShares = heldSharesByCode.get(candCode6) || 0;
             const tailOneR = computeOneRSizing({
@@ -691,8 +793,22 @@ export default function TailSection({
               allowedCapPct,
               posRules: effPosRules,
               isTailBuy: true,
+              sentiment,
+              wbLatest: effectiveWb,
+              trustGates,
             });
             const oneRLot = Math.min(cand.recShares || Infinity, tailOneR.recommendedShares || 0);
+            const autoRecQty =
+              (tailOneR.rPolicy?.hasContext && tailOneR.effectiveR <= 0) ||
+              Number(allowedCapPct) <= 0 ||
+              tailOneR.maxAllowedShares < 100
+                ? 0
+                : oneRLot >= 100
+                ? oneRLot
+                : 0;
+            const defaultQty = inputQtys[cand.code] !== undefined ? inputQtys[cand.code] : autoRecQty;
+            const curBuyQty = Math.max(0, parseInt(defaultQty, 10) || 0);
+            const tailQtyRisk = tailOneR.evalForQty(curBuyQty);
             const candHolidayGuard = evaluatePreTradeHolidayGuard({
               currentMkt: effectiveCurrentMkt,
               buyAmt: Math.max(0, curBuyPx * curBuyQty),
@@ -780,6 +896,39 @@ export default function TailSection({
                       纪律止损: <b style={{ color: 'var(--down)' }}>¥{f2(cand.stop)} (-1.5%)</b>
                     </span>
                   </div>
+                  <div
+                    style={{
+                      marginTop: '6px',
+                      paddingTop: '5px',
+                      borderTop: '1px dashed var(--line)',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: '6px',
+                      fontSize: '11.5px',
+                      fontFamily: 'var(--font-mono)',
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    <span>
+                      <b>{tailOneR.rPolicy?.hasContext ? tailOneR.rPolicy.badge : '🛡️ 1R以损定仓'}</b>
+                      <span style={{ color: 'var(--sub)', marginLeft: '5px' }}>
+                        (1R=¥{money(tailOneR.oneRAmount)} · {tailOneR.limitingLabel}) → 建议 <b>{oneRLot}股</b>
+                      </span>
+                    </span>
+                    <span
+                      style={{
+                        color:
+                          tailQtyRisk.actualRiskR > 1.15 || tailQtyRisk.exceedsEffectiveR
+                            ? 'var(--risk-d)'
+                            : 'var(--sub)',
+                        fontWeight: tailQtyRisk.exceedsEffectiveR ? 700 : 500,
+                      }}
+                    >
+                      当前股数止损风险 ¥{money(tailQtyRisk.actualRiskAmt)} ({tailQtyRisk.actualRiskR}R)
+                    </span>
+                  </div>
                 </div>
 
                 <div className="tcc-reasons">
@@ -838,14 +987,27 @@ export default function TailSection({
                       />
                     </div>
                     <div className="tcc-pills">
+                      {tailOneR.rPolicy?.hasContext && tailOneR.effectiveR <= 0 && (
+                        <button
+                          type="button"
+                          className="tcc-pill"
+                          style={{ background: 'var(--risk-bg)', color: 'var(--risk-d)', borderColor: 'var(--risk-b)', fontWeight: 700 }}
+                          title={tailOneR.rPolicy.reason || '当前市场门禁与可信度建议 0R 暂停尾盘开仓'}
+                          onClick={() => handleQtyChange(cand.code, 0)}
+                        >
+                          🛑 0R观望(0)
+                        </button>
+                      )}
                       {oneRLot >= 100 && (
                         <button
                           type="button"
                           className="tcc-pill"
-                          title={`按 1R 以损定仓(止损 ¥${f2(cand.stop)})与 10% 尾盘单票上限取严`}
+                          title={`按以损定仓(止损 ¥${f2(cand.stop)} · ${tailOneR.limitingLabel})与 10% 尾盘单票上限取严`}
                           onClick={() => handleQtyChange(cand.code, oneRLot)}
                         >
-                          1R定仓({oneRLot})
+                          {tailOneR.rPolicy?.hasContext && tailOneR.effectiveR < 1.0
+                            ? `${tailOneR.effectiveR}R准入(${oneRLot})`
+                            : `1R定仓(${oneRLot})`}
                         </button>
                       )}
                       <button
@@ -874,7 +1036,7 @@ export default function TailSection({
                   <button
                     type="button"
                     className="btn-tb-buy"
-                    onClick={() => handleBuy(cand, cand.recShares)}
+                    onClick={() => handleBuy(cand, autoRecQty, tailOneR)}
                     style={
                       isTiltLocked
                         ? {
@@ -883,17 +1045,19 @@ export default function TailSection({
                             border: '1px solid var(--up-b)',
                             cursor: 'not-allowed',
                           }
-                        : candHolidayGuard.willExceedCap
+                        : candHolidayGuard.willExceedCap || (tailOneR.rPolicy?.hasContext && tailOneR.effectiveR <= 0)
                         ? {
-                            background: 'linear-gradient(135deg, #d97706 0%, #b45309 100%)',
-                            color: '#fff',
-                            border: '1px solid #b45309',
+                            background: 'var(--warn-bg)',
+                            color: 'var(--warn-d)',
+                            border: '1px solid var(--warn-b)',
                           }
                         : undefined
                     }
                   >
                     {isTiltLocked
                       ? '🔒 熔断期禁开尾盘仓'
+                      : tailOneR.rPolicy?.hasContext && tailOneR.effectiveR <= 0
+                      ? '🛑 0R暂停期 · 强买需确认'
                       : candHolidayGuard.willExceedCap
                       ? '🟨 节前超上限 · 二次确认建仓'
                       : '🚀 一键执行尾盘潜伏建仓'}
@@ -923,9 +1087,7 @@ export default function TailSection({
             {extraCandidates.map((cand) => {
               const isOpen = expandedExtraCode === cand.code;
               const defaultPrice = inputPrices[cand.code] !== undefined ? inputPrices[cand.code] : cand.price;
-              const defaultQty = inputQtys[cand.code] !== undefined ? inputQtys[cand.code] : cand.halfShares;
               const curBuyPx = parseFloat(defaultPrice) || cand.price || 0;
-              const curBuyQty = parseInt(defaultQty, 10) || 0;
               const extraOneR = isOpen
                 ? computeOneRSizing({
                     stock: {
@@ -943,11 +1105,27 @@ export default function TailSection({
                     allowedCapPct,
                     posRules: effPosRules,
                     isTailBuy: true,
+                    sentiment,
+                    wbLatest: effectiveWb,
+                    trustGates,
                   })
                 : null;
               const extraOneRLot = extraOneR
-                ? Math.min(cand.recShares || Infinity, extraOneR.recommendedShares || 0)
+                ? Math.min(cand.halfShares || cand.recShares || Infinity, extraOneR.recommendedShares || 0)
                 : 0;
+              const extraAutoQty =
+                extraOneR &&
+                ((extraOneR.rPolicy?.hasContext && extraOneR.effectiveR <= 0) ||
+                  Number(allowedCapPct) <= 0 ||
+                  extraOneR.maxAllowedShares < 100)
+                  ? 0
+                  : extraOneR
+                  ? extraOneRLot >= 100
+                    ? extraOneRLot
+                    : 0
+                  : cand.halfShares;
+              const defaultQty = inputQtys[cand.code] !== undefined ? inputQtys[cand.code] : extraAutoQty;
+              const curBuyQty = Math.max(0, parseInt(defaultQty, 10) || 0);
               const extraHolidayGuard = isOpen
                 ? evaluatePreTradeHolidayGuard({
                     currentMkt: effectiveCurrentMkt,
@@ -1018,6 +1196,41 @@ export default function TailSection({
 
                   {isOpen && (
                     <div className="ter-buy-drawer">
+                      {extraOneR?.rPolicy?.hasContext && (
+                        <div
+                          style={{
+                            marginBottom: '8px',
+                            padding: '5px 9px',
+                            borderRadius: '6px',
+                            fontSize: '11.5px',
+                            background:
+                              extraOneR.effectiveR <= 0
+                                ? 'var(--risk-bg)'
+                                : extraOneR.effectiveR < 1.0
+                                ? 'var(--warn-bg)'
+                                : 'var(--safe-bg)',
+                            border: `1px solid ${
+                              extraOneR.effectiveR <= 0
+                                ? 'var(--risk-b)'
+                                : extraOneR.effectiveR < 1.0
+                                ? 'var(--warn-b)'
+                                : 'var(--safe-b)'
+                            }`,
+                            color:
+                              extraOneR.effectiveR <= 0
+                                ? 'var(--risk-d)'
+                                : extraOneR.effectiveR < 1.0
+                                ? 'var(--warn-d)'
+                                : 'var(--safe-d)',
+                          }}
+                        >
+                          <b>{extraOneR.rPolicy.badge}</b>
+                          {extraOneR.rPolicy.fiveStateLabel ? ` · ${extraOneR.rPolicy.fiveStateLabel}` : ''}
+                          {extraOneR.rPolicy.trustBadge ? ` · ${extraOneR.rPolicy.trustBadge}` : ''}
+                          {` → 建议 ${extraOneRLot} 股`}
+                          {extraOneR.rPolicy.reason ? `（${extraOneR.rPolicy.reason}）` : ''}
+                        </div>
+                      )}
                       {!isTiltLocked && extraHolidayGuard?.willExceedCap && (
                         <div className="bcc-holiday-warn" style={{ marginBottom: '8px' }}>
                           <div>
@@ -1061,15 +1274,28 @@ export default function TailSection({
                           />
                         </div>
                         <div className="tcc-pills">
+                          {extraOneR?.rPolicy?.hasContext && extraOneR.effectiveR <= 0 && (
+                            <button
+                              type="button"
+                              className="tcc-pill"
+                              style={{ background: 'var(--risk-bg)', color: 'var(--risk-d)', borderColor: 'var(--risk-b)', fontWeight: 700 }}
+                              title={extraOneR.rPolicy.reason || '当前市场门禁与可信度建议 0R 暂停尾盘开仓'}
+                              onClick={() => handleQtyChange(cand.code, 0)}
+                            >
+                              🛑 0R观望(0)
+                            </button>
+                          )}
                           {extraOneRLot >= 100 && (
                             <button
                               type="button"
                               className="tcc-pill"
                               style={{ borderColor: 'var(--info-b)', color: 'var(--info-d)', background: 'var(--info-bg)', fontWeight: 700 }}
-                              title={`按 1R (${extraOneR?.riskPct}% = ¥${money(extraOneR?.oneRAmount || 0)}) 以损定仓并受尾盘单票上限约束`}
+                              title={`按以损定仓(${extraOneR?.limitingLabel || '1R'})并受尾盘 10% 单票上限约束`}
                               onClick={() => handleQtyChange(cand.code, extraOneRLot)}
                             >
-                              1R定仓({extraOneRLot})
+                              {extraOneR?.rPolicy?.hasContext && extraOneR.effectiveR < 1.0
+                                ? `${extraOneR.effectiveR}R准入(${extraOneRLot})`
+                                : `1R定仓(${extraOneRLot})`}
                             </button>
                           )}
                           <button
@@ -1097,7 +1323,7 @@ export default function TailSection({
                         <button
                           type="button"
                           className="btn-tb-buy"
-                          onClick={() => handleBuy(cand, cand.halfShares)}
+                          onClick={() => handleBuy(cand, extraAutoQty, extraOneR)}
                           style={{
                             padding: '5px 14px',
                             minHeight: '30px',
@@ -1109,17 +1335,19 @@ export default function TailSection({
                                   border: '1px solid var(--up-b)',
                                   cursor: 'not-allowed',
                                 }
-                              : extraHolidayGuard?.willExceedCap
+                              : extraHolidayGuard?.willExceedCap || (extraOneR?.rPolicy?.hasContext && extraOneR.effectiveR <= 0)
                               ? {
-                                  background: 'linear-gradient(135deg, #d97706 0%, #b45309 100%)',
-                                  color: '#fff',
-                                  border: '1px solid #b45309',
+                                  background: 'var(--warn-bg)',
+                                  color: 'var(--warn-d)',
+                                  border: '1px solid var(--warn-b)',
                                 }
                               : {}),
                           }}
                         >
                           {isTiltLocked
                             ? '🔒 熔断禁买'
+                            : extraOneR?.rPolicy?.hasContext && extraOneR.effectiveR <= 0
+                            ? `🛑 0R强买确认 ${cand.name}`
                             : extraHolidayGuard?.willExceedCap
                             ? `🟨 二次确认买 ${cand.name}`
                             : `🚀 确认买入 ${cand.name}`}

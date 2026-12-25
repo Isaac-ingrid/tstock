@@ -13,6 +13,8 @@ export default function TailPage({
   posRules = null,
   actives,
   wbLatest,
+  sentiment = null,
+  trustGates = null,
   tiltState = null,
   onUpdateTotalAssets,
   onUpdateCash,
@@ -35,6 +37,8 @@ export default function TailPage({
         posRules={posRules}
         actives={actives}
         wbLatest={wbLatest}
+        sentiment={sentiment}
+        trustGates={trustGates}
         tiltState={tiltState}
         onUpdateTotalAssets={onUpdateTotalAssets}
         onUpdateCash={onUpdateCash}

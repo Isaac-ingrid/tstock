@@ -101,8 +101,13 @@ const env = envRaw
           ? '上升通道：逢缩量回调顺势加仓，沿 MA5/MA10 拉长格局扩大战果，不轻易下车'
           : '下跌/弱势通道：严禁浮亏补仓摊平！建仓次日收绿果断割肉换票；连红 3 天主动减仓，出现首阴收盘清仓'
       ),
-      canNewLongT: envRaw.level !== 'BAD',       // BAD 时禁止新开正T
+      canNewLongT:
+        envRaw.level !== 'BAD' &&
+        (envRaw.rotationGate ? envRaw.rotationGate.shortGateOpen !== false : true),
       posFactor: envRaw.level === 'OK' ? 1 : envRaw.level === 'WARN' ? 0.5 : 0,
+      regimeMode: envRaw.regimeMode || null,
+      distributionDays: envRaw.distributionDays || null,
+      rotationGate: envRaw.rotationGate || null,
       indices: (envRaw.dual || []).filter((x) => x.ok).map((x) => ({
         name: x.key, role: x.role, close: x.close, ma20: x.ma20, ma60: x.ma60, vsMa20: x.vsMa20,
       })),
@@ -114,6 +119,9 @@ const env = envRaw
       channelGuide: '环境未知按弱势防守：严禁浮亏补仓，次日收绿止损',
       canNewLongT: false,
       posFactor: 0,
+      regimeMode: null,
+      distributionDays: null,
+      rotationGate: null,
       indices: [],
     };
 
@@ -151,6 +159,14 @@ const shortList = (plan?.rows || []).map((r) => {
     sector: r.sector || '',
     sectorTier: r.sectorTier || '',
     sectorLabel: r.sectorLabel || '',
+    isMainTheme: Boolean(r.isMainTheme),
+    rs5d: r.rs5d ?? null,
+    rs1d: r.rs1d ?? null,
+    isResilient: Boolean(r.isResilient),
+    rightSideConfirm: Boolean(r.rightSideConfirm),
+    rotationStrictPass: r.rotationStrictPass ?? null,
+    rotationTag: r.rotationTag || '',
+    rotationReason: r.rotationReason || '',
     leaderRole: r.leaderRole || '',
     roleLabel: r.roleLabel || '',
     chgRankInSector: r.chgRankInSector ?? null,
@@ -167,9 +183,21 @@ const shortList = (plan?.rows || []).map((r) => {
     sell1: r.sell1,
     sell2: r.sell2,
     stop: r.stop,
-    allowT: env.canNewLongT ? '正T' : '不做',
+    allowT: !env.canNewLongT
+      ? (String(r.action || '').startsWith('只做倒T') ? '仅倒T' : '不做')
+      : String(r.action || '').startsWith('按计划挂单')
+      ? '正T'
+      : String(r.action || '').startsWith('轻仓回踩观察')
+      ? '轻仓试错'
+      : String(r.action || '').startsWith('只做倒T')
+      ? '仅倒T'
+      : '不做',
     posPct: env.canNewLongT ? (r.pos ?? 0) : 0,       // 环境否决时仓位一律归零
-    action: env.canNewLongT ? r.action : '暂停（环境否决正T）',
+    action: env.canNewLongT
+      ? r.action
+      : String(r.action || '').startsWith('只做倒T')
+      ? r.action
+      : `暂停（环境否决正T${r.rotationTag ? ` · ${r.rotationTag}` : ''}）`,
     gates: { amp: r.g1, trend: r.g2, vol: r.g3 },     // 三闸门判定明细
     reviewDate: null,                                // 只有入选池时才需要复核日
     whyReasons: dynamicReasons,
@@ -269,7 +297,12 @@ const payload = {
     smallDo: verdictCount['小做'] || 0,
     watch: verdictCount['观察'] || 0,
     steady: steadyList.length,
-    executable: env.canNewLongT ? shortList.filter((r) => r.posPct > 0).length : 0,
+    executable: env.canNewLongT
+      ? shortList.filter((r) => r.posPct > 0 && String(r.action || '').startsWith('按计划挂单')).length
+      : 0,
+    watchEligible: env.canNewLongT
+      ? shortList.filter((r) => r.posPct > 0 && String(r.action || '').startsWith('轻仓回踩观察')).length
+      : 0,
   },
 
   candidates: shortList,

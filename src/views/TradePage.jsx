@@ -25,6 +25,7 @@ export default function TradePage({
   onUpdateCash,
   onUpdateInitialCapital,
   wbLatest,
+  trustGates = null,
   dbStatus,
   tradeLogs = [],
   isTailAlertTime = false,
@@ -96,6 +97,8 @@ export default function TradePage({
         pool={pool}
         tailActives={tailActives}
         sentiment={sentiment}
+        wbLatest={wbLatest}
+        trustGates={trustGates}
         noticeRisks={noticeRisks}
         posRules={posRules}
         tiltState={tiltState}

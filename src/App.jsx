@@ -53,6 +53,8 @@ import {
   fetchUserVault,
   saveUserVault,
   fetchCoachReview,
+  fetchStrategyPerf,
+  fetchLimitUpPool,
   triggerStrategySnapshot,
   MKT,
 } from './services/api.js';
@@ -266,6 +268,7 @@ export default function App() {
   const [posRules, setPosRules] = useState(() => loadPosRules());
   const [tiltOverride, setTiltOverride] = useState(() => loadTiltOverride());
   const [liveSentiment, setLiveSentiment] = useState(null);
+  const [strategyTrustGates, setStrategyTrustGates] = useState(null);
 
   const [vaultStatus, setVaultStatus] = useState({
     connected: false,
@@ -915,12 +918,53 @@ export default function App() {
   useEffect(() => {
     if (!canEnterWorkbench) return undefined;
     fetchContract();
+    let cancelled = false;
+    let trustLoaded = false;
+    let sentimentLoaded = false;
+
+    const loadTrustGates = () =>
+      fetchStrategyPerf(false)
+        .then((res) => {
+          if (!cancelled && res?.ok && res?.trustGates) {
+            trustLoaded = true;
+            setStrategyTrustGates(res.trustGates);
+          }
+        })
+        .catch(() => {});
+
+    const loadGlobalSentiment = () =>
+      fetchLimitUpPool()
+        .then((res) => {
+          if (!cancelled && res?.ok && res?.sentiment) {
+            sentimentLoaded = true;
+            setLiveSentiment(res.sentiment);
+          }
+        })
+        .catch(() => {});
+
+    loadTrustGates();
+    // 无论首屏从 /trade、/tail 还是 /perf 进入，均主动同步一次实时情绪总阀，避免直达 #/tail 时 liveSentiment 永为 null
+    loadGlobalSentiment();
+    const retryTimer = setTimeout(() => {
+      if (!cancelled && !trustLoaded) loadTrustGates();
+      if (!cancelled && !sentimentLoaded) loadGlobalSentiment();
+    }, 8000);
+
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       if (!isAShareLiveWatchNow()) return;
       fetchContract();
+      if (!trustLoaded) loadTrustGates();
+      // 非交易台页面（如直达 #/tail）时由全局定时同步 liveSentiment
+      if (activeTabRef.current !== 'tabConsole') {
+        loadGlobalSentiment();
+      }
     }, 180000);
-    return () => clearInterval(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(retryTimer);
+      clearInterval(timer);
+    };
   }, [canEnterWorkbench, fetchContract]);
 
   /* 注册全局图表自愈装载器与 Toast 分发器 */
@@ -1738,12 +1782,24 @@ export default function App() {
       }
 
       const seedPx = Math.max(0, +(meta?.refPrice || meta?.price || 0));
+      const realMetaOpen = Number(meta?.open) > 0 ? Number(meta.open) : 0;
+      const cnToday = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+      const rawSigDate = String(meta?.signalDate || '').trim().slice(0, 10);
+      const resolvedSigDate = /^\d{4}-\d{2}-\d{2}$/.test(rawSigDate)
+        ? rawSigDate
+        : meta?.strategy
+        ? cnToday
+        : '';
+      const enrichedMeta =
+        meta && (meta.strategy === 'ignition' || meta.strategy === 'bottom' || meta.refPrice || meta.stopPrice)
+          ? { ...meta, ...(resolvedSigDate ? { signalDate: resolvedSigDate } : {}) }
+          : null;
       const newStock = {
         name: cand.name || meta?.name || code6,
         code: code6,
         tcode: cand.tcode || tcodeFromCode(code6),
         prevClose: seedPx,
-        open: seedPx,
+        open: realMetaOpen,
         high: seedPx,
         low: seedPx,
         price: seedPx,
@@ -1755,6 +1811,7 @@ export default function App() {
         shares: 0,
         cost: 0,
         cap: 0,
+        ...(resolvedSigDate ? { signalDate: resolvedSigDate } : {}),
         ...(nextStopPx > 0 ? { stopPrice: nextStopPx } : {}),
         ...(meta?.targetPrice > 0 ? { tp1: Number((+meta.targetPrice).toFixed(2)) } : {}),
         ...(meta?.targetPrice2 > 0 ? { tp2: Number((+meta.targetPrice2).toFixed(2)) } : {}),
@@ -1762,7 +1819,7 @@ export default function App() {
         p: 'day',
         ...(meta?.strategyTag ? { strategyTag: meta.strategyTag } : {}),
         ...(meta?.strategy ? { planStrategy: meta.strategy } : {}),
-        ...(meta && (meta.strategy === 'ignition' || meta.strategy === 'bottom' || meta.refPrice || meta.stopPrice) ? { ignitionMeta: meta } : {}),
+        ...(enrichedMeta ? { ignitionMeta: enrichedMeta } : {}),
       };
 
       const optimisticNext = [...curList, newStock];
@@ -2183,7 +2240,7 @@ export default function App() {
   };
 
   /* 尾盘潜伏建仓 */
-  const handleExecTailBuy = (cand, buyPx, buyQty) => {
+  const handleExecTailBuy = (cand, buyPx, buyQty, extraOverrideTags = []) => {
     if (tiltState?.isLocked) {
       toastErr('🔒 单日防上头熔断保护中：已拦截尾盘新开仓买入，防止亏损日尾盘博弈加码');
       return;
@@ -2252,7 +2309,12 @@ export default function App() {
       qty,
       net: -buyFee,
       plan: '自动判定',
-      extraMistakeTags: tailDiscGuard.violationTags || [],
+      extraMistakeTags: Array.from(
+        new Set([
+          ...(tailDiscGuard.violationTags || []),
+          ...(Array.isArray(extraOverrideTags) ? extraOverrideTags : []),
+        ])
+      ),
       prevLogs: tradeLogs,
       wbLatest,
       poolList: pool,
@@ -2874,6 +2936,7 @@ export default function App() {
             simTailAlert={simTailAlert}
             onSelectStock={handleSelectStock}
             wbLatest={wbLatest}
+            trustGates={strategyTrustGates}
             dbStatus={dbStatus}
             onAddStock={handleAddStockByQuery}
             onBatchAdd={handleBatchAdd}
@@ -2954,6 +3017,8 @@ export default function App() {
             posRules={posRules}
             actives={tailActives}
             wbLatest={wbLatest}
+            sentiment={liveSentiment}
+            trustGates={strategyTrustGates}
             tiltState={tiltState}
             onUpdateTotalAssets={handleUpdateTotalAssets}
             onUpdateCash={handleUpdateCash}
@@ -2994,6 +3059,7 @@ export default function App() {
             onSelectStock={handleSelectStock}
             onJumpIgnition={handleJumpIgnition}
             onTabChange={navigate}
+            onTrustGatesChange={setStrategyTrustGates}
           />
           </div>
         )}
@@ -3098,6 +3164,9 @@ export default function App() {
           currentMktVal={marketValue}
           allowedCapPct={appAllowedCapPct}
           posRules={posRules}
+          sentiment={liveSentiment}
+          wbLatest={wbLatest}
+          trustGates={strategyTrustGates}
           onClose={() => setQuickTModal({ open: false, stock: null })}
           onConfirm={handleConfirmQuickT}
         />

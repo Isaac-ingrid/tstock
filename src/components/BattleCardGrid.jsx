@@ -13,7 +13,7 @@ import {
 } from '../services/utils.js';
 import { getUpcomingHolidayReminder } from '../services/calendar.js';
 import { evaluateChannelHoldingDiscipline, evaluatePreTradeHolidayGuard } from '../services/risk.js';
-import { evaluateHoldingLifecycle, computeOneRSizing } from '../services/tradingSystem.js';
+import { evaluateHoldingLifecycle, computeOneRSizing, resolvePositionRMultiplier } from '../services/tradingSystem.js';
 
 /**
  * 根据「自选观察」vs「实盘持仓」分别生成清晰、直白的买卖点判定结论：
@@ -323,9 +323,13 @@ function OrderSizingCalc({
   stock,
   sig,
   totalAssets,
+  availableCash = null,
   posRules,
   totalMktVal = 0,
   allowedCapPct = 80,
+  sentiment = null,
+  wbLatest = null,
+  trustGates = null,
   holidayReminder = undefined,
   onClose,
 }) {
@@ -334,7 +338,31 @@ function OrderSizingCalc({
   const singleMaxPct = posRules?.singleMaxPct ?? 30;
   const riskDefaultPct = posRules?.riskPerTradePct ?? 1.5;
 
-  const defaultBudget = Math.max(5000, Math.round(assets * 0.1));
+  const initEntryNum = Math.max(0.01, c.inA > 0 ? c.inA : px || 1);
+  const initStopNum = Math.max(0.01, c.slA > 0 ? c.slA : initEntryNum * 0.97);
+  const defaultBudget = (() => {
+    const initGate = computeOneRSizing({
+      stock,
+      calcSnap: c,
+      entryPrice: initEntryNum,
+      stopPrice: initStopNum,
+      totalAssets: assets,
+      availableCash,
+      currentMktVal: totalMktVal,
+      allowedCapPct,
+      posRules,
+      sentiment,
+      wbLatest,
+      trustGates,
+    });
+    if ((initGate.rPolicy?.hasContext && initGate.effectiveR <= 0) || Number(allowedCapPct) <= 0) {
+      return 0;
+    }
+    if (initGate.rPolicy?.hasContext && initGate.recommendedShares >= 100) {
+      return Math.round(initGate.recommendedShares * initEntryNum);
+    }
+    return Math.max(5000, Math.round(assets * 0.1));
+  })();
   const [budget, setBudget] = useState(String(defaultBudget));
   const [entryPx, setEntryPx] = useState(() => f2(c.inA > 0 ? c.inA : px));
   const [stopPx, setStopPx] = useState(() => f2(c.slA > 0 ? c.slA : px * 0.97));
@@ -372,19 +400,37 @@ function OrderSizingCalc({
     stockName: stock.name,
   });
 
-  // 以损定仓：统一复用 positionSizing.js 的 computeOneRSizing，避免多套公式漂移
-  const applyRiskSizing = (riskPct) => {
-    if (eNum - sNum <= 0.005 || eNum <= 0) return;
+  const gateSizing = computeOneRSizing({
+    stock,
+    calcSnap: c,
+    entryPrice: eNum,
+    stopPrice: sNum,
+    totalAssets: assets,
+    availableCash,
+    currentMktVal: totalMktVal,
+    allowedCapPct,
+    posRules,
+    sentiment,
+    wbLatest,
+    trustGates,
+  });
+
+  // 以损定仓：默认严格叠加三因子门禁与可用现金，避免 0R/0.5R 下点击快捷按钮填入满额 1.0R
+  const applyRiskSizing = (riskPct, useGateMultiplier = true) => {
+    if (eNum <= 0) return;
+    if (!useGateMultiplier && eNum - sNum <= 0.005) return;
     const res = computeOneRSizing({
       stock,
       calcSnap: c,
       entryPrice: eNum,
-      stopPrice: sNum,
+      stopPrice: eNum - sNum > 0.005 ? sNum : 0,
       totalAssets: assets,
+      availableCash,
       currentMktVal: totalMktVal,
       allowedCapPct,
       posRules,
       riskPctOverride: riskPct,
+      ...(useGateMultiplier ? { sentiment, wbLatest, trustGates } : {}),
     });
     const nextBudget = Math.max(0, Math.round((res.recommendedShares || 0) * eNum));
     setBudget(String(nextBudget));
@@ -393,12 +439,16 @@ function OrderSizingCalc({
   const riskPresets = Array.from(new Set([1, riskDefaultPct, 2])).sort((a, b) => a - b);
 
   const handleCopyOrder = () => {
+    const gateWarnLine =
+      gateSizing.rPolicy?.hasContext && gateSizing.effectiveR < 1.0
+        ? `\n三因子准入提醒：${gateSizing.rPolicy.badge}（建议 ${gateSizing.recommendedShares} 股｜${gateSizing.rPolicy.reason}）`
+        : '';
     const txt = [
       `【条件单预案】${stock.name} (${String(stock.code).padStart(6, '0')})`,
       `计划挂单买入：¥${f2(eNum)} × ${shares} 股（约 ¥${Math.round(actualAmt).toLocaleString('zh-CN')}，买后单票 ${afterSinglePct.toFixed(1)}% / 总仓 ${afterTotalPct.toFixed(1)}%）`,
       `止损防守价：¥${f2(sNum)}（${lossPct.toFixed(1)}%，最大回撤约 ¥${Math.round(maxLoss)}，占总资产 ${((maxLoss / assets) * 100).toFixed(2)}%）`,
       `止盈目标价：¥${f2(tNum)}（+${gainPct.toFixed(1)}%，预期收益约 ¥${Math.round(expGain)}）`,
-      `盈亏比：1 : ${rrRatio.toFixed(2)}${preHolidayGuard.willExceedCap ? `\n节前控仓提醒：${preHolidayGuard.inlineWarnText}` : ''}${stock.memo ? `\n买入逻辑：${stock.memo}` : ''}`,
+      `盈亏比：1 : ${rrRatio.toFixed(2)}${gateWarnLine}${preHolidayGuard.willExceedCap ? `\n节前控仓提醒：${preHolidayGuard.inlineWarnText}` : ''}${stock.memo ? `\n买入逻辑：${stock.memo}` : ''}`,
     ].join('\n');
     copyPlain(txt, `已复制 ${stock.name} 下单与条件单参数`);
   };
@@ -411,6 +461,23 @@ function OrderSizingCalc({
       </div>
 
       <div className="bcc-presets">
+        {gateSizing.rPolicy?.hasContext && (
+          <button
+            type="button"
+            className="bcc-chip"
+            style={
+              gateSizing.effectiveR <= 0
+                ? { background: 'var(--risk-bg)', color: 'var(--risk-d)', borderColor: 'var(--risk-b)', fontWeight: 700 }
+                : gateSizing.effectiveR < 1.0
+                ? { background: 'var(--warn-bg)', color: 'var(--warn-d)', borderColor: 'var(--warn-b)', fontWeight: 700 }
+                : { background: 'var(--safe-bg)', color: 'var(--safe-d)', borderColor: 'var(--safe-b)', fontWeight: 700 }
+            }
+            onClick={() => applyRiskSizing(riskDefaultPct, true)}
+            title={gateSizing.rPolicy.reason || '按当前五态分化门禁与L0~L3可信度折算建议手数'}
+          >
+            {gateSizing.rPolicy.badge}({gateSizing.recommendedShares}股)
+          </button>
+        )}
         {riskPresets.map((rp) => (
           <button
             key={`risk-${rp}`}
@@ -497,6 +564,16 @@ function OrderSizingCalc({
         </div>
       </div>
 
+      {gateSizing.rPolicy?.hasContext && gateSizing.effectiveR < 1.0 && (
+        <div className="bcc-risk-warn" style={{ marginBottom: '6px' }}>
+          <div>
+            {gateSizing.rPolicy.badge}
+            {gateSizing.rPolicy.fiveStateLabel ? ` · ${gateSizing.rPolicy.fiveStateLabel}` : ''}
+            {gateSizing.rPolicy.reason ? `：${gateSizing.rPolicy.reason}` : ''}
+          </div>
+        </div>
+      )}
+
       {(overSingle || overTotal || sig.isTiltLocked) && (
         <div className="bcc-risk-warn">
           {sig.isTiltLocked && (
@@ -548,7 +625,10 @@ function BattleCardItem({
   stock: s,
   tradeLogs,
   totalAssets,
+  availableCash = null,
   sentiment,
+  wbLatest,
+  trustGates,
   noticeRisks,
   posRules,
   tiltState,
@@ -606,6 +686,10 @@ function BattleCardItem({
   }, [px]);
   const tStatus = hasPos && !isVirtualTail ? getTodayTStatus(s, tradeLogs) : null;
   const lifecycle = hasPos ? evaluateHoldingLifecycle(s, { tradeLogs, calcSnap: c, posRules }) : null;
+  const cardRPolicy = !hasPos
+    ? resolvePositionRMultiplier({ stock: s, calcSnap: c, sentiment, wbLatest, trustGates })
+    : null;
+  const isZeroRWatchBlocked = Boolean(!hasPos && cardRPolicy?.hasContext && cardRPolicy.effectiveR <= 0);
   const isEditingMemo = editingMemoCode === code6;
   const isCalcOpen = calcOpenCode === code6;
   const inlinePanelId = `bcInline_${cardKey}`;
@@ -1063,9 +1147,13 @@ function BattleCardItem({
                   stock={s}
                   sig={sig}
                   totalAssets={totalAssets}
+                  availableCash={availableCash}
                   posRules={posRules}
                   totalMktVal={totalMktVal}
                   allowedCapPct={allowedCapPct}
+                  sentiment={sentiment}
+                  wbLatest={wbLatest}
+                  trustGates={trustGates}
                   holidayReminder={effHolidayReminder}
                   onClose={() => setCalcOpenCode('')}
                 />
@@ -1175,6 +1263,8 @@ function BattleCardItem({
               title={
                 !hasPos && isTiltLocked
                   ? '防上头熔断保护中，暂禁新开仓'
+                  : isZeroRWatchBlocked
+                  ? `${cardRPolicy.badge}：${cardRPolicy.reason || '当前策略/环境/竞价门禁建议暂停开新仓 (0R)'}（点击仍可进入弹窗复核）`
                   : warnWatchHoliday
                   ? `${minLotHoliday.inlineWarnText}（点击打开建仓弹窗，确认买入时将二次提醒）`
                   : hasPos
@@ -1190,6 +1280,8 @@ function BattleCardItem({
                   : '⚡ 记T'
                 : isTiltLocked
                 ? '🔒 熔断禁买'
+                : isZeroRWatchBlocked
+                ? `🛑 ${cardRPolicy.shortTag || '0R暂停'}`
                 : warnWatchHoliday
                 ? '🟨 ＋建仓'
                 : '＋ 建仓'}
@@ -1219,7 +1311,10 @@ export default function BattleCardGrid({
   stocks = [],
   tradeLogs = [],
   totalAssets = 100000,
+  availableCash = null,
   sentiment = null,
+  wbLatest = null,
+  trustGates = null,
   noticeRisks = {},
   posRules = null,
   tiltState = null,
@@ -1297,7 +1392,10 @@ export default function BattleCardGrid({
             stock={s}
             tradeLogs={tradeLogs}
             totalAssets={totalAssets}
+            availableCash={availableCash}
             sentiment={sentiment}
+            wbLatest={wbLatest}
+            trustGates={trustGates}
             noticeRisks={noticeRisks}
             posRules={posRules}
             tiltState={tiltState}

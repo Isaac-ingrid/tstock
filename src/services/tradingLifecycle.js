@@ -155,12 +155,68 @@ export function evaluateHoldingLifecycle(stock, { tradeLogs = [], now = new Date
   const timeStopDue = plan.engine === 'ignition' && heldTradeDays >= plan.maxHoldDays && floatPct < timeStopGainGate;
   const tp1Reached = plan.tp1 > 0 && px >= plan.tp1;
 
+  // 稳健底仓 (plan.engine === 'long') 因果 MA60 中长线趋势防守（替代15日机械时间止损）
+  // 严格对齐 K 线日期：当 _ks 末根尚不含当日实时 K 线时，prevClose/prevMa60 取 T-1 末根而非 T-2 倒数第二根
+  let ma60 = 0;
+  let ma60Label = 'MA60';
+  let ma60TrendBroken = false;
+  if (plan.engine === 'long') {
+    const ks = Array.isArray(stock._ks) ? stock._ks.filter((b) => Number(b?.close) > 0) : [];
+    const lastBarDate = String(ks[ks.length - 1]?.date || '').slice(0, 10);
+    const hasTodayBar = Boolean(lastBarDate && lastBarDate === ck.dateStr);
+    if (ks.length >= 60) {
+      const curClose = px > 0 ? px : Number(ks[ks.length - 1].close);
+      if (hasTodayBar) {
+        const w60 = ks.slice(-60);
+        ma60 = round2(w60.reduce((sum, b) => sum + Number(b.close), 0) / w60.length);
+        const prev60Slice = ks.slice(Math.max(0, ks.length - 61), ks.length - 1);
+        const prevMa60 =
+          prev60Slice.length >= 20
+            ? prev60Slice.reduce((sum, b) => sum + Number(b.close), 0) / prev60Slice.length
+            : ma60;
+        const prevClose = ks.length >= 2 ? Number(ks[ks.length - 2].close) : curClose;
+        const twoDayBreak = curClose < ma60 * 0.99 && prevClose < prevMa60 * 0.99;
+        const deepSingleBreak = curClose < ma60 * 0.975;
+        ma60TrendBroken = Boolean(ma60 > 0 && (twoDayBreak || deepSingleBreak));
+      } else {
+        // 末根是 T-1（昨日收盘），把今日实时价拼为当日收盘与 T-1 构成连续两日判定
+        const prev60Slice = ks.slice(-60);
+        const prevMa60 = prev60Slice.reduce((sum, b) => sum + Number(b.close), 0) / prev60Slice.length;
+        const prevClose = Number(ks[ks.length - 1].close);
+        const cur59Sum = ks.slice(-59).reduce((sum, b) => sum + Number(b.close), 0);
+        ma60 = round2((cur59Sum + curClose) / 60);
+        const twoDayBreak = curClose < ma60 * 0.99 && prevClose < prevMa60 * 0.99;
+        const deepSingleBreak = curClose < ma60 * 0.975;
+        ma60TrendBroken = Boolean(ma60 > 0 && (twoDayBreak || deepSingleBreak));
+      }
+    } else if (Number(stock.ma60) > 0) {
+      ma60 = round2(Number(stock.ma60));
+      ma60TrendBroken = Boolean(px > 0 && px < ma60 * 0.975);
+    } else if (ks.length >= 20) {
+      const winLen = ks.length;
+      ma60Label = `MA${winLen}`;
+      const curClose = px > 0 ? px : Number(ks[ks.length - 1].close);
+      ma60 = round2(ks.reduce((sum, b) => sum + Number(b.close), 0) / winLen);
+      const prevClose = hasTodayBar ? Number(ks[ks.length - 2].close) : Number(ks[ks.length - 1].close);
+      const twoDayBreak = curClose < ma60 * 0.99 && prevClose < ma60 * 0.99;
+      const deepSingleBreak = curClose < ma60 * 0.975;
+      ma60TrendBroken = Boolean(ma60 > 0 && (twoDayBreak || deepSingleBreak));
+    }
+  }
+
   let phase = 'HOLD_LURK';
   let tone = 'info';
-  let badge = plan.engine === 'ignition' ? `⏱ 潜伏 ${heldTradeDays}/${plan.maxHoldDays} 日` : '🔄 底仓做T中';
+  let badge =
+    plan.engine === 'ignition'
+      ? `⏱ 潜伏 ${heldTradeDays}/${plan.maxHoldDays} 日`
+      : ma60 > 0
+      ? `📐 沿${ma60Label}(¥${ma60.toFixed(2)})趋势持有`
+      : '🔄 底仓做T中';
   let text =
     tCushionPerShare > 0
       ? `做T累计降本 ¥${tCushionPerShare.toFixed(2)}/股（初始 ¥${initialCost.toFixed(2)} → 现均价 ¥${cost.toFixed(2)}）`
+      : plan.engine === 'long' && ma60 > 0
+      ? `触及 T1(¥${plan.tp1.toFixed(2)}) 先锁半仓推保本，余仓沿 MA60(¥${ma60.toFixed(2)}) 趋势防守（硬止损 ¥${plan.stopPrice.toFixed(2)}）`
       : `围绕分时均线高抛低吸磨低成本，硬防守线 ¥${plan.stopPrice.toFixed(2)}`;
 
   if (unclosedWarn) {
@@ -168,6 +224,11 @@ export function evaluateHoldingLifecycle(stock, { tradeLogs = [], now = new Date
     tone = 'risk';
     badge = `⚠️ 未平T敞口 ${unclosedShares}股`;
     text = '14:55 前须平出当日正T多买筹码，严防做T做反变成隔夜重仓';
+  } else if (ma60TrendBroken) {
+    phase = 'MA60_TREND_BROKEN';
+    tone = 'risk';
+    badge = `📐 跌破MA60(¥${ma60.toFixed(2)})趋势线`;
+    text = `稳健底仓现价(¥${px.toFixed(2)})已有效跌破 MA60 中期生命线，建议按趋势纪律减仓/换股防守`;
   } else if (timeStopDue) {
     phase = 'TIME_STOP_DUE';
     tone = 'warn';
@@ -177,7 +238,10 @@ export function evaluateHoldingLifecycle(stock, { tradeLogs = [], now = new Date
     phase = 'TP1_REACHED';
     tone = 'safe';
     badge = `🏹 已达 T1(¥${plan.tp1.toFixed(2)})`;
-    text = `建议兑现半仓锁利，剩余底仓防守线上移至保本价 ¥${cost.toFixed(2)} 博弈主升`;
+    text =
+      plan.engine === 'long' && ma60 > 0
+        ? `建议兑现半仓锁利并将防守线上移至保本价 ¥${cost.toFixed(2)}，余仓沿 MA60(¥${ma60.toFixed(2)}) 格局趋势`
+        : `建议兑现半仓锁利，剩余底仓防守线上移至保本价 ¥${cost.toFixed(2)} 博弈主升`;
   } else if (zeroRiskAchieved) {
     phase = 'ZERO_RISK_CUSHION';
     tone = 'safe';
@@ -196,6 +260,8 @@ export function evaluateHoldingLifecycle(stock, { tradeLogs = [], now = new Date
     maxHoldDays: plan.maxHoldDays,
     forbidPositiveT: false,
     timeStopDue,
+    ma60,
+    ma60TrendBroken,
     unclosedWarn,
     unclosedShares,
     zeroRiskAchieved,
@@ -265,8 +331,8 @@ export function resolveDailyExecutionPhase({
     sopHint = '当前为周末/法定休市日：复盘双引擎 R 账单与违纪标签，整理下个交易日的起爆观察池与硬止损线';
   } else if (ck.mins >= 555 && ck.mins < 615) {
     phaseKey = 'MORNING_CASH_OUT';
-    phaseLabel = '09:15-10:15 早盘兑现与倒T窗';
-    sopHint = '第一优先级清结昨日尾盘隔夜仓回笼现金；起爆持仓遇急拉脉冲先打倒T高抛，严控早盘追高开新仓';
+    phaseLabel = '09:15-10:15 早盘兑现与竞价确认窗';
+    sopHint = '先清昨日尾盘隔夜仓回笼现金；起爆观察股仅在 09:25 竞价 0%~+2.5% 红开达标时等回踩低吸（绿开直接放弃），持仓急拉先打倒T';
   } else if (ck.mins >= 615 && ck.mins < 865) {
     phaseKey = 'MIDDAY_T_AND_CONFIRM';
     phaseLabel = '10:15-14:25 做T降本与点火确认窗';

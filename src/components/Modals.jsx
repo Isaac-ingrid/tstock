@@ -16,6 +16,9 @@ export function QuickTModal({
   currentMktVal = 0,
   allowedCapPct = 80,
   posRules = null,
+  sentiment = null,
+  wbLatest = null,
+  trustGates = null,
   holidayReminder = undefined,
   onClose,
   onConfirm,
@@ -35,6 +38,9 @@ export function QuickTModal({
       currentMktVal={currentMktVal}
       allowedCapPct={allowedCapPct}
       posRules={posRules}
+      sentiment={sentiment}
+      wbLatest={wbLatest}
+      trustGates={trustGates}
       holidayReminder={holidayReminder}
       onClose={onClose}
       onConfirm={onConfirm}
@@ -51,6 +57,9 @@ function QuickTModalInner({
   currentMktVal = 0,
   allowedCapPct = 80,
   posRules = null,
+  sentiment = null,
+  wbLatest = null,
+  trustGates = null,
   holidayReminder = undefined,
   onClose,
   onConfirm,
@@ -123,23 +132,40 @@ function QuickTModalInner({
     tradePlan.stopPrice > 0 ? f2(tradePlan.stopPrice) : ''
   );
   const [qty, setQty] = useState(() => {
-    if (defaultQty !== undefined) return defaultQty;
-    if (isInitSell) return todayT.sellableShares > 0 ? todayT.sellableShares : (isVirtualTailOnly ? 0 : 100);
-    if (isInitBuy && totalHeld === 0) {
-      const initSizing = computeOneRSizing({
-        stock,
-        calcSnap: c,
-        entryPrice: defaultPx || stock.price || tradePlan.refPrice,
-        stopPrice: tradePlan.stopPrice,
-        totalAssets,
-        availableCash,
-        currentMktVal,
-        allowedCapPct,
-        posRules,
-      });
-      if (initSizing.recommendedShares >= 100) return initSizing.recommendedShares;
+    if (isInitSell) {
+      if (defaultQty !== undefined) return defaultQty;
+      return todayT.sellableShares > 0 ? todayT.sellableShares : (isVirtualTailOnly ? 0 : 100);
     }
-    return isInitBuy && totalHeld > 0 ? 500 : 100;
+    const initSizing = computeOneRSizing({
+      stock,
+      calcSnap: c,
+      entryPrice: defaultPx || stock.price || tradePlan.refPrice,
+      stopPrice: tradePlan.stopPrice,
+      totalAssets,
+      availableCash,
+      currentMktVal,
+      allowedCapPct,
+      posRules,
+      sentiment,
+      wbLatest,
+      trustGates,
+    });
+    const isZeroRBlocked =
+      (initSizing.rPolicy?.hasContext && initSizing.effectiveR <= 0) || Number(allowedCapPct) <= 0;
+    if (isInitBuy) {
+      // 严禁 defaultQty 绕过 0R 熔断/竞价拒单归零保护
+      if (isZeroRBlocked) return 0;
+      if (defaultQty !== undefined) {
+        return initSizing.rPolicy?.hasContext && initSizing.effectiveR < 1.0 && initSizing.recommendedShares >= 100
+          ? Math.min(defaultQty, initSizing.recommendedShares)
+          : defaultQty;
+      }
+      if (totalHeld === 0 && initSizing.recommendedShares >= 100) return initSizing.recommendedShares;
+      return totalHeld > 0 ? 500 : 100;
+    }
+    if (defaultDir === '正T' && isZeroRBlocked) return 0;
+    if (defaultQty !== undefined) return defaultQty;
+    return 100;
   });
 
   const channelDisc = evaluateChannelHoldingDiscipline(stock, {
@@ -186,6 +212,9 @@ function QuickTModalInner({
     currentMktVal,
     allowedCapPct,
     posRules,
+    sentiment,
+    wbLatest,
+    trustGates,
   });
   const qtyRisk = sizing.evalForQty(q);
 
@@ -275,6 +304,17 @@ function QuickTModalInner({
       if (preBuyDisciplineGuard.needsConfirm) {
         warnings.push(...preBuyDisciplineGuard.violations);
         overrideTags.push(...preBuyDisciplineGuard.violationTags);
+      }
+      if (sizing.rPolicy?.hasContext && sizing.effectiveR <= 0) {
+        warnings.push(
+          `【五态门禁/可信度 0R 暂停提示】${sizing.rPolicy.reason || '当前市场阶段与策略准入系数建议 0 股观望'}，强行买入将纳入逆势越权记录`
+        );
+        overrideTags.push('against_trend');
+      } else if (qtyRisk.exceedsEffectiveR) {
+        warnings.push(
+          `【准入系数超限提示】当前五态门禁与可信度建议上限为 ${sizing.effectiveR}R（建议 ≤${sizing.recommendedShares} 股），本单风险 ${qtyRisk.actualRiskR}R 超出折算标准`
+        );
+        overrideTags.push('overcap');
       }
 
       const payload = {
@@ -366,6 +406,17 @@ function QuickTModalInner({
           );
           tOverrideTags.push('falling_knife_buy');
         }
+        if (sizing.rPolicy?.hasContext && sizing.effectiveR <= 0) {
+          tWarnings.push(
+            `【五态门禁/可信度 0R 提示】${sizing.rPolicy.reason || '当前市场阶段暂停正T先买低吸'}（建议改用「倒T」逢冲高先卖后买）`
+          );
+          tOverrideTags.push('against_trend');
+        } else if (sizing.rPolicy?.hasContext && sizing.effectiveR < 1.0 && suggestTQty > 0 && q > suggestTQty) {
+          tWarnings.push(
+            `【准入降档 0.5R 提示】当前建议正T手数上限 ≤${suggestTQty} 股（${sizing.effectiveR}R），本次输入 ${q} 股超出减半风控额度`
+          );
+          tOverrideTags.push('overcap');
+        }
         if (tWarnings.length > 0) {
           setRiskGate({
             hardErrors: [],
@@ -379,10 +430,16 @@ function QuickTModalInner({
     }
   };
 
-  const suggestTQty = Math.max(
+  const baseTQty = Math.max(
     100,
     Math.floor(((todayT.sellableShares || totalHeld || 300) * 0.3) / 100) * 100
   );
+  const suggestTQty =
+    dir === '正T' && sizing.rPolicy?.hasContext
+      ? sizing.effectiveR <= 0
+        ? 0
+        : Math.max(100, Math.floor((baseTQty * sizing.effectiveR) / 100) * 100)
+      : baseTQty;
 
   return (
     <div className="modal-mask" onClick={onClose}>
@@ -537,7 +594,19 @@ function QuickTModalInner({
                 if (isVirtualTailOnly) return;
                 setDir('直接买入');
                 if (stock.price) setBuyPx(String(stock.price));
-                if (!qty || qty <= 0) setQty(totalHeld > 0 ? 500 : 1000);
+                const blockedZero =
+                  (sizing.rPolicy?.hasContext && sizing.effectiveR <= 0) || Number(allowedCapPct) <= 0;
+                if (blockedZero) {
+                  setQty(0);
+                } else if (!qty || qty <= 0) {
+                  setQty(
+                    sizing.recommendedShares >= 100
+                      ? sizing.recommendedShares
+                      : totalHeld > 0
+                      ? 500
+                      : 1000
+                  );
+                }
               }}
             >
               {isVirtualTailOnly || isTiltLocked ? '🔒 禁买' : '📥 买入 (建/加)'}
@@ -640,14 +709,27 @@ function QuickTModalInner({
                     style={{ width: '100%', minHeight: '34px', padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--line)' }}
                   />
                   <div className="qt-quick-chips">
+                    {sizing.rPolicy?.hasContext && sizing.effectiveR <= 0 && (
+                      <button
+                        type="button"
+                        className="qt-chip"
+                        style={{ background: 'var(--risk-bg)', color: 'var(--risk-d)', borderColor: 'var(--risk-b)', fontWeight: 700 }}
+                        title={sizing.rPolicy.reason || '当前市场门禁与策略可信度建议暂停新开仓'}
+                        onClick={() => setQty(0)}
+                      >
+                        🛑 0R观望(0)
+                      </button>
+                    )}
                     {sizing.recommendedShares >= 100 && (
                       <button
                         type="button"
                         className="qt-chip buy"
-                        title={`按单笔风险 ${sizing.riskPct}% (1R=¥${money(sizing.oneRAmount)}) 与 ${sizing.limitingLabel} 计算标准整手`}
+                        title={`按单笔风险 ${sizing.riskPct}% (1R=¥${money(sizing.oneRAmount)}) 与 ${sizing.limitingLabel} 计算建议整手`}
                         onClick={() => setQty(sizing.recommendedShares)}
                       >
-                        1R定仓({sizing.recommendedShares})
+                        {sizing.rPolicy?.hasContext && sizing.effectiveR < 1.0
+                          ? `${sizing.effectiveR}R准入(${sizing.recommendedShares})`
+                          : `1R定仓(${sizing.recommendedShares})`}
                       </button>
                     )}
                     {sizing.halfRShares >= 100 && sizing.halfRShares !== sizing.recommendedShares && (
@@ -659,6 +741,19 @@ function QuickTModalInner({
                         0.5R试错({sizing.halfRShares})
                       </button>
                     )}
+                    {sizing.rPolicy?.hasContext &&
+                      sizing.effectiveR < 1.0 &&
+                      Math.min(sizing.oneRShares, sizing.maxAllowedShares) >= 100 &&
+                      Math.min(sizing.oneRShares, sizing.maxAllowedShares) !== sizing.recommendedShares && (
+                        <button
+                          type="button"
+                          className="qt-chip"
+                          title="未折算的原始 1.0R 满额参考手数（超当前准入系数时提交需二次确认）"
+                          onClick={() => setQty(Math.min(sizing.oneRShares, sizing.maxAllowedShares))}
+                        >
+                          满1R参考({Math.min(sizing.oneRShares, sizing.maxAllowedShares)})
+                        </button>
+                      )}
                     {(sizing.dipsIntoTailAmmo || qtyRisk.qtyDipsIntoTailAmmo) && sizing.safePreTailShares >= 100 && (
                       <button
                         type="button"
@@ -738,10 +833,44 @@ function QuickTModalInner({
                   <span>
                     1R预算 <b>¥{money(sizing.oneRAmount)}</b> ({sizing.riskPct}%) → 建议 <b>{sizing.recommendedShares}股</b> ({sizing.limitingLabel})
                   </span>
-                  <span style={{ color: qtyRisk.actualRiskR > 1.15 ? 'var(--risk-d)' : 'var(--text)', fontWeight: 700 }}>
+                  <span style={{ color: (qtyRisk.actualRiskR > 1.15 || qtyRisk.exceedsEffectiveR) ? 'var(--risk-d)' : 'var(--text)', fontWeight: 700 }}>
                     本单止损风险 ¥{money(qtyRisk.actualRiskAmt)} ({qtyRisk.actualRiskR}R) · 盈亏比 1:{qtyRisk.rrRatio}
                   </span>
                 </div>
+                {sizing.rPolicy?.hasContext && (
+                  <div
+                    style={{
+                      marginTop: '5px',
+                      padding: '4px 7px',
+                      borderRadius: '5px',
+                      fontSize: '11px',
+                      background:
+                        sizing.effectiveR <= 0
+                          ? 'var(--risk-bg)'
+                          : sizing.effectiveR < 1.0
+                          ? 'var(--warn-bg)'
+                          : 'var(--safe-bg)',
+                      border: `1px solid ${
+                        sizing.effectiveR <= 0
+                          ? 'var(--risk-b)'
+                          : sizing.effectiveR < 1.0
+                          ? 'var(--warn-b)'
+                          : 'var(--safe-b)'
+                      }`,
+                      color:
+                        sizing.effectiveR <= 0
+                          ? 'var(--risk-d)'
+                          : sizing.effectiveR < 1.0
+                          ? 'var(--warn-d)'
+                          : 'var(--safe-d)',
+                    }}
+                  >
+                    <b>{sizing.rPolicy.badge}</b>
+                    {sizing.rPolicy.fiveStateLabel ? ` · ${sizing.rPolicy.fiveStateLabel}` : ''}
+                    {sizing.rPolicy.trustBadge ? ` · ${sizing.rPolicy.trustBadge}` : ''}
+                    {sizing.rPolicy.reason ? `：${sizing.rPolicy.reason}` : ''}
+                  </div>
+                )}
                 {sizing.explicitStopInvalid && (
                   <div style={{ marginTop: '3px', color: 'var(--risk-d)', fontSize: '11px', fontWeight: 600 }}>
                     ⚠️ 硬止损价（¥{rawStopStr}）须严格低于买入价（¥{f2(b)}），请重新设定有效防守线。
@@ -1060,9 +1189,15 @@ function QuickTModalInner({
                 </div>
               )}
               <div className="fld" style={{ marginBottom: '14px' }}>
-                <label style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <label style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
                   <span>成交股数</span>
-                  <span style={{ color: 'var(--sub)' }}>建议T仓: {suggestTQty} 股</span>
+                  <span style={{ color: dir === '正T' && sizing.rPolicy?.hasContext && sizing.effectiveR <= 0 ? 'var(--risk-d)' : 'var(--sub)', fontWeight: dir === '正T' && sizing.rPolicy?.hasContext && sizing.effectiveR < 1.0 ? 700 : 400 }}>
+                    {dir === '正T' && sizing.rPolicy?.hasContext && sizing.effectiveR <= 0
+                      ? '🛑 0R暂停正T低吸 · 宜切倒T高抛'
+                      : dir === '正T' && sizing.rPolicy?.hasContext && sizing.effectiveR < 1.0
+                      ? `建议T仓: ${suggestTQty} 股 (${sizing.effectiveR}R折算)`
+                      : `建议T仓: ${suggestTQty} 股`}
+                  </span>
                 </label>
                 <input
                   type="number" inputMode="numeric" step="100" value={qty}

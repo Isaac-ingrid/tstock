@@ -4,6 +4,7 @@ import asyncio
 from collections import OrderedDict
 import contextlib
 import datetime
+import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import httpx
@@ -190,6 +191,109 @@ async def _compute_macro_timing(
         "bottomDivLabel": sh.get("bottomDivLabel", ""),
         "bottomDivDesc": sh.get("bottomDivDesc", ""),
         "indices": indices,
+    }
+
+
+def build_rotation_gate_snapshot(
+    up_ratio: Optional[float],
+    risk_valve: str,
+    macro_timing: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    基于 680 交易日五态回溯验证结论，生成实时盘前「结构分化期 (STRUCTURAL_ROTATION) 严选门禁」快照：
+    - 完整支持五态（含 WASHOUT_BOUNCE 冰点修复与大盘 DOWNTREND/HOLD_FIRE 强制防守）；
+    - 全市场广度缺失 (up_ratio is None) 时严格 Fail-Closed 暂停短线放行；
+    - 短线做T (short) 分化期正期望准入：欧奈尔派发日 NORMAL + 全市场上涨家数占比 >= 48% + 个股主线或 RS5d >= +2.0% + 评分 >= 81；
+    - 横盘起爆 (ignition) 分化期正期望准入：热点主线或 RS5d >= +1.5% + 综合分 >= 80 + (震仓点火或 RS5d >= +0.8%)。
+    """
+    mt = macro_timing or {}
+    oneil = mt.get("oneilRegime") or {}
+    primary_dd_obj = ((oneil.get("primary") or {}).get("distributionDays") or {})
+    sh_dd_risk = str(primary_dd_obj.get("riskLevel") or oneil.get("worstDistributionRisk") or "UNAVAILABLE").upper()
+    worst_dd_risk = str(oneil.get("worstDistributionRisk") or sh_dd_risk).upper()
+    top_div = bool(mt.get("topDivergence"))
+    bot_div = bool(mt.get("bottomDivergence"))
+    structure = str(mt.get("structure") or "").upper()
+    posture = str(mt.get("posture") or "").upper()
+    is_downtrend = structure == "DOWNTREND" or posture == "HOLD_FIRE"
+    has_breadth = False
+    up_pct: Optional[float] = None
+    if up_ratio is not None:
+        try:
+            f_up = float(up_ratio)
+            if math.isfinite(f_up):
+                has_breadth = True
+                up_pct = round(f_up, 1)
+        except (TypeError, ValueError):
+            pass
+    valve = str(risk_valve or "GREEN").upper()
+
+    if bot_div and (valve == "RED" or is_downtrend) and has_breadth and up_pct is not None and up_pct >= 50.0:
+        five_state = "WASHOUT_BOUNCE"
+        five_state_label = "🛟 冰点止跌修复"
+    elif valve == "RED" or is_downtrend or (has_breadth and up_pct is not None and up_pct <= 28.0):
+        five_state = "BROAD_SELLOFF"
+        five_state_label = "🛟 冰点止跌观察" if bot_div else "🌧️ 普跌下行·退潮期"
+    elif worst_dd_risk in ("HIGH", "SEVERE") or top_div:
+        five_state = "CLIMAX_TRANSITION"
+        five_state_label = "⚠️ 高潮派发·强转弱拐点"
+    elif has_breadth and up_pct is not None and up_pct >= 65.0 and valve == "GREEN":
+        five_state = "BROAD_RALLY"
+        five_state_label = "🔥 普涨共振期"
+    else:
+        five_state = "STRUCTURAL_ROTATION"
+        five_state_label = "🎯 结构分化·主线抱团"
+
+    dd_normal = sh_dd_risk == "NORMAL"
+    breadth_ok = bool(has_breadth and up_pct is not None and up_pct >= 48.0)
+
+    if five_state == "BROAD_RALLY":
+        short_open = True
+        short_label = "✅ 短线顺风放行"
+        short_reason = f"全市场上涨占比 {up_pct}% 处于普涨共振期，短线主线前排正常参与"
+    elif five_state == "STRUCTURAL_ROTATION":
+        short_open = bool(valve != "RED" and not is_downtrend and dd_normal and breadth_ok)
+        if short_open:
+            short_label = "✅ 分化短线门禁放行"
+            short_reason = (
+                f"满足 680 日验证双门禁（上证派发日 NORMAL + 上涨占比 {up_pct}% ≥ 48%），"
+                "仅做主线或 RS5d≥+2.0% 且评分≥81 的回踩买点"
+            )
+        else:
+            fail_parts = []
+            if not dd_normal:
+                fail_parts.append(f"上证派发风险为 {sh_dd_risk} (需 NORMAL)")
+            if not has_breadth:
+                fail_parts.append("全市场涨跌广度缺失 (Fail-Closed)")
+            elif not breadth_ok:
+                fail_parts.append(f"上涨占比 {up_pct}% < 48%")
+            short_label = "🟠 分化短线收紧暂停"
+            short_reason = f"结构分化期未达短线高胜率门禁（{'、'.join(fail_parts)}），暂停短线追涨开新仓，聚焦底仓倒T或高分抗跌起爆"
+    else:
+        short_open = False
+        short_label = "🛑 短线接力暂停"
+        breadth_note = f" · 上涨占比 {up_pct}%" if has_breadth else " · 广度缺失"
+        short_reason = f"当前处于{five_state_label}（派发 {worst_dd_risk}{breadth_note}），680日回溯显示短线接力负期望，严控新开追涨仓"
+
+    ignition_hint = (
+        "起爆严选：聚焦热点主线或 RS5d≥+1.5%、起爆分≥80 且处于震仓点火或 RS5d≥+0.8% 的抗跌前排（规避5日时间止损磨损）"
+        if five_state != "BROAD_RALLY"
+        else "起爆顺势：主线前排震仓与均线粘合标的均可按 1R 标准契约回踩布局"
+    )
+
+    return {
+        "fiveState": five_state,
+        "fiveStateLabel": five_state_label,
+        "upRatioPct": up_pct,
+        "hasBreadth": has_breadth,
+        "shDistributionRisk": sh_dd_risk,
+        "worstDistributionRisk": worst_dd_risk,
+        "ddNormal": dd_normal,
+        "breadthGe48": breadth_ok,
+        "shortGateOpen": short_open,
+        "shortGateLabel": short_label,
+        "shortGateReason": short_reason,
+        "ignitionRuleHint": ignition_hint,
     }
 
 
@@ -1048,6 +1152,13 @@ async def _build_limitup_pool_inner(
         th["cycleStage"] = st_code
         th["cycleStageLabel"] = st_label
 
+    has_breadth = (up_count + down_count) > 0
+    rotation_gate = build_rotation_gate_snapshot(
+        up_ratio if has_breadth else None,
+        risk_valve,
+        macro_timing,
+    )
+
     sentiment = {
         "temperature": temperature,
         "cyclePhase": cycle_phase,
@@ -1066,7 +1177,7 @@ async def _build_limitup_pool_inner(
         "upCount": up_count,
         "downCount": down_count,
         "flatCount": flat_count,
-        "upRatio": up_ratio,
+        "upRatio": up_ratio if has_breadth else None,
         "maxLadder": max_lbc_val,
         "yesterdayPremiumMean": y_stats.get("premiumMean"),
         "yesterdayPremiumMedian": y_stats.get("premiumMedian"),
@@ -1076,9 +1187,9 @@ async def _build_limitup_pool_inner(
         "consecPromotionRate": y_stats.get("consecPromotionRate"),
         "consecPromotionSample": y_stats.get("consecPromotionSample", "0/0"),
         "macroTiming": macro_timing,
+        "rotationGate": rotation_gate,
     }
 
-    has_breadth = (up_count + down_count + flat_count) > 0
     cov_reasons: Dict[str, int] = {}
     channels_total = 3  # 涨停池 / 炸板池 / 全市场涨跌广度
     channels_ok = 3

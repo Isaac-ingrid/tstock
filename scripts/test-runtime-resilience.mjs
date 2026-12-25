@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
+import { deriveRotationGateFromSentiment, evaluateIgnitionAuctionGate } from '../src/services/positionSizing.js';
 
 const require = createRequire(import.meta.url);
 const swc = require('../node_modules/next/dist/build/swc');
@@ -149,6 +150,7 @@ test('MarketSentimentBar、PreMarketPanel 与 TradePage 行为防死循环、防
       },
     },
     '../services/calendar.js': { isAShareLiveWatchNow: () => true },
+    '../services/positionSizing.js': { deriveRotationGateFromSentiment },
   });
 
   // 每次重渲染都传全新的匿名内联函数，也不得再次触发 fetchLimitUpPool
@@ -172,6 +174,7 @@ test('MarketSentimentBar、PreMarketPanel 与 TradePage 行为防死循环、防
       fetchLimitUpPool: () => new Promise((r) => { lateResolve = r; }),
     },
     '../services/calendar.js': { isAShareLiveWatchNow: () => true },
+    '../services/positionSizing.js': { deriveRotationGateFromSentiment },
   });
   barLate.render({ onSentimentChange: (s) => lateEvents.push(s) });
   barLate.unmount();
@@ -188,10 +191,11 @@ test('MarketSentimentBar、PreMarketPanel 与 TradePage 行为防死循环、防
       computeAuctionSignalLead: () => null,
     },
     '../services/auction.js': { getAuctionTier: () => ({ tag: '平开', color: '#888' }) },
+    '../services/positionSizing.js': { evaluateIgnitionAuctionGate },
     '../services/utils.js': { f2: (n) => Number(n || 0).toFixed(2) },
     '../services/calendar.js': {
       isAShareTradeDay: () => true,
-      getCNClock: () => ({ mins: 560 }), // 09:20 默认展开表格
+      getCNClock: () => ({ mins: 560, dateStr: '2026-12-22' }), // 09:20 默认展开表格
       getUpcomingHolidayReminder: () => null,
       syncRemoteTradeCalendar: async () => {},
     },
@@ -222,6 +226,13 @@ test('MarketSentimentBar、PreMarketPanel 与 TradePage 行为防死循环、防
   const badgeText = JSON.stringify(textLeaves);
   assert.ok(badgeText.includes('未核验'), '未核验标的不得显示绿色安全');
   assert.ok(!badgeText.includes('安全'));
+
+  // Must-Fix 回归：起爆标的缺少真实 open (open=0) 时绝不能用 prevClose 兜底成 0.00% 误亮「起爆红开达标」
+  const treeNoOpen = pmHarness.render({
+    pool: [{ code: '601908', name: '京运通', planStrategy: 'ignition', signalDate: '2026-12-21', shares: 0, prevClose: 10.0, open: 0, price: 10.0 }],
+    onNoticeRisksChange: (items) => riskUpdates.push(items),
+  });
+  assert.ok(!JSON.stringify(treeNoOpen).includes('起爆红开达标'), '缺真实开盘价时不得误亮起爆红开达标');
 
   // 清空股池应重置 noticeRisks 为 {}
   pmHarness.render({ pool: [], onNoticeRisksChange: (items) => riskUpdates.push(items) });

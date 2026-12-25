@@ -418,17 +418,20 @@ async function evaluateLiveMacroGate(arg = {}) {
         : `指数处于下跌结构/破位下行（上证5日 ${sh.chg5d ?? 0}%）→ 开启天时严选硬过滤，禁盲目潜伏`;
     } else if (
       sh.structure === 'DOWNTREND' || isWarn(sh) || isWarn(zz) ||
-      sh.distributionDays?.riskLevel === 'SEVERE' || zz.distributionDays?.riskLevel === 'SEVERE'
+      sh.distributionDays?.riskLevel === 'SEVERE' || zz.distributionDays?.riskLevel === 'SEVERE' ||
+      sh.distributionDays?.riskLevel === 'HIGH' || zz.distributionDays?.riskLevel === 'HIGH'
     ) {
-      const severeDd = sh.distributionDays?.riskLevel === 'SEVERE' || zz.distributionDays?.riskLevel === 'SEVERE';
+      const heavyDd =
+        sh.distributionDays?.riskLevel === 'SEVERE' || zz.distributionDays?.riskLevel === 'SEVERE' ||
+        sh.distributionDays?.riskLevel === 'HIGH' || zz.distributionDays?.riskLevel === 'HIGH';
       level = 'WARN';
       regimeMode = sh.structure === 'DOWNTREND' ? 'BEAR_STRICT' : 'RANGE_SELECTIVE';
       regimeLabel = regimeMode === 'BEAR_STRICT'
         ? '🛡️ 大盘下行·逆势严选'
-        : severeDd
+        : heavyDd
           ? '🟠 派发密集预警·降档严选'
           : '⚖️ 大盘震荡·去弱留强';
-      text = severeDd
+      text = heavyDd
         ? `宽基近25日出现密集放量派发（上证 ${sh.distributionDays?.activeCount ?? '—'} 日 / 中证1000 ${zz.distributionDays?.activeCount ?? '—'} 日）→ 提前降半仓防见顶回撤`
         : sh.topDivergence
           ? '指数出现日线顶背离信号 → 仓位减半、禁追高，严防冲高回落'
@@ -557,6 +560,157 @@ function computeStockMacroMetrics(bars, curPrice, curChgPct, macroEnv) {
   return { chg5d, rs5d, rs1d, ma5, ma20, aboveMa20, isResilient, rightSideConfirm };
 }
 
+/**
+ * 680 日回溯验证的「五态结构分化期 (STRUCTURAL_ROTATION) 严选门禁」判定器（与 backend/limitup.py 严格同口径）
+ */
+function evaluateRotationStrictGate({
+  upRatioPct = null,
+  shDdRisk = 'UNAVAILABLE',
+  worstDdRisk = null,
+  envLevel = 'OK',
+  shStructure = 'RANGE',
+  regimeMode = null,
+  topDivergence = false,
+  bottomDivergence = false,
+} = {}) {
+  const hasBreadth =
+    upRatioPct !== null &&
+    upRatioPct !== undefined &&
+    upRatioPct !== '' &&
+    Number.isFinite(Number(upRatioPct));
+  const upPct = hasBreadth ? +Number(upRatioPct).toFixed(1) : null;
+  const shDd = String(shDdRisk || 'UNAVAILABLE').toUpperCase();
+  const worstDd = String(worstDdRisk || shDd).toUpperCase();
+  const lvl = String(envLevel || 'OK').toUpperCase();
+  const structUp = String(shStructure || 'RANGE').toUpperCase();
+  const regModeUp = String(regimeMode || '').toUpperCase();
+  const isDowntrend = structUp === 'DOWNTREND' || regModeUp === 'BEAR_STRICT';
+
+  let fiveState = 'STRUCTURAL_ROTATION';
+  let fiveStateLabel = '🎯 结构分化·主线抱团';
+  if (bottomDivergence && (lvl === 'BAD' || isDowntrend) && upPct !== null && upPct >= 50.0) {
+    fiveState = 'WASHOUT_BOUNCE';
+    fiveStateLabel = '🛟 冰点止跌修复';
+  } else if (lvl === 'BAD' || isDowntrend || (upPct !== null && upPct <= 28.0)) {
+    fiveState = 'BROAD_SELLOFF';
+    fiveStateLabel = bottomDivergence ? '🛟 冰点止跌观察' : '🌧️ 普跌下行·退潮期';
+  } else if (worstDd === 'HIGH' || worstDd === 'SEVERE' || topDivergence) {
+    fiveState = 'CLIMAX_TRANSITION';
+    fiveStateLabel = '⚠️ 高潮派发·强转弱拐点';
+  } else if (upPct !== null && upPct >= 65.0 && lvl === 'OK') {
+    fiveState = 'BROAD_RALLY';
+    fiveStateLabel = '🔥 普涨共振期';
+  }
+
+  const ddNormal = shDd === 'NORMAL';
+  // Fail-Closed：缺少全市场涨跌家数广度数据时绝不放行分化短线门禁（与 backend/limitup.py & positionSizing.js 严格同口径）
+  const breadthGe48 = upPct !== null && upPct >= 48.0;
+
+  let shortEnvOpen = false;
+  let shortGateLabel = '🛑 短线接力暂停';
+  let shortGateReason = '';
+  if (fiveState === 'BROAD_RALLY') {
+    shortEnvOpen = true;
+    shortGateLabel = '✅ 短线顺风放行';
+    shortGateReason = `全市场上涨占比 ${upPct}% 处于普涨共振期，短线前排正常参与`;
+  } else if (fiveState === 'STRUCTURAL_ROTATION') {
+    shortEnvOpen = Boolean(lvl !== 'BAD' && !isDowntrend && ddNormal && breadthGe48);
+    if (shortEnvOpen) {
+      shortGateLabel = '✅ 分化短线门禁放行';
+      shortGateReason = `满足 680 日验证双门禁（上证派发日 NORMAL + 上涨占比 ${upPct !== null ? `${upPct}% ≥ 48%` : '趋势达标'}），仅做主线或 RS5d≥+2.0% 且≥81分回踩标的`;
+    } else {
+      const reasons = [];
+      if (isDowntrend) reasons.push('指数处于下行结构');
+      if (!ddNormal) reasons.push(`上证派发日为 ${shDd} (需 NORMAL)`);
+      if (!breadthGe48) reasons.push(`上涨占比 ${upPct !== null ? `${upPct}% < 48%` : '广度不足'}`);
+      shortGateLabel = '🟠 分化短线收紧暂停';
+      shortGateReason = `结构分化期未达短线门禁（${reasons.join('、')}），暂停追涨开新仓，聚焦底仓倒T或抗跌起爆`;
+    }
+  } else {
+    shortEnvOpen = false;
+    shortGateLabel = '🛑 短线接力暂停';
+    shortGateReason = `当前处于${fiveStateLabel}（派发 ${worstDd}${upPct !== null ? ` · 上涨占比 ${upPct}%` : ''}），短线接力暂停避险`;
+  }
+
+  return {
+    fiveState,
+    fiveStateLabel,
+    upRatioPct: upPct,
+    shDistributionRisk: shDd,
+    worstDistributionRisk: worstDd,
+    ddNormal,
+    breadthGe48,
+    shortGateOpen: shortEnvOpen,
+    shortGateLabel,
+    shortGateReason,
+    ignitionRuleHint:
+      fiveState === 'BROAD_RALLY'
+        ? '起爆顺势：主线前排震仓与粘合标的正常按 1R 回踩布局'
+        : '起爆严选：仅聚焦热点主线或 RS5d≥+1.5%、评分≥80 且震仓点火或 RS5d≥+0.8% 的抗跌活口',
+  };
+}
+
+/**
+ * 核验单只短线候选股是否通过 680 日回溯验证的分化期严选门槛
+ */
+function evaluateShortCandidateRotation(cand = {}, rotationGate = null) {
+  const rg = rotationGate || {};
+  const bullOk = Boolean(cand.bull);
+  const ampVal = Number.isFinite(Number(cand.amp)) ? Number(cand.amp) : 0;
+  const ampOk = ampVal >= 3.8;
+  const rs5d = Number.isFinite(Number(cand.rs5d)) ? Number(cand.rs5d) : 0;
+  const score = Number.isFinite(Number(cand.score)) ? Number(cand.score) : 0;
+  const themeOrRsOk = Boolean(cand.isMainTheme || rs5d >= 2.0);
+  const scoreOk = score >= 81;
+
+  if (rg.fiveState === 'BROAD_RALLY') {
+    const pass = Boolean(bullOk && ampOk && score >= 75);
+    const missRally = [];
+    if (!bullOk) missRally.push('均线未成多头');
+    if (!ampOk) missRally.push(`振幅${ampVal.toFixed(1)}%<3.8%`);
+    if (score < 75) missRally.push(`得分${score}<75`);
+    return {
+      qualified: pass,
+      tag: pass ? '🔥 普涨顺势达标' : '⚪ 趋势/振幅偏弱',
+      reason: pass
+        ? '普涨共振期均线多头且振幅充足，可按回踩计划挂单'
+        : `普涨顺势未达标（${missRally.join('、')}），弹性受限`,
+    };
+  }
+  if (rg.fiveState === 'STRUCTURAL_ROTATION') {
+    if (!rg.shortGateOpen) {
+      return {
+        qualified: false,
+        tag: '🟠 环境门禁收紧',
+        reason: rg.shortGateReason || '分化期大盘派发日或上涨广度(<48%)未达标，短线严控出手',
+      };
+    }
+    const pass = Boolean(bullOk && ampOk && themeOrRsOk && scoreOk);
+    if (pass) {
+      return {
+        qualified: true,
+        tag: '🎯 分化严选达标',
+        reason: `通过分化期严选：派发NORMAL+广度≥48% + 多头排列 + 振幅${ampVal.toFixed(1)}% + ${cand.isMainTheme ? '热点主线' : `RS5d +${rs5d.toFixed(1)}%`} + ${score}分`,
+      };
+    }
+    const miss = [];
+    if (!bullOk) miss.push('非均线多头');
+    if (!ampOk) miss.push(`振幅${ampVal.toFixed(1)}%<3.8%`);
+    if (!themeOrRsOk) miss.push(`非主线且RS5d(${rs5d.toFixed(1)}%)<+2%`);
+    if (!scoreOk) miss.push(`得分${score}<81`);
+    return {
+      qualified: false,
+      tag: '⚠️ 分化未达严选',
+      reason: `结构分化期未达严选标准（${miss.join('、')}），建议仅观察不追买`,
+    };
+  }
+  return {
+    qualified: false,
+    tag: '🛑 拐点/退潮禁追',
+    reason: rg.shortGateReason || '高潮拐点或退潮下行期暂停短线接力',
+  };
+}
+
 module.exports = {
   analyzeIndexBars,
   analyzeDistributionDays,
@@ -564,4 +718,6 @@ module.exports = {
   evaluateLiveMacroGate,
   resolveMainThemeSectors,
   computeStockMacroMetrics,
+  evaluateRotationStrictGate,
+  evaluateShortCandidateRotation,
 };

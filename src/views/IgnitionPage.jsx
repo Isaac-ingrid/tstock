@@ -449,6 +449,8 @@ export default function IgnitionPage({
         if (!item.isMainTheme) return false;
       } else if (stageFilter === 'RESILIENT') {
         if (!item.isResilient) return false;
+      } else if (stageFilter === 'ROTATION_STRICT') {
+        if (!item.rotationStrictQualified) return false;
       } else if (stageFilter === 'RIGHT_CONFIRMED') {
         if (!item.rightSideConfirm) return false;
       } else if (stageFilter !== 'all' && item.stage !== stageFilter) {
@@ -1010,6 +1012,19 @@ export default function IgnitionPage({
                         handleAddInPlace(diagResult.code, {
                           strategyTag: '起爆',
                           strategy: 'ignition',
+                          signalDate:
+                            diagResult.date ||
+                            data?.date ||
+                            new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10),
+                          isMainTheme: Boolean(diagResult.isMainTheme),
+                          mainThemeName: diagResult.mainThemeName || '',
+                          rs5d: diagResult.rs5d,
+                          ignitionScore: diagResult.ignitionScore,
+                          stage: diagResult.stage,
+                          isIntradayIgniting: Boolean(diagResult.isIntradayIgniting),
+                          rotationStrictQualified: diagResult.rotationStrictQualified,
+                          rotationGateTag: diagResult.rotationGateTag,
+                          rotationGateReason: diagResult.rotationGateReason,
                           refPrice: diagResult.price,
                           stopPrice: diagResult.sop?.defensePrice,
                           targetPrice: diagResult.sop?.targetT1,
@@ -1225,6 +1240,22 @@ export default function IgnitionPage({
               {bRegime?.advice && (
                 <div className="ign-cmd-advice">{bRegime.advice}</div>
               )}
+              {(bRegime?.rotationRuleHint || breakoutItems.length > 0) && (
+                <div
+                  className="ign-cmd-advice"
+                  style={{
+                    marginTop: '3px',
+                    fontSize: '11.5px',
+                    color: bRegime?.mode === 'BULL_NORMAL' ? 'var(--sub)' : 'var(--warn-d)',
+                  }}
+                >
+                  <b>🎯 分化严选核验（达标 {breakoutItems.filter((x) => x.rotationStrictQualified).length}/{breakoutItems.length} 只）：</b>
+                  <span>
+                    {bRegime?.rotationRuleHint ||
+                      '聚焦热点主线或 RS5d≥+1.5%、起爆分≥80 且处于震仓点火或 RS5d≥+0.8% 的抗跌前排，规避5日时间止损磨损'}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="ign-cmd-controls">
@@ -1289,6 +1320,10 @@ export default function IgnitionPage({
                     },
                   ]
                 : []),
+              {
+                k: 'ROTATION_STRICT',
+                label: `🎯 分化严选 (${breakoutItems.filter((x) => x.rotationStrictQualified).length})`,
+              },
               {
                 k: 'RESILIENT',
                 label: `逆势抗跌 (${bCounts.resilientCount ?? breakoutItems.filter((x) => x.isResilient).length})`,
@@ -1537,6 +1572,19 @@ export default function IgnitionPage({
                             {item.entryModeLabel}
                           </span>
                         )}
+                        {!isRetiredRow && item.rotationGateTag && (
+                          <span
+                            className={`ign-badge-factor ${item.rotationStrictQualified ? 'is-safe' : ''}`}
+                            style={
+                              !item.rotationStrictQualified && bRegime?.mode !== 'BULL_NORMAL'
+                                ? { background: 'var(--warn-bg)', color: 'var(--warn-d)', borderColor: 'var(--warn-b)' }
+                                : undefined
+                            }
+                            title={item.rotationGateReason || ''}
+                          >
+                            {item.rotationGateTag}
+                          </span>
+                        )}
                       </div>
 
                       <div style={{ fontSize: '11.5px', color: isRetiredRow ? 'var(--text)' : 'var(--sub)', marginTop: '4px', lineHeight: 1.45 }}>
@@ -1649,9 +1697,19 @@ export default function IgnitionPage({
                           handleAddInPlace(item.code, {
                             strategyTag: item.dragonStars >= 4.0 ? `游龙${item.dragonStars}★` : '起爆',
                             strategy: 'ignition',
+                            signalDate:
+                              item.signalDate ||
+                              data?.date ||
+                              new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10),
                             dragonStars: item.dragonStars,
                             isMainTheme: item.isMainTheme,
                             mainThemeName: item.mainThemeName,
+                            rs5d: item.rs5d,
+                            ignitionScore: item.ignitionScore,
+                            isIntradayIgniting: Boolean(item.isIntradayIgniting),
+                            rotationStrictQualified: item.rotationStrictQualified,
+                            rotationGateTag: item.rotationGateTag,
+                            rotationGateReason: item.rotationGateReason,
                             refPrice: safePx,
                             stopPrice: safePx > 0 ? Number((safeFloor > 0 ? Math.max(safeFloor * 0.985, safePx * 0.945) : safePx * 0.955).toFixed(2)) : 0,
                             targetPrice: safePx > 0 ? Number((safePx * 1.05).toFixed(2)) : 0,
@@ -2558,6 +2616,10 @@ export default function IgnitionPage({
                               ? '尾盘'
                               : '起爆',
                             strategy: item.strategy || 'ignition',
+                            signalDate:
+                              item.signalDate ||
+                              data?.date ||
+                              new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10),
                             refPrice: item.refPrice,
                             stopPrice: sop.defensePrice,
                             targetPrice: sop.targetT1,

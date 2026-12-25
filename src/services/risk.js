@@ -9,6 +9,8 @@ export const SYSTEM_VIOLATION_TAGS = new Set([
   'averaging_down',
   'no_stoploss',
   'against_trend',
+  'overcap',
+  'single_overcap',
   'fomo_chase',
   'late_chase',
   'lone_wolf',

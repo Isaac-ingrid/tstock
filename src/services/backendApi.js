@@ -132,6 +132,63 @@ export async function triggerStrategySnapshot() {
   return await res.json();
 }
 
+/* 触发近 2.5~3 年跨周期五态环境回溯与 L2 影子标准账户仿真 */
+export async function runHistoricalBacktest({
+  days = 680,
+  universeSize = 180,
+  initialCapital = 100000,
+  riskPerTradePct = 1.5,
+  forceRefreshKlines = false,
+  timeoutMs = 310000,
+} = {}) {
+  const url = `${STOCK_API_BASE}/api/stock/perf_backtest_run`;
+  const effTimeout = Math.max(15000, Number(timeoutMs) || 310000);
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), effTimeout);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        days,
+        universeSize,
+        initialCapital,
+        riskPerTradePct,
+        forceRefreshKlines,
+      }),
+      signal: ctl.signal,
+    });
+    const rawText = await res.text();
+    let parsed = null;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok) {
+      const rawDetail = parsed?.detail;
+      const msg = Array.isArray(rawDetail)
+        ? rawDetail.map((item) => item?.msg || JSON.stringify(item)).join('；')
+        : typeof rawDetail === 'string' && rawDetail
+        ? rawDetail
+        : `跨周期回溯异常 (${res.status})`;
+      throw new Error(msg);
+    }
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('跨周期回溯服务返回非 JSON 响应，请检查后端或反向代理状态');
+    }
+    return parsed;
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      const sec = Math.round(effTimeout / 1000);
+      throw new Error(`跨周期回溯请求已超时（${sec}秒），后端可能仍在后台计算，请稍后刷新查看结果`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
 /* 起爆点挖掘双方向扫描：横盘多周期试盘起爆 + 板块深跌腰斩龙头抗跌抄底 */
 export async function fetchIgnitionPool({
   includeCyb = false,

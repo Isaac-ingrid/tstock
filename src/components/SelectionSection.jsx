@@ -335,6 +335,40 @@ export default function SelectionSection({
             {r.roleLabel}
           </span>
         )}
+        {r.rs5d != null && (
+          <span
+            style={{
+              fontSize: '10px',
+              padding: '1px 5px',
+              borderRadius: '4px',
+              fontFamily: 'var(--font-mono)',
+              fontVariantNumeric: 'tabular-nums',
+              background: r.rs5d >= 2.0 ? 'var(--up-bg)' : r.rs5d < 0 ? 'var(--down-bg)' : 'var(--surface2)',
+              color: r.rs5d >= 2.0 ? 'var(--up-d)' : r.rs5d < 0 ? 'var(--down-d)' : 'var(--sub)',
+              border: `1px solid ${r.rs5d >= 2.0 ? 'var(--up-b)' : r.rs5d < 0 ? 'var(--down-b)' : 'var(--line)'}`,
+              fontWeight: r.rs5d >= 2.0 ? 700 : 500,
+            }}
+            title={`近5日相对上证超额收益 ${r.rs5d >= 0 ? '+' : ''}${r.rs5d}%`}
+          >
+            RS{r.rs5d >= 0 ? '+' : ''}{Number(r.rs5d).toFixed(1)}%
+          </span>
+        )}
+        {r.rotationTag && (
+          <span
+            style={{
+              fontSize: '10px',
+              padding: '1px 5px',
+              borderRadius: '4px',
+              background: r.rotationStrictPass ? 'var(--safe-bg)' : 'var(--warn-bg)',
+              color: r.rotationStrictPass ? 'var(--safe-d)' : 'var(--warn-d)',
+              border: `1px solid ${r.rotationStrictPass ? 'var(--safe-b)' : 'var(--warn-b)'}`,
+              fontWeight: 700,
+            }}
+            title={r.rotationReason || ''}
+          >
+            {r.rotationTag}
+          </span>
+        )}
         {rTier && (
           <span
             className="sc-auc"
@@ -516,6 +550,24 @@ export default function SelectionSection({
                     : '下跌通道不存在踏空！严禁浮亏补仓摊平 · 建仓次日收绿直接割肉换票 · 连红3天必减仓/首阴清仓 · 已自动剔除看A做B后排补涨。'
                 )}
               </span>
+              {env.rotationGate && (
+                <span
+                  style={{
+                    width: '100%',
+                    paddingTop: '4px',
+                    marginTop: '2px',
+                    borderTop: '1px dashed var(--line2)',
+                    fontSize: '11.5px',
+                    color: 'var(--text)',
+                  }}
+                >
+                  <b>🔬 五态分化门禁（{env.rotationGate.fiveStateLabel}）：</b>
+                  <b style={{ color: env.rotationGate.shortGateOpen ? 'var(--safe-d)' : 'var(--warn-d)', marginRight: '4px' }}>
+                    {env.rotationGate.shortGateLabel}
+                  </b>
+                  <span>{env.rotationGate.shortGateReason}</span>
+                </span>
+              )}
             </div>
 
             {/* 短线候选芯片群 */}

@@ -7,6 +7,7 @@ import ChartCanvas from './ChartCanvas.jsx';
 import TechAndResearchSection from './TechAndResearchSection.jsx';
 import RiskConfirmCard from './RiskConfirmCard.jsx';
 import { evaluateChannelHoldingDiscipline, evaluatePreTradeHolidayGuard, evaluatePreTradeDisciplineGuard } from '../services/risk.js';
+import { computeOneRSizing } from '../services/positionSizing.js';
 
 export const MODE_BADGE = {
   BUY: ['buy', '正T'],
@@ -21,6 +22,9 @@ export default function StockCard({
   isCur = true,
   tradeLogs,
   tiltState = null,
+  sentiment = null,
+  wbLatest = null,
+  trustGates = null,
   availableCash = null,
   posRules = null,
   totalAssets = 100000,
@@ -320,8 +324,40 @@ export default function StockCard({
       overrideTags.push(...preDiscGuard.violationTags);
     }
 
+    // 与 QuickTModal 同源：强制接入「L0~L3 策略可信度 × 五态市场分化门禁 × 起爆09:25竞价红开门禁」三因子校验
+    const buySizing = computeOneRSizing({
+      stock,
+      calcSnap: c,
+      entryPrice: inputBuyPx,
+      stopPrice: c?.stop || stock?.manual?.stop || stock?.stopPrice || 0,
+      totalAssets,
+      availableCash,
+      currentMktVal: effectiveCurrentMkt,
+      allowedCapPct,
+      posRules,
+      sentiment,
+      wbLatest,
+      trustGates,
+    });
+    if (buySizing.rPolicy?.hasContext) {
+      if (buySizing.effectiveR <= 0) {
+        warnings.push(
+          `【三因子准入 0R 拦截】${buySizing.rPolicy.reason || '当前策略处于 L0 冻结/市场红灯/起爆竞价拒单，暂停新开仓'}`
+        );
+        overrideTags.push('against_trend');
+      } else {
+        const qEval = buySizing.evalForQty(inputBuyQty);
+        if (qEval?.exceedsEffectiveR) {
+          warnings.push(
+            `【准入系数超限】当前建议上限 ${buySizing.effectiveR}R（约 ${buySizing.recommendedShares} 股），本次输入 ${inputBuyQty} 股风险达 ${qEval.actualRiskR}R`
+          );
+          overrideTags.push('overcap');
+        }
+      }
+    }
+
     if (warnings.length) {
-      setBuyRiskGate({ hardErrors: [], warnings, overrideTags });
+      setBuyRiskGate({ hardErrors: [], warnings, overrideTags: Array.from(new Set(overrideTags)) });
       return;
     }
     commitBuyWithTags([]);

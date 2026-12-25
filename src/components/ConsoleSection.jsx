@@ -27,6 +27,8 @@ export default function ConsoleSection({
   pool = [],
   tailActives = [],
   sentiment = null,
+  wbLatest = null,
+  trustGates = null,
   noticeRisks = {},
   posRules: externalPosRules = null,
   tiltState = null,
@@ -699,7 +701,10 @@ export default function ConsoleSection({
                 stocks={catStocks}
                 tradeLogs={tradeLogs}
                 totalAssets={totalAssetsNum}
+                availableCash={cash}
                 sentiment={sentiment}
+                wbLatest={wbLatest}
+                trustGates={trustGates}
                 noticeRisks={noticeRisks}
                 posRules={posRules}
                 tiltState={tiltState}
@@ -837,6 +842,9 @@ export default function ConsoleSection({
               isCur={true}
               tradeLogs={tradeLogs}
               tiltState={tiltState}
+              sentiment={sentiment}
+              wbLatest={wbLatest}
+              trustGates={trustGates}
               availableCash={cash}
               posRules={posRules}
               totalAssets={totalAssetsNum}
@@ -870,6 +878,9 @@ export default function ConsoleSection({
               isCur={true}
               tradeLogs={tradeLogs}
               tiltState={tiltState}
+              sentiment={sentiment}
+              wbLatest={wbLatest}
+              trustGates={trustGates}
               availableCash={cash}
               posRules={posRules}
               totalAssets={totalAssetsNum}

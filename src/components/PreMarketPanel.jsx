@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { fetchBatchNoticeRisk, computeAuctionSignalLead } from '../services/api.js';
 import { getAuctionTier } from '../services/auction.js';
+import { evaluateIgnitionAuctionGate } from '../services/positionSizing.js';
 import { f2 } from '../services/utils.js';
 import {
   isAShareTradeDay,
@@ -117,17 +118,34 @@ export default function PreMarketPanel({
 
   // 集合竞价速览行（持仓排前，融合 09:20 锁单未匹配抢筹与弱转强先导信号）
   const auctionRows = useMemo(() => {
+    const todayDateStr = String(getCNClock()?.dateStr || '').slice(0, 10);
     return (pool || [])
       .map((s) => {
         const code6 = String(s.code || '').padStart(6, '0');
         const pc = +s.prevClose || 0;
-        const open = +s.open || +s.price || pc;
+        const realOpen = +s.open || 0;
+        const open = realOpen || +s.price || pc;
         const px = +s.price || pc;
         const gapPct = pc > 0 && open > 0 ? ((open - pc) / pc) * 100 : 0;
+        const realGapPct = pc > 0 && realOpen > 0 ? ((realOpen - pc) / pc) * 100 : null;
         const chgPct = pc > 0 && px > 0 ? ((px - pc) / pc) * 100 : 0;
         const tier = getAuctionTier(gapPct);
         const aucLead = computeAuctionSignalLead(s);
         const isHolding = (s.shares || 0) > 0;
+        const rawSigDate = String(s.signalDate || s.ignitionMeta?.signalDate || '').trim().slice(0, 10);
+        const isSameDaySignal = Boolean(
+          /^\d{4}-\d{2}-\d{2}$/.test(rawSigDate) &&
+            /^\d{4}-\d{2}-\d{2}$/.test(todayDateStr) &&
+            rawSigDate >= todayDateStr
+        );
+        // 严禁把缺开盘价的 prevClose/price 兜底成 0.00% 假红开，亦不误判 T0 当日新入池信号
+        const ignAuctionGate =
+          !isHolding && !isSameDaySignal && realGapPct !== null
+            ? evaluateIgnitionAuctionGate(
+                { ...s, prevClose: pc, open: realOpen },
+                { auctionOpenPct: realGapPct, ignoreSessionWindow: true }
+              )
+            : null;
         const nInfo = noticeData?.items?.[code6] || null;
         return {
           code6,
@@ -141,6 +159,7 @@ export default function PreMarketPanel({
           chgPct,
           tier,
           aucLead,
+          ignAuctionGate,
           nInfo,
         };
       })
@@ -370,6 +389,21 @@ export default function PreMarketPanel({
                     </td>
                     <td className="num">{r.vr > 0 ? `${r.vr.toFixed(2)}x` : '—'}</td>
                     <td>
+                      {r.ignAuctionGate && (
+                        <span
+                          className="pm-tier-pill"
+                          style={{
+                            marginRight: '5px',
+                            fontWeight: 800,
+                            color: r.ignAuctionGate.color,
+                            borderColor: r.ignAuctionGate.border,
+                            background: r.ignAuctionGate.bg,
+                          }}
+                          title={r.ignAuctionGate.tip}
+                        >
+                          {r.ignAuctionGate.tag}
+                        </span>
+                      )}
                       {r.aucLead?.tag && (
                         <span
                           className="pm-tier-pill"
@@ -392,7 +426,9 @@ export default function PreMarketPanel({
                         {r.tier.tag}
                       </span>
                       <span className="pm-tier-tip">
-                        {r.aucLead?.desc
+                        {r.ignAuctionGate?.tip
+                          ? r.ignAuctionGate.tip
+                          : r.aucLead?.desc
                           ? r.aucLead.desc
                           : r.gapPct >= 5
                           ? '高开防兑现，冲高不板先倒T'

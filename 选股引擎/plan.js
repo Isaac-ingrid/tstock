@@ -22,7 +22,40 @@ const date = process.argv[2] || new Date().toLocaleDateString('sv-SE', { timeZon
 const picks = JSON.parse(fs.readFileSync(path.join(LEDGER, `picks-${date}.json`), 'utf8'));
 
 const { fetchDailyKline } = require('./vwap');
-const { evaluateLiveMacroGate, computeStockMacroMetrics } = require('./macro_gate');
+const {
+  evaluateLiveMacroGate,
+  computeStockMacroMetrics,
+  evaluateRotationStrictGate,
+  evaluateShortCandidateRotation,
+} = require('./macro_gate');
+
+function loadSnapshotBreadthUpRatio(targetDate) {
+  const closePath = path.join(LEDGER, `close-${targetDate}.json`);
+  if (!fs.existsSync(closePath)) return null;
+  try {
+    const jd = JSON.parse(fs.readFileSync(closePath, 'utf8'));
+    const rows = Array.isArray(jd?.rows) ? jd.rows : [];
+    if (rows.length < 200) return null;
+    let up = 0;
+    let valid = 0;
+    for (const r of rows) {
+      const rawPx = r?.[2];
+      const rawChg = r?.[3];
+      if (rawPx === null || rawPx === undefined || rawPx === '' || rawChg === null || rawChg === undefined || rawChg === '') {
+        continue;
+      }
+      const px = Number(rawPx);
+      const chg = Number(rawChg);
+      if (px > 0 && Number.isFinite(chg)) {
+        valid += 1;
+        if (chg > 0) up += 1;
+      }
+    }
+    return valid >= 200 ? +((up / valid) * 100).toFixed(1) : null;
+  } catch {
+    return null;
+  }
+}
 
 async function kline(code, n = 70) {
   const raw = await fetchDailyKline(code, n + 10);
@@ -43,6 +76,21 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
   const envLevel = liveGate.level || 'OK';
   const envText = `${liveGate.regimeLabel || ''} · ${liveGate.text || ''}`;
   const iClose = liveGate.idx, iMa20 = liveGate.ma20, iMa60 = liveGate.ma60;
+  const snapUpRatio = loadSnapshotBreadthUpRatio(date);
+  const shDdRisk = liveGate.distributionDays?.sh?.riskLevel || 'UNAVAILABLE';
+  const zzDdRisk = liveGate.distributionDays?.zz?.riskLevel || shDdRisk;
+  const ddOrder = { SEVERE: 4, HIGH: 3, CAUTION: 2, NORMAL: 1, UNAVAILABLE: 0 };
+  const worstDdRisk = (ddOrder[zzDdRisk] || 0) > (ddOrder[shDdRisk] || 0) ? zzDdRisk : shDdRisk;
+  const rotationGate = evaluateRotationStrictGate({
+    upRatioPct: snapUpRatio,
+    shDdRisk,
+    worstDdRisk,
+    envLevel,
+    shStructure: liveGate.shStructure,
+    regimeMode: liveGate.regimeMode,
+    topDivergence: liveGate.topDivergence,
+    bottomDivergence: liveGate.bottomDivergence,
+  });
 
   const rows = [];
   for (const p of cands) {
@@ -72,18 +120,45 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
     const sell2 = expOpen * (1 + T2 / 100);
     const stop = expOpen * (1 - STOP / 100);
     const posPct = p.verdict === '可做' ? 30 : p.verdict === '小做' ? 15 : 0;
-    const pos = envLevel === 'WARN' ? Math.round(posPct / 2) : envLevel === 'BAD' ? 0 : posPct;
+    let pos = envLevel === 'WARN' ? Math.round(posPct / 2) : envLevel === 'BAD' ? 0 : posPct;
 
-    // 综合放行判定（结合大盘上升/下跌通道切换执行口令；明确区分有底仓做T与无底仓T+1隔夜开仓）
+    // 综合放行判定（结合大盘上升/下跌通道切换执行口令；硬否决标的必须同步将新开仓位归零）
     let action = envLevel === 'OK' ? '按计划挂单（顺均线格局·无底仓T+1次日方可卖）' : '按计划挂单（弱势轻仓·T+1次日收绿必砍）';
-    if (envLevel === 'BAD') action = '暂停（环境否决正T）';
-    else if (g2.c === 'bad') action = '只做倒T';
-    else if (g1.c === 'wait') action = '放弃（振幅不足）';
-    else if (pos === 0) action = '观察，不挂单';
+    if (envLevel === 'BAD') {
+      action = '暂停（环境否决正T）';
+      pos = 0;
+    } else if (g2.c === 'bad') {
+      action = '只做倒T';
+      pos = 0;
+    } else if (g1.c === 'wait') {
+      action = '放弃（振幅不足）';
+      pos = 0;
+    } else if (pos === 0) {
+      action = '观察，不挂单';
+    }
 
     const stockChg1d = prev.close > 0 ? ((pc - prev.close) / prev.close) * 100 : 0;
     const macroMetrics = computeStockMacroMetrics(bars, pc, stockChg1d, liveGate);
     const isMainTheme = p.isMainTheme ?? ['HOT', 'ACTIVE', 'A', 'B'].includes(String(p.sectorTier || '').toUpperCase());
+    const rotAudit = evaluateShortCandidateRotation(
+      { score: p.score, bull, amp: +amp.toFixed(2), isMainTheme, rs5d: macroMetrics.rs5d },
+      rotationGate
+    );
+    let finalPos = pos;
+    if (
+      rotationGate.fiveState !== 'BROAD_RALLY' &&
+      !rotAudit.qualified &&
+      finalPos > 0 &&
+      action.startsWith('按计划挂单')
+    ) {
+      if (!rotationGate.shortGateOpen) {
+        finalPos = 0;
+        action = `观察，不挂单（${rotAudit.tag}）`;
+      } else {
+        finalPos = Math.min(finalPos, 10);
+        action = `轻仓回踩观察（${rotAudit.tag}）`;
+      }
+    }
 
     rows.push({
       code: p.code, name: p.name, score: p.score, verdict: p.verdict,
@@ -97,6 +172,9 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
       rs1d: macroMetrics.rs1d,
       isResilient: macroMetrics.isResilient,
       rightSideConfirm: macroMetrics.rightSideConfirm,
+      rotationStrictPass: rotAudit.qualified,
+      rotationTag: rotAudit.tag,
+      rotationReason: rotAudit.reason,
       regimeMode: liveGate.regimeMode,
       leaderRole: p.leaderRole || '',
       roleLabel: p.roleLabel || '',
@@ -107,40 +185,56 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
       pullback: p.pullback ?? null,
       expOpen: +expOpen.toFixed(2), sell1: +sell1.toFixed(2), sell2: +sell2.toFixed(2), stop: +stop.toFixed(2),
       t1Note: '无底仓新开仓受A股T+1约束，买入当日不可卖出/止损，卖点与止损自次日开盘生效',
-      pos, action, g1, g2, g3,
+      pos: finalPos, action, g1, g2, g3,
     });
   }
 
-  rows.sort((a, b) => b.score - a.score || b.pos - a.pos);
+  const rowTierPriority = (r) =>
+    r.action.startsWith('按计划挂单') ? 2 : r.action.startsWith('轻仓回踩观察') ? 1 : 0;
+  rows.sort((a, b) => rowTierPriority(b) - rowTierPriority(a) || b.score - a.score || b.pos - a.pos);
 
-  // 总仓位归一：严格遵循环境总仓上限（OK 80% / WARN 50% / BAD 0%），单票上限 30%，杜绝多只标的合计超 100%
-  const maxTotalPos = envLevel === 'OK' ? 80 : envLevel === 'WARN' ? 50 : 0;
-  const activeRows = rows.filter((r) => r.pos > 0 && r.action.startsWith('按计划挂单'));
-  activeRows.forEach((r) => {
-    r.pos = Math.min(30, Math.max(0, Math.floor(r.pos / 5) * 5));
-  });
-  const rawTotalPos = activeRows.reduce((acc, r) => acc + r.pos, 0);
-  if (rawTotalPos > maxTotalPos && maxTotalPos > 0) {
-    const scale = maxTotalPos / rawTotalPos;
-    activeRows.forEach((r) => {
-      r.pos = Math.min(30, Math.floor((r.pos * scale) / 5) * 5);
+  // 总仓位归一：与后端五态口径对齐（OK 80% / WARN 40% / BAD 0%），单票上限 30%；
+  // 严格优先保障通过严选的「按计划挂单」标的额度，仅将剩余额度分给「轻仓回踩观察」，超限时先削减观察股绝不淘汰合规挂单股
+  const maxTotalPos = envLevel === 'OK' ? 80 : envLevel === 'WARN' ? 40 : 0;
+  const planRows = rows.filter((r) => r.pos > 0 && r.action.startsWith('按计划挂单'));
+  const watchRows = rows.filter((r) => r.pos > 0 && r.action.startsWith('轻仓回踩观察'));
+  const normalizeTier = (list, cap) => {
+    list.forEach((r) => {
+      r.pos = Math.min(30, Math.max(0, Math.floor(r.pos / 5) * 5));
     });
-    // 若因向下取整后仍超出上限（或数量过多），按得分倒序从尾部削减至总仓位严格 <= maxTotalPos
-    let sumPos = activeRows.reduce((acc, r) => acc + r.pos, 0);
-    for (let i = activeRows.length - 1; i >= 0 && sumPos > maxTotalPos; i--) {
-      const cut = Math.min(activeRows[i].pos, sumPos - maxTotalPos);
-      const cutRounded = Math.ceil(cut / 5) * 5;
-      const actualCut = Math.min(activeRows[i].pos, cutRounded);
-      activeRows[i].pos -= actualCut;
-      sumPos -= actualCut;
-    }
-    activeRows.forEach((r) => {
-      if (r.pos <= 0) {
+    if (cap <= 0) {
+      list.forEach((r) => {
         r.pos = 0;
         r.action = '观察，不挂单（总仓位已满）';
+      });
+      return 0;
+    }
+    const rawSum = list.reduce((acc, r) => acc + r.pos, 0);
+    if (rawSum > cap) {
+      const scale = cap / rawSum;
+      list.forEach((r) => {
+        r.pos = Math.min(30, Math.floor((r.pos * scale) / 5) * 5);
+      });
+      let sumPos = list.reduce((acc, r) => acc + r.pos, 0);
+      for (let i = list.length - 1; i >= 0 && sumPos > cap; i--) {
+        const cut = Math.min(list[i].pos, sumPos - cap);
+        const cutRounded = Math.ceil(cut / 5) * 5;
+        const actualCut = Math.min(list[i].pos, cutRounded);
+        list[i].pos -= actualCut;
+        sumPos -= actualCut;
       }
-    });
-  }
+      list.forEach((r) => {
+        if (r.pos <= 0) {
+          r.pos = 0;
+          r.action = '观察，不挂单（总仓位已满）';
+        }
+      });
+    }
+    return list.reduce((acc, r) => acc + r.pos, 0);
+  };
+  const usedPlanPos = normalizeTier(planRows, maxTotalPos);
+  const remWatchCap = Math.max(0, maxTotalPos - usedPlanPos);
+  normalizeTier(watchRows, remWatchCap);
   const active = rows.filter((r) => r.pos > 0 && r.action.startsWith('按计划挂单'));
 
   for (const x of envIdx) {
@@ -174,6 +268,8 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
         shChg5d: liveGate.shChg5d,
         bottomDivergence: liveGate.bottomDivergence,
         topDivergence: liveGate.topDivergence,
+        distributionDays: liveGate.distributionDays || null,
+        rotationGate,
         text: envText,
         channelMode,
         channelGuide,
