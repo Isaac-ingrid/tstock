@@ -1,3 +1,4 @@
+import { protectedStop } from './inventory.js';
 /* ============================================================
    A股做T执行台 · 行情数据与技术分析引擎 (api.js)
    ============================================================ */
@@ -2048,7 +2049,7 @@ export function calc(s){
   const tp2Pct = Math.max(0.045, (effGrid * 3.5) / 100);
   const tp1  = clampPx(Math.max(inA * (1 + tp1Pct), tValidOutPx)); // 正T第一止盈（保底覆盖税费+0.8%净利）
   const tp2  = clampPx(Math.max(tp1 * 1.012, inA * (1 + tp2Pct))); // 正T第二止盈（恒高于 tp1）
-  const customStopPx = +s.stopPrice > 0 ? +s.stopPrice : 0;
+  const customStopPx = protectedStop(s, +s.stopPrice > 0 ? +s.stopPrice : 0);
   const slA  = customStopPx > 0 ? customStopPx : clampPx(inA * (1 - effStop));
   const slB  = clampPx(inB * (1 - effStop));
   const fly  = clampPx(outA * (1 + FLY));               // 卖飞线

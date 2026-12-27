@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { f2, pct, money, toastOk, toastWarn, toastErr } from '../services/utils.js';
+import { tailInventory } from '../services/inventory.js';
+import { todayStr, f2, pct, money, toastOk, toastWarn, toastErr } from '../services/utils.js';
 import { getUpcomingHolidayReminder, syncRemoteTradeCalendar, getCNClock, isAShareTradeDay } from '../services/calendar.js';
 import { evaluatePreTradeHolidayGuard, loadPosRules } from '../services/risk.js';
 import { computeOneRSizing, resolvePositionRMultiplier } from '../services/tradingSystem.js';
@@ -23,6 +24,7 @@ export default function TailSection({
   allowedCapPct = 80,
   posRules = null,
   actives = [],
+  tradeLogs = [],
   wbLatest,
   sentiment = null,
   trustGates = null,
@@ -257,7 +259,7 @@ export default function TailSection({
     if (!(px > 0) || !(qty >= 100) || qty % 100 !== 0) {
       toastWarn(
         sizingSnap?.rPolicy?.hasContext && sizingSnap.effectiveR <= 0
-          ? '🛑 当前处于 0R 暂停开仓期（默认股数已置 0）；若确需补录真实成交，请先输入 100 股整数倍股数'
+          ? '🛑 当前处于 0R 暂停开仓期（默认股数已置 0）；若确需补录真实成交，请进入台账对账'
           : '请输入有效的尾盘买入价格与 100 股整数倍股数'
       );
       return;
@@ -266,10 +268,7 @@ export default function TailSection({
     const confirmBlocks = [];
     if (sizingSnap?.rPolicy?.hasContext) {
       if (sizingSnap.effectiveR <= 0) {
-        confirmBlocks.push(
-          `🛑【五态门禁/可信度 0R 暂停提示】${sizingSnap.rPolicy.reason || '当前市场阶段与策略准入建议暂停尾盘新开仓'}（强行建仓将记入逆势越权）`
-        );
-        extraOverrideTags.push('against_trend');
+        return toastWarn(sizingSnap.rPolicy.reason || '0R 暂停尾盘开仓');
       } else {
         const qEval = sizingSnap.evalForQty(qty);
         if (qEval?.exceedsEffectiveR) {
@@ -625,6 +624,7 @@ export default function TailSection({
           </h4>
           <div className="tail-active-grid">
             {actives.map((act) => {
+              const { isFirstDayLocked: locked, lockReason } = tailInventory(act, tradeLogs, todayStr(now));
               const code6 = String(act.code || '').padStart(6, '0');
               const livePx = +act.price > 0 ? +act.price : +act.cost;
               const exitVal = exitPrices[act.id] !== undefined ? exitPrices[act.id] : livePx;
@@ -721,10 +721,12 @@ export default function TailSection({
                       <button
                         type="button"
                         className="primary"
+                        disabled={locked}
                         onClick={() => onExecTailExit(act, parseFloat(exitVal) || livePx)}
                         style={{ padding: '5px 12px', fontSize: '12px', minHeight: '32px', borderRadius: '6px' }}
                       >
-                        ⚡ 平仓回笼现金
+                        {locked ? <span className="badge">{lockReason === 'NON_TRADE_DAY' ? '🔒 非交易日休市'
+                          : lockReason === 'SAME_DAY_T0' ? '🔒 当日建仓 · T+1 锁仓' : '🔒 建仓日缺失 · 请核账'}</span> : '⚡ 平仓回笼现金'}
                       </button>
                     </div>
                   </div>
@@ -1057,7 +1059,7 @@ export default function TailSection({
                     {isTiltLocked
                       ? '🔒 熔断期禁开尾盘仓'
                       : tailOneR.rPolicy?.hasContext && tailOneR.effectiveR <= 0
-                      ? '🛑 0R暂停期 · 强买需确认'
+                      ? '🛑 0R暂停期 · 禁止开仓'
                       : candHolidayGuard.willExceedCap
                       ? '🟨 节前超上限 · 二次确认建仓'
                       : '🚀 一键执行尾盘潜伏建仓'}

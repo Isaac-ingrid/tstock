@@ -247,8 +247,6 @@ export default function StockCard({
   const isTiltLocked = Boolean(tiltState?.isLocked);
 
   const commitBuyWithTags = (overrideTags = []) => {
-    const estBuyAmt = Math.round((inputBuyQty * inputBuyPx) * 100) / 100;
-    const estFee = calculateAShareFees({ side: 'buy', buyAmt: estBuyAmt }).buyFee;
     if (onBuyStock) {
       const ok = onBuyStock({
         stock,
@@ -259,10 +257,7 @@ export default function StockCard({
       });
       if (ok === false) return;
     } else {
-      const newShares = oldShares + inputBuyQty;
-      const newCost = Math.round(((oldShares * oldCost + estBuyAmt + estFee) / newShares) * 100) / 100;
-      onUpdateStock({ ...stock, shares: newShares, cost: newCost });
-      toastOk(`🎯 【${stock.name}】买入成功：${inputBuyQty} 股，最新均价 ¥${f2(newCost)}`);
+      return toastErr('交易门卫未连接，暂停买入');
     }
     setBuyRiskGate(null);
     setBuyQtyStr('');
@@ -341,10 +336,7 @@ export default function StockCard({
     });
     if (buySizing.rPolicy?.hasContext) {
       if (buySizing.effectiveR <= 0) {
-        warnings.push(
-          `【三因子准入 0R 拦截】${buySizing.rPolicy.reason || '当前策略处于 L0 冻结/市场红灯/起爆竞价拒单，暂停新开仓'}`
-        );
-        overrideTags.push('against_trend');
+        return setBuyRiskGate({ hardErrors: [buySizing.rPolicy.reason || '0R 暂停新开仓'], warnings: [], overrideTags: [] });
       } else {
         const qEval = buySizing.evalForQty(inputBuyQty);
         if (qEval?.exceedsEffectiveR) {
@@ -930,7 +922,8 @@ export default function StockCard({
                     borderRadius: '5px',
                     cursor: 'pointer'
                   }}
-                  onClick={() => onOpenQuickT(stock, '直接卖出', f2(pxNow), todayT.sellableShares || stock.shares || 100)}
+                  disabled={!todayT.sellableShares}
+                  onClick={() => onOpenQuickT(stock, '直接卖出', f2(pxNow), todayT.sellableShares)}
                   title="执行快速市价挂单止盈/抢跑"
                 >
                   📤 快速卖出止盈
@@ -1506,7 +1499,8 @@ export default function StockCard({
 
                 {/* 卖出/减仓/清仓按钮：减仓默认带入半仓可用股数，清仓带入全部可用股数 */}
                 {hasHoldings && (() => {
-                  const availSell = todayT.sellableShares > 0 ? todayT.sellableShares : stock.shares;
+                  const availSell = todayT.sellableShares;
+                  if (!availSell) return null;
                   const halfSell = availSell >= 200 ? Math.floor(availSell / 200) * 100 : availSell;
                   return (
                   <>
@@ -1798,7 +1792,7 @@ export default function StockCard({
             <div className="k">
               <span>正T 有效止盈（扣税费净利垫）</span>
               {!buyLockedNow && (
-                <button className="pill-act" onClick={() => onOpenQuickT(stock, '正T', f2(c.tp1))}>⚡ 记止盈</button>
+                <button className="pill-act" disabled={!todayT.sellableShares} onClick={() => onOpenQuickT(stock, '直接卖出', f2(c.tp1), todayT.sellableShares >= 200 ? Math.floor(todayT.sellableShares / 200) * 100 : todayT.sellableShares)}>⚡ 记止盈</button>
               )}
             </div>
             <div className="v">{f2(c.tp1)} / {f2(c.tp2)}</div>
@@ -1808,7 +1802,7 @@ export default function StockCard({
             <div className="k">
               <span>正T 止损（动态ATR防守）</span>
               {!buyLockedNow && (
-                <button className="pill-act" onClick={() => onOpenQuickT(stock, '正T', f2(c.slA))}>⚡ 记止损</button>
+                <button className="pill-act" disabled={!todayT.sellableShares} onClick={() => onOpenQuickT(stock, '直接卖出', f2(c.slA), todayT.sellableShares)}>⚡ 记止损</button>
               )}
             </div>
             <div className="v">{f2(c.slA)} / {f2(c.slB)}</div>

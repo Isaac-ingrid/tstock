@@ -327,6 +327,19 @@ def save_user_vault(
         raise ValueError(f"自选/持仓标的数超过上限 ({MAX_VAULT_POOL})")
     slim_pool = [item for item in (_slim_stock_item(x) for x in raw_pool) if item is not None]
     logs = payload.get("logs") if isinstance(payload.get("logs"), list) else []
+    # Snapshots already contain the final cash balance. Never replay log deltas.
+    by_event: Dict[str, dict] = {}
+    unique_logs = []
+    for log in logs:
+        event = log.get("eventId") if isinstance(log, dict) else None
+        if isinstance(event, str) and event:
+            if event in by_event:
+                if by_event[event] != log:
+                    raise ValueError("同一成交编号内容冲突，请核对交割单")
+                continue
+            by_event[event] = log
+        unique_logs.append(log)
+    logs = unique_logs
     if len(logs) > MAX_VAULT_LOGS:
         raise ValueError(f"交易台账条数超过上限 ({MAX_VAULT_LOGS})")
     tail_actives = payload.get("tailActives") if isinstance(payload.get("tailActives"), list) else []
@@ -380,18 +393,18 @@ def save_user_vault(
             except Exception:
                 existing = None
 
+        if expected_revision is not None and expected_revision != existing_rev:
+            return {
+                "ok": False,
+                "guarded": True,
+                "conflict": True,
+                "username": u,
+                "revision": existing_rev,
+                "reason": f"检测到另一设备已更新云金库（云端版本 v{existing_rev} ≠ 本地 v{expected_revision}），已拦截覆盖写入",
+                "existingSummary": _compute_vault_summary(existing),
+                "vault": existing,
+            }
         if existing is not None and not force:
-            if expected_revision is not None and expected_revision < existing_rev:
-                return {
-                    "ok": False,
-                    "guarded": True,
-                    "conflict": True,
-                    "username": u,
-                    "revision": existing_rev,
-                    "reason": f"检测到另一设备已更新云金库（云端版本 v{existing_rev} > 本地 v{expected_revision}），已拦截覆盖写入",
-                    "existingSummary": _compute_vault_summary(existing),
-                    "vault": existing,
-                }
             existing_summary = _compute_vault_summary(existing)
             if (
                 existing_summary["logCount"] > 0 or existing_summary["snapshotCount"] > 0

@@ -79,7 +79,10 @@ export function savePosRules(next) {
 
 export function getAllowedPosCap(sentiment, rules) {
   const r = rules || DEFAULT_POS_RULES;
-  const valve = sentiment?.riskValve || 'GREEN';
+  const valve = sentiment?.riskValve;
+  if (!['GREEN', 'YELLOW', 'RED'].includes(valve)) {
+    return { valve: 'RED', capPct: 0, allowNewEntry: false, isDegraded: true, label: '天时总阀未就绪，暂停新开仓' };
+  }
   let emotionCap = r.greenMaxPct;
   let label = '绿灯进攻上限';
   if (valve === 'RED') {

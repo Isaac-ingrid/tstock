@@ -12,6 +12,7 @@ export default function TailPage({
   allowedCapPct = 80,
   posRules = null,
   actives,
+  tradeLogs,
   wbLatest,
   sentiment = null,
   trustGates = null,
@@ -36,6 +37,7 @@ export default function TailPage({
         allowedCapPct={allowedCapPct}
         posRules={posRules}
         actives={actives}
+        tradeLogs={tradeLogs}
         wbLatest={wbLatest}
         sentiment={sentiment}
         trustGates={trustGates}

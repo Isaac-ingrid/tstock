@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { tailInventory } from '../services/inventory.js';
 import { f2, money, todayStr, getTodayTStatus, toastWarn, playAlertTone, calculateAShareFees, isValidAShareLot } from '../services/utils.js';
 import { getCNClock, getUpcomingHolidayReminder, getTradingClockSnapshot, syncRemoteTradeCalendar } from '../services/calendar.js';
 import { calc, computeLeadingMomentum } from '../services/api.js';
@@ -70,7 +71,7 @@ function QuickTModalInner({
   const isVirtualTailOnly = Boolean(stock?.isTailActive && !stock?.inPool);
   const todayT = isVirtualTailOnly
     ? (() => {
-        const unlocked = !stock.entryDate || String(stock.entryDate) < todayStr();
+        const unlocked = tailInventory(stock, tradeLogs, todayStr()).sellableShares > 0;
         return {
           sellableShares: unlocked ? totalHeld : 0,
           t1LockedShares: unlocked ? 0 : totalHeld,
@@ -104,6 +105,7 @@ function QuickTModalInner({
   })();
 
   const [dir, setDir] = useState(resolvedInitDir);
+  const [tp1Fill, setTp1Fill] = useState(false);
   const [riskGate, setRiskGate] = useState(null);
 
   const isInitSell = resolvedInitDir === '直接卖出';
@@ -305,11 +307,8 @@ function QuickTModalInner({
         warnings.push(...preBuyDisciplineGuard.violations);
         overrideTags.push(...preBuyDisciplineGuard.violationTags);
       }
-      if (sizing.rPolicy?.hasContext && sizing.effectiveR <= 0) {
-        warnings.push(
-          `【五态门禁/可信度 0R 暂停提示】${sizing.rPolicy.reason || '当前市场阶段与策略准入系数建议 0 股观望'}，强行买入将纳入逆势越权记录`
-        );
-        overrideTags.push('against_trend');
+      if (sizing.effectiveR <= 0) {
+        return setRiskGate({ hardErrors: [sizing.rPolicy.reason || '0R 暂停新开仓'], warnings: [], pendingPayload: null });
       } else if (qtyRisk.exceedsEffectiveR) {
         warnings.push(
           `【准入系数超限提示】当前五态门禁与可信度建议上限为 ${sizing.effectiveR}R（建议 ≤${sizing.recommendedShares} 股），本单风险 ${qtyRisk.actualRiskR}R 超出折算标准`
@@ -339,7 +338,7 @@ function QuickTModalInner({
     if (isDirectSell) {
       const hardErrors = [];
       if (s <= 0 || q <= 0) hardErrors.push('请输入有效的卖出价格与股数');
-      if (totalHeld > 0 && todayT.sellableShares <= 0) {
+      if (todayT.sellableShares <= 0) {
         hardErrors.push(`受 A 股 T+1 制度硬约束，【${stock.name || stock.code}】当前持仓均为今日新买，今日可卖股数为 0`);
       } else if (totalHeld > 0 && q > todayT.sellableShares) {
         hardErrors.push(`受 A 股 T+1 制度硬约束，今日可卖底仓仅 ${todayT.sellableShares} 股（其余 ${todayT.t1LockedShares} 股锁定），卖出 ${q} 股超限`);
@@ -356,6 +355,7 @@ function QuickTModalInner({
         stock,
         dir: isFullExit ? '清仓卖出' : '直接卖出',
         action: 'sell',
+        tp1Fill: !isVirtualTailOnly && tp1Fill,
         buy: b || stock.cost || 0,
         sell: s,
         qty: q,
@@ -364,6 +364,7 @@ function QuickTModalInner({
       });
     } else {
       const hardErrors = [];
+      if (sizing.effectiveR <= 0) hardErrors.push(sizing.rPolicy.reason || '0R 暂停做T，仅可直接减仓');
       if (b <= 0 || s <= 0 || q <= 0) hardErrors.push('请输入有效的买卖价格与股数');
       if (q > 0 && !isValidAShareLot(q)) hardErrors.push('做T成交股数必须为 100 股整数倍');
       if (todayT.sellableShares <= 0) {
@@ -406,12 +407,7 @@ function QuickTModalInner({
           );
           tOverrideTags.push('falling_knife_buy');
         }
-        if (sizing.rPolicy?.hasContext && sizing.effectiveR <= 0) {
-          tWarnings.push(
-            `【五态门禁/可信度 0R 提示】${sizing.rPolicy.reason || '当前市场阶段暂停正T先买低吸'}（建议改用「倒T」逢冲高先卖后买）`
-          );
-          tOverrideTags.push('against_trend');
-        } else if (sizing.rPolicy?.hasContext && sizing.effectiveR < 1.0 && suggestTQty > 0 && q > suggestTQty) {
+        if (sizing.rPolicy?.hasContext && sizing.effectiveR < 1.0 && suggestTQty > 0 && q > suggestTQty) {
           tWarnings.push(
             `【准入降档 0.5R 提示】当前建议正T手数上限 ≤${suggestTQty} 股（${sizing.effectiveR}R），本次输入 ${q} 股超出减半风控额度`
           );
@@ -1079,6 +1075,12 @@ function QuickTModalInner({
                 </div>
               </div>
 
+              {!isVirtualTailOnly && Number(qty) < totalHeld && (
+                <label>
+                  <input type="checkbox" checked={tp1Fill} onChange={e => setTp1Fill(e.target.checked)} />
+                  确认本笔为 TP1 兑现（成交价达到目标自动记录，滑点低于目标时可手动确认）
+                </label>
+              )}
               {/* 实时盈亏结算试算 */}
               <div className="quickt-preview" style={{ background: 'var(--surface2)', padding: '10px 12px', borderRadius: '8px', fontSize: '12.5px', lineHeight: 1.7 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -1193,7 +1195,7 @@ function QuickTModalInner({
                   <span>成交股数</span>
                   <span style={{ color: dir === '正T' && sizing.rPolicy?.hasContext && sizing.effectiveR <= 0 ? 'var(--risk-d)' : 'var(--sub)', fontWeight: dir === '正T' && sizing.rPolicy?.hasContext && sizing.effectiveR < 1.0 ? 700 : 400 }}>
                     {dir === '正T' && sizing.rPolicy?.hasContext && sizing.effectiveR <= 0
-                      ? '🛑 0R暂停正T低吸 · 宜切倒T高抛'
+                      ? '🛑 0R暂停做T · 可直接减仓'
                       : dir === '正T' && sizing.rPolicy?.hasContext && sizing.effectiveR < 1.0
                       ? `建议T仓: ${suggestTQty} 股 (${sizing.effectiveR}R折算)`
                       : `建议T仓: ${suggestTQty} 股`}

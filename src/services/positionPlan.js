@@ -3,6 +3,7 @@
    无环依赖基石：供 positionPolicy.js、positionSizing.js 共用
    ============================================================ */
 
+import { protectedStop } from './inventory.js';
 import { resolveStockCategory } from './utils.js';
 import { DEFAULT_POS_RULES } from './risk.js';
 
@@ -71,7 +72,7 @@ export function resolveStockTradePlan(stock = {}, calcSnap = null, posRules = nu
     : isDip
     ? 0.94
     : 0.955;
-  const stopPrice = round2(rawStop > 0 ? rawStop : refPrice > 0 ? refPrice * fallbackStopRatio : 0);
+  const stopPrice = round2(protectedStop(stock, rawStop > 0 ? rawStop : refPrice > 0 ? refPrice * fallbackStopRatio : 0));
 
   const rawTp1 = +(stock?.tp1 || 0) || +(ign?.targetPrice || 0) || +(calcSnap?.tp1 || 0);
   const rawTp2 = +(stock?.tp2 || 0) || +(ign?.targetPrice2 || 0) || +(calcSnap?.tp2 || 0);

@@ -281,7 +281,7 @@ export default function ConsoleSection({
           stopPrice: +t.stop || 0,
           isTailActive: true,
           tailActiveId: t.id,
-          entryDate: t.date || '',
+          entryDate: t.buyDate || t.entryDate || t.date || '',
           inPool: false,
         };
       });

@@ -1,3 +1,4 @@
+import { inventoryStatus } from './inventory.js';
 /* ============================================================
    A股做T执行台 · 核心常量与通用工具 (src/services/utils.js)
    ============================================================ */
@@ -425,95 +426,7 @@ export function calcTBreakeven({
  * 统计某只股票今日做T、T+1锁仓、可用底仓及未平仓状态（严格遵守 A 股 T+1 制度）
  */
 export function getTodayTStatus(stock, tradeLogs) {
-  if (!stock) {
-    return {
-      logs: [],
-      boughtQty: 0,
-      initBoughtQty: 0,
-      addBoughtQty: 0,
-      soldQty: 0,
-      closedTCount: 0,
-      prevBaseShares: 0,
-      sellableShares: 0,
-      t1LockedShares: 0,
-      unclosedShares: 0,
-      hasUnclosed: false,
-      isFirstDayLocked: false,
-      isIgnoredToday: false
-    };
-  }
-  const today = todayStr();
-  const codeStr = String(stock.code || '').trim();
-  const code6 = codeStr ? codeStr.padStart(6, '0') : '';
-  const nameStr = String(stock.name || '');
-
-  const logs = (tradeLogs || []).filter(l => {
-    if (l.date !== today) return false;
-    const lCode6 = l.code ? String(l.code).trim().padStart(6, '0') : '';
-    const st = String(l.stock || '');
-    return (code6 && lCode6 === code6) || (codeStr && st.includes(codeStr)) || (nameStr && st.includes(nameStr));
-  });
-
-  let initBoughtQty = 0;   // 今日首日建仓（买入建仓，当日全部 T+1 锁定不可卖）
-  let addBoughtQty = 0;    // 今日加仓或日内开T买入
-  let tOpenBoughtQty = 0;  // 明确计入日内待平衡平T口径的新增买入（不含首日建仓、不含尾盘潜伏买入）
-  let soldQty = 0;         // 今日已卖出的昨持底仓股数
-  let closedTCount = 0;    // 今日已成对闭环的做T笔数
-
-  logs.forEach(l => {
-    const d = String(l.dir || '');
-    const q = parseInt(l.qty, 10) || 0;
-    if (d === '买入建仓' || d === '底仓建仓') {
-      initBoughtQty += q;
-    } else if (d === '尾盘买入') {
-      addBoughtQty += q;
-    } else if (d === '买入加仓' || d === '直接买入' || d === '正T买入' || d === '正T开仓') {
-      addBoughtQty += q;
-      tOpenBoughtQty += q;
-    } else if (d === '直接卖出' || d === '底仓减持' || d === '清仓卖出' || d === '正T卖出' || d === '正T平仓') {
-      soldQty += q;
-    } else if (d === '正T' || d === '倒T') {
-      closedTCount += 1;
-    }
-  });
-
-  const boughtQty = initBoughtQty + addBoughtQty;
-  const curShares = parseInt(stock.shares, 10) || 0;
-
-  // 推算昨持底仓 = 当前持仓 - 今日买入增量 + 今日已卖出
-  const prevBaseShares = Math.max(0, curShares - boughtQty + soldQty);
-
-  // A股 T+1 制度：今日真实可用可卖股数 = max(0, 昨持底仓 - 今日已卖)
-  const sellableShares = Math.max(0, prevBaseShares - soldQty);
-  const t1LockedShares = Math.min(curShares, boughtQty);
-
-  // 首日买股（或全部筹码均为今日买入）：今日可卖为 0，T+1 锁仓冻结中，根本无法当日卖出或尾盘清T！
-  const isFirstDayLocked = curShares > 0 && sellableShares === 0;
-  const isIgnoredToday = stock.ignoreTailTDate === today;
-
-  // 仅当昨日有可用底仓（sellableShares > 0）时，才存在 14:40 尾盘平T卖出老底仓的前提
-  const manualUnclosed = parseInt(stock.unclosedTQty, 10) || 0;
-  const rawUnclosedFromLogs = Math.max(0, tOpenBoughtQty - soldQty);
-  const candidateUnclosed = isIgnoredToday ? manualUnclosed : Math.max(rawUnclosedFromLogs, manualUnclosed);
-
-  // 强制受今日可卖余额 sellableShares 约束：卖不了的股绝不误报！
-  const unclosedShares = sellableShares > 0 ? Math.min(candidateUnclosed, sellableShares) : 0;
-
-  return {
-    logs,
-    boughtQty,
-    initBoughtQty,
-    addBoughtQty,
-    soldQty,
-    closedTCount,
-    prevBaseShares,
-    sellableShares,
-    t1LockedShares,
-    unclosedShares,
-    hasUnclosed: unclosedShares > 0,
-    isFirstDayLocked,
-    isIgnoredToday
-  };
+  return inventoryStatus(stock, tradeLogs, todayStr());
 }
 
 export const STOCK_CATEGORIES = ['long', 'short', 'tail'];

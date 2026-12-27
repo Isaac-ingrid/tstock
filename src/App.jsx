@@ -1,6 +1,13 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { useRiskFeeds } from './services/useRiskFeeds.js';
+import { useVaultSync } from './services/useVaultSync.js';
+import { newEventId, uniqueEvents } from './services/vaultSync.js';
+import { tailInventory, saleProtection, resetTP1 } from './services/inventory.js';
+import { resolveStockTradePlan } from './services/positionPlan.js';
+import { checkPreTrade } from './services/preTradeGuard.js';
+import SafetyStatus from './components/SafetyStatus.jsx';
 import SideRail from './components/SideRail.jsx';
 import TopNav from './components/TopNav.jsx';
 import AuthScreen from './components/AuthScreen.jsx';
@@ -25,7 +32,6 @@ import useRoute from './router/useRoute.js';
 import { todayStr, nowTimeHHMM, f2, money, toast, toastOk, toastWarn, toastErr, setToastListener, copyPlain, getTodayTStatus, calculateAShareFees, isValidAShareLot } from './services/utils.js';
 import { getAShareMarketStatus, isAShareTradeDay, getCNClock, getUpcomingHolidayReminder, syncRemoteTradeCalendar } from './services/calendar.js';
 import {
-  AUTH_LAST_USER_KEY,
   fetchAuthStatus,
   postLogout,
   clearAuthToken,
@@ -50,11 +56,7 @@ import {
   refreshSingleFastRt,
   isAShareTradingNow,
   isAShareLiveWatchNow,
-  fetchUserVault,
-  saveUserVault,
   fetchCoachReview,
-  fetchStrategyPerf,
-  fetchLimitUpPool,
   triggerStrategySnapshot,
   MKT,
 } from './services/api.js';
@@ -165,7 +167,7 @@ export default function App() {
       const raw = localStorage.getItem(STORAGE_KEYS.POOL);
       if (raw) return JSON.parse(raw);
     } catch (_) {}
-    return JSON.parse(JSON.stringify(DEFAULT_POOL));
+    return [];
   });
 
   const [initialCapital, setInitialCapital] = useState(() => {
@@ -205,7 +207,7 @@ export default function App() {
         const v = localStorage.getItem(STORAGE_KEYS.ACCOUNT_TOTAL);
         return v && +v > 0 ? +v : 100000;
       })();
-      let initPool = DEFAULT_POOL;
+      let initPool = [];
       try {
         const rawP = localStorage.getItem(STORAGE_KEYS.POOL);
         if (rawP) initPool = JSON.parse(rawP);
@@ -223,7 +225,7 @@ export default function App() {
         (initTail || []).reduce((acc, t) => acc + (t.status === 'closed' ? 0 : (+t.shares || 0) * (+t.cost || 0)), 0);
       return Math.max(0, Math.round((savedTotal - costBasis) * 100) / 100);
     } catch (_) {
-      return 19900;
+      return 0;
     }
   });
 
@@ -267,20 +269,6 @@ export default function App() {
 
   const [posRules, setPosRules] = useState(() => loadPosRules());
   const [tiltOverride, setTiltOverride] = useState(() => loadTiltOverride());
-  const [liveSentiment, setLiveSentiment] = useState(null);
-  const [strategyTrustGates, setStrategyTrustGates] = useState(null);
-
-  const [vaultStatus, setVaultStatus] = useState({
-    connected: false,
-    syncing: false,
-    updatedAt: '',
-    backupCount: 0,
-    guarded: false,
-    remoteSummary: null,
-    remoteVault: null,
-  });
-  const vaultReadyRef = useRef(false);
-  const vaultRevisionRef = useRef(null);
   const contractEtagRef = useRef('');
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine !== false : true));
   const [overnightSnoozeUntil, setOvernightSnoozeUntil] = useState(0);
@@ -527,186 +515,29 @@ export default function App() {
     }
   }, []);
 
-  /* 执行一次当前账号专属云金库双写 */
-  const performVaultSync = useCallback(async (force = false, showSuccessToast = false, overrides = {}) => {
-    if (!authStateRef.current.authenticated) return null;
-    const uname = authStateRef.current.user?.username || '';
-    const srcPool = overrides.pool || poolRef.current || [];
-    const slimPool = srcPool.map(s => {
-      const o = {};
-      Object.keys(s).forEach(k => { if (k.charAt(0) !== '_') o[k] = s[k]; });
-      return o;
-    });
-    setVaultStatus(prev => ({ ...prev, syncing: true }));
-    try {
-      const payload = {
-        pool: slimPool,
-        logs: overrides.logs || tradeLogsRef.current || [],
-        tailActives: overrides.tailActives || tailActivesRef.current || [],
-        snapshots: overrides.snapshots || snapshotsRef.current || [],
-        eodArchives: overrides.eodArchives || eodArchivesRef.current || [],
-        posRules: posRulesRef.current || {},
-        initialCapital: initCapRef.current || 100000,
-        availableCash: cashRef.current || 0,
-        force,
-      };
-      if (!force && vaultRevisionRef.current !== null && vaultRevisionRef.current !== undefined) {
-        payload.expectedRevision = vaultRevisionRef.current;
-      }
-      const res = await saveUserVault(payload);
-      if (res.guarded) {
-        setVaultStatus(prev => ({
-          ...prev,
-          connected: true,
-          syncing: false,
-          guarded: true,
-          conflict: Boolean(res.conflict),
-          remoteSummary: res.existingSummary || prev.remoteSummary,
-          remoteVault: res.vault || prev.remoteVault,
-        }));
-        if (res.conflict) {
-          toastWarn(res.reason || '⚠️ 检测到另一设备已更新云端金库（版本冲突），已暂停自动覆盖，请先拉取云端最新数据');
-        } else if (showSuccessToast) {
-          toastWarn(res.reason || '已触发云金库防误覆盖保护');
-        }
-        return res;
-      }
-      if (res.revision !== undefined && res.revision !== null) {
-        vaultRevisionRef.current = Number(res.revision);
-      } else if (res.summary?.revision !== undefined) {
-        vaultRevisionRef.current = Number(res.summary.revision);
-      }
-      if (uname && res.updatedTs) {
-        try {
-          localStorage.setItem(`t-vault-ts:${uname}`, String(res.updatedTs));
-        } catch (_) {}
-      }
-      setVaultStatus({
-        connected: true,
-        syncing: false,
-        updatedAt: res.updatedAt || '',
-        backupCount: (res.backups || []).length,
-        guarded: false,
-        conflict: false,
-        remoteSummary: res.summary || null,
-        remoteVault: null,
-      });
-      vaultReadyRef.current = true;
-      if (showSuccessToast) {
-        toastOk(`☁️ 已同步至独立云金库 data/vaults/${uname || 'user'}.json（含按日快照备份）`);
-      }
-      return res;
-    } catch (err) {
-      setVaultStatus(prev => ({ ...prev, connected: false, syncing: false }));
-      if (err?.status === 401) {
-        vaultReadyRef.current = false;
-        clearAuthToken();
-        setAuthState(prev => ({ ...prev, authenticated: false, user: null }));
-        toastWarn('登录会话已过期，请重新登录');
-        return null;
-      }
-      if (showSuccessToast) {
-        toastWarn('云金库暂未连通，数据已保存在当前浏览器本地');
-      }
-      return null;
-    }
+  const readVault = useCallback(() => ({
+    pool: poolRef.current.map(s => Object.fromEntries(Object.entries(s).filter(([key]) => !key.startsWith('_')))),
+    logs: tradeLogsRef.current, tailActives: tailActivesRef.current, snapshots: snapshotsRef.current,
+    eodArchives: eodArchivesRef.current, posRules: posRulesRef.current,
+    initialCapital: initCapRef.current, availableCash: cashRef.current,
+  }), []);
+  const expire = useCallback(() => {
+    clearAuthToken();
+    setAuthState(prev => ({ ...prev, authenticated: false, user: null }));
+    toastWarn('登录已过期，未同步成交保留在本地，请重新登录');
   }, []);
-
-  /* 按当前登录账号加载并对齐专属金库（支持跨手机/电脑自动拉取最新云端状态 + 账号切换零串号） */
-  const hydrateAuthenticatedVault = useCallback(async (user, mode = 'resume') => {
-    if (!user?.username) return;
-    vaultReadyRef.current = false;
-
-    let prevUser = '';
-    try {
-      prevUser = localStorage.getItem(AUTH_LAST_USER_KEY) || '';
-    } catch (_) {}
-    const isAccountSwitch = Boolean((prevUser && prevUser !== user.username) || mode === 'register');
-    if (isAccountSwitch) {
-      resetLocalWorkspaceClean();
-    }
-    try {
-      localStorage.setItem(AUTH_LAST_USER_KEY, user.username);
-    } catch (_) {}
-
-    try {
-      const res = await fetchUserVault();
-      const remoteTs = Number(res?.summary?.updatedTs || 0);
-      let localTs = 0;
-      try {
-        localTs = Number(localStorage.getItem(`t-vault-ts:${user.username}`) || 0);
-      } catch (_) {}
-
-      const localEmpty =
-        (tradeLogsRef.current || []).length === 0 &&
-        (tailActivesRef.current || []).length === 0 &&
-        (snapshotsRef.current || []).length === 0 &&
-        (eodArchivesRef.current || []).length === 0;
-
-      if (res?.exists && res?.vault) {
-        const remoteRev = res.revision ?? res.vault?.revision ?? res.summary?.revision;
-        if (remoteRev !== undefined && remoteRev !== null) {
-          vaultRevisionRef.current = Number(remoteRev);
-        }
-        const shouldApplyRemote =
-          isAccountSwitch ||
-          mode === 'login' ||
-          mode === 'setup_owner' ||
-          mode === 'register' ||
-          localEmpty ||
-          remoteTs > localTs;
-
-        if (shouldApplyRemote) {
-          applyVaultData(res.vault);
-          if (remoteTs > 0) {
-            try {
-              localStorage.setItem(`t-vault-ts:${user.username}`, String(remoteTs));
-            } catch (_) {}
-          }
-          if (mode === 'setup_owner') {
-            toastOk(`👑 主账号 @${user.username} 已就绪，原实盘金库已无缝接管迁移！`);
-          } else if (mode === 'register') {
-            toastOk(`🎉 欢迎 @${user.username}！已为你开启独立专属金库（初始资金 ¥100,000）`);
-          } else if (remoteTs > localTs && localTs > 0) {
-            toastOk(`☁️ 已从云端同步 @${user.username} 在其他设备上的最新持仓与台账`);
-          }
-        }
-        setVaultStatus({
-          connected: true,
-          syncing: false,
-          updatedAt: res.summary?.updatedAt || '',
-          backupCount: (res.backups || []).length,
-          guarded: false,
-          remoteSummary: res.summary,
-          remoteVault: res.vault,
-        });
-        vaultReadyRef.current = true;
-        setTimeout(() => handleRefreshRef.current?.(true), 200);
-      } else {
-        // 服务器尚无该主理人的旧 user_vault.json 时，主动将当前浏览器的实盘数据上传建档
-        setVaultStatus({
-          connected: true,
-          syncing: false,
-          updatedAt: '',
-          backupCount: 0,
-          guarded: false,
-          remoteSummary: null,
-          remoteVault: null,
-        });
-        vaultReadyRef.current = true;
-        setTimeout(() => performVaultSync(true, false), 150);
-        setTimeout(() => handleRefreshRef.current?.(true), 250);
-      }
-    } catch (err) {
-      if (err?.status === 401) {
-        clearAuthToken();
-        setAuthState(prev => ({ ...prev, authenticated: false, user: null }));
-        return;
-      }
-      setVaultStatus(prev => ({ ...prev, connected: false, syncing: false }));
-      vaultReadyRef.current = false;
-    }
-  }, [applyVaultData, performVaultSync, resetLocalWorkspaceClean]);
+  const refreshVault = useCallback(() => setTimeout(() => handleRefreshRef.current?.(true), 200), []);
+  const signature = useMemo(() => JSON.stringify({
+    pool: pool.map(({ code, name, shares, cost, stopPrice, tier, memo, strategyTag, unclosedTQty,
+      entryDate, initialCost, tp1FilledQty, tp1FilledAt, effectiveStop }) =>
+      [code, name, shares, cost, stopPrice, tier, memo, strategyTag, unclosedTQty, entryDate, initialCost, tp1FilledQty, tp1FilledAt, effectiveStop]),
+    tradeLogs, tails: tailActives.map(t => [t.id, t.shares, t.cost, t.buyDate]), snapshots,
+    eodArchives, posRules, initialCapital, availableCash,
+  }), [pool, tradeLogs, tailActives, snapshots, eodArchives, posRules, initialCapital, availableCash]);
+  const { vaultReadyRef, vaultStatus, stopVault, performVaultSync, hydrateAuthenticatedVault, resolveVault } =
+    useVaultSync({ read: readVault, apply: applyVaultData, reset: resetLocalWorkspaceClean, expire,
+      refresh: refreshVault, signature, user: currentUser?.username });
+  const handleRestoreFromVault = () => resolveVault('pull');
 
   /* 启动时检查多账号登录状态 */
   const checkInitialAuth = useCallback(async () => {
@@ -801,8 +632,7 @@ export default function App() {
         await performVaultSync(false, false);
       } catch (_) {}
     }
-    vaultReadyRef.current = false;
-    vaultRevisionRef.current = null;
+    stopVault();
     await postLogout();
     resetLocalWorkspaceClean();
     let latestOpenReg = authStateRef.current.allowOpenRegister;
@@ -822,73 +652,7 @@ export default function App() {
       backendError: '',
     });
     toast('已安全退出当前账号并清理本地工作区缓存', 'info');
-  }, [performVaultSync, resetLocalWorkspaceClean]);
-
-  const handleRestoreFromVault = useCallback(async () => {
-    try {
-      const res = await fetchUserVault();
-      if (res?.exists && res?.vault) {
-        const pulledRev = res.revision ?? res.vault?.revision ?? res.summary?.revision;
-        if (pulledRev !== undefined && pulledRev !== null) {
-          vaultRevisionRef.current = Number(pulledRev);
-        }
-        applyVaultData(res.vault);
-        const uname = authStateRef.current.user?.username || '';
-        if (uname && res.summary?.updatedTs) {
-          try {
-            localStorage.setItem(`t-vault-ts:${uname}`, String(res.summary.updatedTs));
-          } catch (_) {}
-        }
-        setVaultStatus(prev => ({
-          ...prev,
-          connected: true,
-          guarded: false,
-          updatedAt: res.summary?.updatedAt || prev.updatedAt,
-          backupCount: (res.backups || []).length,
-        }));
-        toastOk(`✓ 已从专属云金库恢复全部持仓与 ${res.summary?.logCount || 0} 笔成交流水！`);
-        setTimeout(() => handleRefreshRef.current?.(true), 200);
-      } else {
-        toastWarn('云端尚未生成金库备份文件');
-      }
-    } catch (err) {
-      toastErr('读取专属云金库失败：' + err.message);
-    }
-  }, [applyVaultData]);
-
-  const vaultPersistSig = useMemo(() => {
-    const slimP = (pool || []).map(s => ({
-      code: s.code,
-      name: s.name,
-      shares: s.shares || 0,
-      cost: s.cost || 0,
-      stopPrice: s.stopPrice || 0,
-      tier: s.tier || 'short',
-      memo: s.memo || '',
-      strategyTag: s.strategyTag || '',
-      unclosedTQty: s.unclosedTQty || 0,
-    }));
-    return JSON.stringify({
-      p: slimP,
-      lLen: tradeLogs.length,
-      lTop: tradeLogs[0]?.id || 0,
-      lRef: (tradeLogs || []).map(x => `${x.id}:${(x.mistakeTags || []).join(',')}:${x.reflection || ''}`).join('|'),
-      t: (tailActives || []).map(x => `${x.id}:${x.shares}:${x.cost}`),
-      s: (snapshots || []).map(x => `${x.date}:${x.total}`),
-      eod: (eodArchives || []).map(x => `${x.date}:${x.archivedAt}:${x.leadingReview?.totalCount || 0}:${x.leadingReview?.alignedCount || 0}:${x.holidayAudit?.isYellowCard ? 1 : 0}`),
-      r: posRules,
-      ic: initialCapital,
-      ac: Math.round(availableCash * 100) / 100,
-    });
-  }, [pool, tradeLogs, tailActives, snapshots, eodArchives, posRules, initialCapital, availableCash]);
-
-  useEffect(() => {
-    if (!vaultReadyRef.current || !authState.authenticated) return undefined;
-    const timer = setTimeout(() => {
-      performVaultSync(false, false);
-    }, 1200);
-    return () => clearTimeout(timer);
-  }, [vaultPersistSig, authState.authenticated, performVaultSync]);
+  }, [performVaultSync, resetLocalWorkspaceClean, stopVault]);
 
   /* 读取选股引擎统一数据契约（使用条件 ETag 协商，杜绝每30秒重复拉取 2MB 全量 JSON） */
   const fetchContract = useCallback(async (forceFresh = false) => {
@@ -915,57 +679,8 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    if (!canEnterWorkbench) return undefined;
-    fetchContract();
-    let cancelled = false;
-    let trustLoaded = false;
-    let sentimentLoaded = false;
-
-    const loadTrustGates = () =>
-      fetchStrategyPerf(false)
-        .then((res) => {
-          if (!cancelled && res?.ok && res?.trustGates) {
-            trustLoaded = true;
-            setStrategyTrustGates(res.trustGates);
-          }
-        })
-        .catch(() => {});
-
-    const loadGlobalSentiment = () =>
-      fetchLimitUpPool()
-        .then((res) => {
-          if (!cancelled && res?.ok && res?.sentiment) {
-            sentimentLoaded = true;
-            setLiveSentiment(res.sentiment);
-          }
-        })
-        .catch(() => {});
-
-    loadTrustGates();
-    // 无论首屏从 /trade、/tail 还是 /perf 进入，均主动同步一次实时情绪总阀，避免直达 #/tail 时 liveSentiment 永为 null
-    loadGlobalSentiment();
-    const retryTimer = setTimeout(() => {
-      if (!cancelled && !trustLoaded) loadTrustGates();
-      if (!cancelled && !sentimentLoaded) loadGlobalSentiment();
-    }, 8000);
-
-    const timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      if (!isAShareLiveWatchNow()) return;
-      fetchContract();
-      if (!trustLoaded) loadTrustGates();
-      // 非交易台页面（如直达 #/tail）时由全局定时同步 liveSentiment
-      if (activeTabRef.current !== 'tabConsole') {
-        loadGlobalSentiment();
-      }
-    }, 180000);
-    return () => {
-      cancelled = true;
-      clearTimeout(retryTimer);
-      clearInterval(timer);
-    };
-  }, [canEnterWorkbench, fetchContract]);
+  const { liveSentiment, setLiveSentiment, strategyTrustGates, setStrategyTrustGates, trustGateMeta, sentimentMeta } =
+    useRiskFeeds(canEnterWorkbench, fetchContract);
 
   /* 注册全局图表自愈装载器与 Toast 分发器 */
   useEffect(() => {
@@ -1247,6 +962,7 @@ export default function App() {
       if (!tcodes.length) return null;
       try {
         const qMap = await fetchQuotes(tcodes);
+        if (tailActivesRef.current !== currentTail) return null;
         const nextTail = currentTail.map(t => {
           const tc = t.tcode || tcodeFromCode(String(t.code || '').padStart(6, '0'));
           const q = tc ? qMap[tc] : null;
@@ -1272,6 +988,7 @@ export default function App() {
     })();
 
     const [, updatedTail, reclaimQuoteMap, ...results] = await Promise.all([mktTask, tailTask, reclaimTask, ...stockTasks]);
+    if (poolRef.current !== currentPool || tailActivesRef.current !== (updatedTail || currentTail)) return;
     results.forEach(x => { if (x) errs.push(x); });
 
     // 将活跃尾盘隔夜持仓一并纳入到价止损与盘中异动监控，消除尾盘仓告警盲区
@@ -1567,6 +1284,7 @@ export default function App() {
           batchTcodes.length ? fetchQuotes(batchTcodes).catch(() => null) : Promise.resolve(null),
         ]);
 
+        if (poolRef.current !== currentPool || tailActivesRef.current !== currentTail) return;
         let updatedAny = Boolean(focusOk);
         const nextPool = currentPool.map((item) => {
           if (focusOk && focusTarget && item.code === focusTarget.code) {
@@ -1689,7 +1407,9 @@ export default function App() {
 
   /* ================= 2. 用户操作交互 ================= */
   const handleUpdateStock = (updated) => {
-    setPool(prev => prev.map(s => s.code === updated.code ? updated : s));
+    const next = poolRef.current.map(s => s.code === updated.code ? updated : s);
+    poolRef.current = next;
+    setPool(next);
   };
 
   const handleRemoveStock = (indexOrCode, options = {}) => {
@@ -1852,6 +1572,11 @@ export default function App() {
               if (String(st.code).padStart(6, '0') !== code6) return st;
               return {
                 ...working,
+                tp1Triggered: st.tp1Triggered,
+                tp1FilledQty: st.tp1FilledQty,
+                tp1FilledAt: st.tp1FilledAt,
+                tp1FillPrice: st.tp1FillPrice,
+                effectiveStop: st.effectiveStop,
                 shares: st.shares ?? working.shares,
                 cost: st.cost ?? working.cost,
                 cap: st.cap ?? working.cap,
@@ -1937,6 +1662,23 @@ export default function App() {
   };
 
   /* 买入建仓 / 买入加仓 / 底仓校准 */
+  const settleCash = (delta) => {
+    cashRef.current = Math.round((cashRef.current + delta) * 100) / 100;
+    setAvailableCash(cashRef.current);
+  };
+  const recordFill = (event) => {
+    const next = [event, ...tradeLogsRef.current];
+    tradeLogsRef.current = next;
+    setTradeLogs(next);
+  };
+  const permitted = (order) => {
+    const result = checkPreTrade({ ...order, now: Date.now(), cash: cashRef.current, totalAssets, marketValue,
+      quoteStale: isStale, conflict: vaultStatus.conflict || !vaultStatus.ready || Boolean(vaultStatus.error),
+      sentiment: liveSentiment, trustGates: strategyTrustGates, wbLatest, trustGateMeta, sentimentMeta, posRules });
+    if (!result.ok) toastErr(result.reason);
+    return result.ok;
+  };
+
   const handleBuyStock = ({
     stock,
     qty,
@@ -1960,9 +1702,9 @@ export default function App() {
       const newCost = isNaN(cVal) || cVal < 0 ? 0 : Math.round(cVal * 100) / 100;
       const prevShares = +liveStock.shares || 0;
       const lifecyclePatch = newShares === 0
-        ? { entryDate: '', initialCost: 0, unclosedTQty: 0 }
+        ? { ...resetTP1, entryDate: '', initialCost: 0, unclosedTQty: 0 }
         : prevShares === 0
-          ? { entryDate: liveStock.entryDate || todayStr(), initialCost: newCost }
+          ? { ...resetTP1, entryDate: todayStr(), initialCost: newCost }
           : {};
       handleUpdateStock({ ...liveStock, shares: newShares, cost: newCost, ...lifecyclePatch });
       toastOk(`✅ 已成功校准【${liveStock.name}】底仓：${newShares} 股，成本均价 ¥${f2(newCost)}（底仓校准不扣减可用现金）`);
@@ -1974,6 +1716,10 @@ export default function App() {
       return false;
     }
 
+    if (!poolRef.current.includes(liveStock)) {
+      toastErr('持仓已变更，请重新核对');
+      return false;
+    }
     const oldShares = liveStock.shares || 0;
     const oldCost = liveStock.cost || 0;
     const buyQty = Math.max(0, parseInt(qty, 10) || 0);
@@ -1996,6 +1742,7 @@ export default function App() {
       return false;
     }
 
+    if (!permitted({ kind: 'buy', stock: liveStock, price: buyPx, qty: buyQty, outflow: totalOutflow })) return false;
     let calcStop = 0;
     try { calcStop = calc(liveStock)?.slA || 0; } catch (_) {}
     const lockedStopPx = Math.round(
@@ -2017,7 +1764,6 @@ export default function App() {
     }
     const mergedOverrideTags = Array.from(new Set([...(extraMistakeTags || []), ...(discGuard.violationTags || [])]));
 
-    setAvailableCash(prev => Math.max(0, Math.round((prev - totalOutflow) * 100) / 100));
 
     const newShares = oldShares + buyQty;
     const totalCapital = oldShares * oldCost + buyAmt + fee;
@@ -2035,9 +1781,9 @@ export default function App() {
       net: -fee,
       plan: '自动判定',
       extraMistakeTags: mergedOverrideTags,
-      prevLogs: tradeLogs,
+      prevLogs: tradeLogsRef.current,
       wbLatest,
-      poolList: pool,
+      poolList: poolRef.current,
       tailActives,
       currentMktVal: marketValue,
       allowedCapPct: appAllowedCapPct,
@@ -2051,7 +1797,7 @@ export default function App() {
 
     const frozenOneR = Math.round(Math.max(100, (Number(totalAssets) || 100000) * ((posRules?.riskPerTradePct || 1.5) / 100)) * 100) / 100;
     const newLog = {
-      id: Date.now(),
+      eventId: newEventId(), id: Date.now(),
       date: todayStr(),
       time: nowTimeHHMM(),
       code: code6,
@@ -2081,7 +1827,8 @@ export default function App() {
         : `买入加仓 ${buyQty} 股（成交价 ¥${buyPx.toFixed(2)}），持仓增至 ${newShares} 股，均价 ¥${newCost.toFixed(2)}`) + holAuditSuffix
     };
 
-    setTradeLogs(prev => [newLog, ...prev]);
+    settleCash(-totalOutflow);
+    recordFill(newLog);
     const prevInitBase = +(liveStock.initialCost || oldCost || 0);
     const nextInitialCost = isInitial
       ? newCost
@@ -2090,7 +1837,8 @@ export default function App() {
       ...liveStock,
       shares: newShares,
       cost: newCost,
-      entryDate: isInitial ? todayStr() : (liveStock.entryDate || todayStr()),
+      ...(isInitial ? resetTP1 : {}),
+      entryDate: isInitial ? todayStr() : (liveStock.entryDate || ''),
       initialCost: nextInitialCost,
       ...(lockedStopPx > 0 ? { stopPrice: lockedStopPx } : {}),
     });
@@ -2104,8 +1852,8 @@ export default function App() {
   };
 
   /* 快捷记T提交 */
-  const handleConfirmQuickT = ({ stock, dir, action, buy, sell, qty, remainingShares, stopPriceOverride = 0, overrideTags = [] }) => {
-    const isDirectSell = action === 'sell' || dir === '直接卖出' || dir === '清仓卖出';
+  const handleConfirmQuickT = ({ stock, dir, action, buy, sell, qty, tp1Fill = false, stopPriceOverride = 0, overrideTags = [] }) => {
+    const isDirectSell = action === 'sell' || dir === '底仓减持' || dir === '直接卖出' || dir === '清仓卖出';
     const isDirectBuy = action === 'buy' || dir === '直接买入' || dir === '买入建仓' || dir === '买入加仓';
     const qNum = Math.max(0, parseInt(qty, 10) || 0);
     const buyPx = Math.max(0, Number(buy) || 0);
@@ -2117,12 +1865,11 @@ export default function App() {
     }
 
     if (isDirectSell && stock?.isTailActive && stock?.tailActiveId) {
-      const hitAct = (tailActives || []).find(t => t && t.id === stock.tailActiveId);
-      if (hitAct) {
-        handleExecTailExit(hitAct, sellPx, qNum);
-        setQuickTModal({ open: false, stock: null });
-        return;
-      }
+      const hitAct = (tailActivesRef.current || []).find(t => t && t.id === stock.tailActiveId);
+      if (!hitAct) return toastErr('尾盘持仓已变更，请重新核对');
+      if (!handleExecTailExit(hitAct, sellPx, qNum)) return;
+      setQuickTModal({ open: false, stock: null });
+      return;
     }
 
     if (isDirectBuy) {
@@ -2140,27 +1887,25 @@ export default function App() {
 
     const code6 = String(stock.code || '').padStart(6, '0');
     const liveStock = (poolRef.current || []).find((s) => String(s.code || '').padStart(6, '0') === code6) || stock;
-    const todayTCheck = getTodayTStatus(liveStock, tradeLogs);
+    const todayTCheck = getTodayTStatus(liveStock, tradeLogsRef.current);
 
-    if (isDirectSell) {
-      if ((liveStock.shares || 0) > 0 && (todayTCheck.sellableShares <= 0 || qNum > todayTCheck.sellableShares)) {
-        toastErr(`❌ 受 A 股 T+1 交易制度硬约束，今日可用可卖底仓仅 ${todayTCheck.sellableShares} 股`);
-        return;
-      }
-    } else {
-      if (!isValidAShareLot(qNum)) {
-        toastErr('❌ 做T股数必须为 100 股整数倍');
-        return;
-      }
-      if (todayTCheck.sellableShares <= 0 || qNum > todayTCheck.sellableShares) {
-        toastErr(`❌ 受 A 股 T+1 交易制度硬约束，今日可用可卖底仓仅 ${todayTCheck.sellableShares} 股，无法完成 ${dir} 闭环`);
-        return;
-      }
-    }
+    if (!poolRef.current.includes(liveStock)) return toastErr('持仓不存在，请重新核对');
+    if (!isDirectSell && !(buyPx > 0 && sellPx > 0 && Number.isFinite(buyPx) && Number.isFinite(sellPx))) return toastErr('请核对买卖价格');
 
     // 统一全站 A 股费用核算，保证 gross - fee === net 严格自洽
     const sellFee = calculateAShareFees({ side: 'sell', sellAmt: sellPx * qNum }).sellFee;
     const roundFee = calculateAShareFees({ side: 'round', buyAmt: buyPx * qNum, sellAmt: sellPx * qNum }).totalFee;
+    const outflow = dir === '倒T' ? Math.max(0, (buyPx - sellPx) * qNum + roundFee) :
+      buyPx * qNum + calculateAShareFees({ side: 'buy', buyAmt: buyPx * qNum }).buyFee;
+    if (!permitted({ kind: isDirectSell ? 'sell' : dir, stock: liveStock, price: dir === '正T' ? buyPx : sellPx,
+      qty: qNum, inventory: todayTCheck, outflow })) return;
+    let protection = {};
+    if (isDirectSell) {
+      let snap = null;
+      try { snap = calc(liveStock); } catch { /* 缺少技术指标仍允许减仓 */ }
+      protection = saleProtection(liveStock, resolveStockTradePlan(liveStock, snap, posRules),
+        qNum, sellPx, new Date().toISOString(), tp1Fill);
+    }
     const finalFee = isDirectSell ? sellFee : roundFee;
     const gross = Math.round(((sellPx - buyPx) * qNum) * 100) / 100;
     const finalNet = Math.round((gross - finalFee) * 100) / 100;
@@ -2178,20 +1923,21 @@ export default function App() {
       net: finalNet,
       plan: '自动判定',
       extraMistakeTags: overrideTags,
-      prevLogs: tradeLogs,
+      prevLogs: tradeLogsRef.current,
       wbLatest,
-      poolList: pool,
+      poolList: poolRef.current,
       totalAssets,
     });
 
     const frozenOneR = Math.round(Math.max(100, (Number(totalAssets) || 100000) * ((posRules?.riskPerTradePct || 1.5) / 100)) * 100) / 100;
     const newLog = {
-      id: Date.now(),
+      eventId: newEventId(), id: Date.now(),
       date: todayStr(),
       time: nowTimeHHMM(),
       code: code6,
       stock: `${liveStock.name} (${liveStock.code})`,
       track: audit.track,
+      tp1Fill: Boolean(protection.tp1Triggered),
       dir,
       buy: buyPx,
       sell: sellPx,
@@ -2213,23 +1959,25 @@ export default function App() {
         : `快捷做T记入（纪律 ${audit.disciplineScore}分），净套利 ¥${finalNet >= 0 ? '+' : ''}${finalNet.toFixed(2)}`
     };
 
-    setTradeLogs(prev => [newLog, ...prev]);
+    recordFill(newLog);
 
     if (isDirectSell) {
       const proceeds = Math.round((sellPx * qNum - sellFee) * 100) / 100;
-      setAvailableCash(prev => Math.round((prev + proceeds) * 100) / 100);
+      settleCash(proceeds);
 
-      const rem = remainingShares !== undefined ? remainingShares : Math.max(0, (liveStock.shares || 0) - qNum);
+      const rem = liveStock.shares - qNum;
       const updatedCost = rem === 0 ? 0 : liveStock.cost;
       handleUpdateStock({
         ...liveStock,
         shares: rem,
         cost: updatedCost,
-        ...(rem === 0 ? { entryDate: '', initialCost: 0, unclosedTQty: 0 } : {}),
+        ...protection,
+        unclosedTQty: Math.max(0, (+liveStock.unclosedTQty || 0) - qNum),
+        ...(rem === 0 ? { ...resetTP1, entryDate: '', initialCost: 0, unclosedTQty: 0 } : {}),
       });
       toastOk(`✓ 卖出成功：回笼现金 ¥${money(proceeds)}，净盈亏 ${finalNet >= 0 ? '+' : ''}¥${finalNet.toFixed(2)}，剩余 ${rem} 股`);
     } else {
-      setAvailableCash(prev => Math.max(0, Math.round((prev + finalNet) * 100) / 100));
+      settleCash(finalNet);
       if (liveStock.shares > 0 && updatedCostT > 0) {
         handleUpdateStock({ ...liveStock, cost: updatedCostT });
       }
@@ -2264,6 +2012,7 @@ export default function App() {
       toastErr(`❌ 可用现金不足（硬拦截）：尾盘建仓含费需 ¥${money(totalOutflow)}，当前可用现金仅 ¥${money(cash)}。请先校准现金或缩小仓位`);
       return;
     }
+    if (!permitted({ kind: 'buy', stock: { ...cand, isTailActive: true }, price: px, qty, outflow: totalOutflow })) return;
     const tailDiscGuard = evaluatePreTradeDisciplineGuard({
       stock: { code: cand.code, name: cand.name, shares: 0, price: px, stop: cand.stop },
       buyAmt: tailBuyAmt,
@@ -2278,11 +2027,11 @@ export default function App() {
         return;
       }
     }
-    setAvailableCash(prev => Math.max(0, Math.round((prev - totalOutflow) * 100) / 100));
 
     const code6 = String(cand.code || '').padStart(6, '0');
+    const eventId = newEventId();
     const activeItem = {
-      id: Date.now(),
+      id: eventId, eventId, buyDate: todayStr(), entryDate: todayStr(),
       code: code6,
       name: cand.name,
       tcode: cand.tcode || tcodeFromCode(code6),
@@ -2296,8 +2045,6 @@ export default function App() {
       tp2: cand.tp2,
       stop: cand.stop
     };
-
-    setTailActives(prev => [...prev, activeItem]);
 
     const audit = auditTradeExecution({
       stock: { ...cand, code: code6, tier: 'short' },
@@ -2315,9 +2062,9 @@ export default function App() {
           ...(Array.isArray(extraOverrideTags) ? extraOverrideTags : []),
         ])
       ),
-      prevLogs: tradeLogs,
+      prevLogs: tradeLogsRef.current,
       wbLatest,
-      poolList: pool,
+      poolList: poolRef.current,
       tailActives,
       currentMktVal: marketValue,
       allowedCapPct: appAllowedCapPct,
@@ -2331,7 +2078,7 @@ export default function App() {
 
     const tailFrozenOneR = Math.round(Math.max(100, (Number(totalAssets) || 100000) * ((posRules?.riskPerTradePct || 1.5) / 100)) * 100) / 100;
     const newLog = {
-      id: Date.now(),
+      eventId, tailActiveId: activeItem.id, id: Date.now(),
       date: todayStr(),
       time: nowTimeHHMM(),
       code: code6,
@@ -2359,19 +2106,24 @@ export default function App() {
       note: `尾盘黑马潜伏建仓 ${qty} 股，扣减现金 ¥${money(totalOutflow)}，次日冲高 ¥${f2(cand.tp1)} 止盈${tailHolSuffix}`
     };
 
-    setTradeLogs(prev => [newLog, ...prev]);
+    settleCash(-totalOutflow);
+    recordFill(newLog);
+    tailActivesRef.current = [...tailActivesRef.current, activeItem];
+    setTailActives(tailActivesRef.current);
     toastOk(`🚀 【${cand.name}】尾盘建仓 ${qty} 股（扣减现金 ¥${money(totalOutflow)}），次日 09:30~10:00 冲高兑现`);
   };
 
   /* 尾盘平仓出局（支持全部清仓与部分分批减仓） */
-  const handleExecTailExit = (act, sellPx, sellQty = null) => {
-    const px = Math.max(0, +sellPx || +act.price || +act.cost || 0);
+  const handleExecTailExit = (requested, sellPx, sellQty = null) => {
+    const act = tailActivesRef.current.find(t => t.id === requested?.id);
+    if (!act) { toastErr('尾盘持仓不存在，请核对'); return false; }
+    const code6 = String(act.code || '').padStart(6, '0');
+    const inventory = tailInventory(act, tradeLogsRef.current, todayStr());
+    const px = Number(sellPx);
     const totalSh = Math.max(0, parseInt(act.shares, 10) || 0);
-    if (totalSh <= 0) return;
-    const reqSh = sellQty !== null && sellQty !== undefined && Number(sellQty) > 0
-      ? parseInt(sellQty, 10)
-      : totalSh;
-    const sh = Math.min(totalSh, Math.max(1, reqSh));
+    if (totalSh <= 0) return false;
+    const sh = sellQty == null ? totalSh : Number(sellQty);
+    if (!permitted({ kind: 'sell', inventory, qty: sh, price: px })) return false;
     const remSh = Math.max(0, totalSh - sh);
     const sellFee = calculateAShareFees({ side: 'sell', sellAmt: px * sh }).sellFee;
     const fullBuyFee = act.buyFee != null
@@ -2386,16 +2138,6 @@ export default function App() {
     const totalFee = Math.round((buyFee + sellFee) * 100) / 100;
     const net = Math.round((pnl - totalFee) * 100) / 100;
 
-    setAvailableCash(prev => Math.round((prev + proceeds) * 100) / 100);
-    if (remSh > 0) {
-      setTailActives(prev =>
-        prev.map(x => (x.id === act.id ? { ...x, shares: remSh, buyFee: remBuyFee } : x))
-      );
-    } else {
-      setTailActives(prev => prev.filter(x => x.id !== act.id));
-    }
-
-    const code6 = String(act.code || '').padStart(6, '0');
     const audit = auditTradeExecution({
       stock: { ...act, code: code6, tier: 'short' },
       code: code6,
@@ -2406,15 +2148,15 @@ export default function App() {
       qty: sh,
       net,
       plan: '自动判定',
-      prevLogs: tradeLogs,
+      prevLogs: tradeLogsRef.current,
       wbLatest,
-      poolList: pool,
+      poolList: poolRef.current,
       totalAssets,
     });
 
     const tailExitOneR = Math.round(Math.max(100, (Number(totalAssets) || 100000) * ((posRules?.riskPerTradePct || 1.5) / 100)) * 100) / 100;
     const newLog = {
-      id: Date.now(),
+      eventId: newEventId(), tailActiveId: act.id, id: Date.now(),
       date: todayStr(),
       time: nowTimeHHMM(),
       code: code6,
@@ -2441,12 +2183,20 @@ export default function App() {
         : `隔夜黑马平仓回笼 ¥${money(proceeds)}，闭环净收益 ${net >= 0 ? '+' : ''}¥${net.toFixed(2)}`
     };
 
-    setTradeLogs(prev => [newLog, ...prev]);
+    settleCash(proceeds);
+    const nextTail = remSh > 0
+      ? tailActivesRef.current.map(x => x.id === act.id ? { ...x, shares: remSh, buyFee: remBuyFee } : x)
+      : tailActivesRef.current.filter(x => x.id !== act.id);
+    tailActivesRef.current = nextTail;
+    setTailActives(nextTail);
+
+    recordFill(newLog);
     toastOk(
       remSh > 0
         ? `✓ 【${act.name}】部分兑现 ${sh} 股（剩 ${remSh} 股），回笼 ¥${money(proceeds)}，净收益 ${net >= 0 ? '+' : ''}¥${net.toFixed(2)}`
         : `✓ 【${act.name}】平仓回笼现金 ¥${money(proceeds)}，隔夜净收益 ${net >= 0 ? '+' : ''}¥${net.toFixed(2)}`
     );
+    return true;
   };
 
   /* 券商持仓一键对齐底仓（支持新增入池、批量校准股数与成本、可选归零未上榜旧持仓与同步现金） */
@@ -2474,9 +2224,9 @@ export default function App() {
           updatedCnt += 1;
         }
         const lifecyclePatch = hit.shares === 0
-          ? { entryDate: '', initialCost: 0, unclosedTQty: 0 }
+          ? { ...resetTP1, entryDate: '', initialCost: 0, unclosedTQty: 0 }
           : prevSh === 0 && hit.shares > 0
-            ? { entryDate: s.entryDate || todayStr(), initialCost: hit.cost }
+            ? { ...resetTP1, entryDate: todayStr(), initialCost: hit.cost }
             : {};
         return {
           ...s,
@@ -2489,7 +2239,7 @@ export default function App() {
       }
       if (zeroMissingHoldings && (+s.shares || 0) > 0) {
         zeroedCnt += 1;
-        return { ...s, shares: 0, cost: 0, entryDate: '', initialCost: 0, unclosedTQty: 0 };
+        return { ...s, ...resetTP1, shares: 0, cost: 0, entryDate: '', initialCost: 0, unclosedTQty: 0 };
       }
       return s;
     });
@@ -2562,7 +2312,7 @@ export default function App() {
         date: r.date,
       });
       return {
-        id: baseId + idx,
+        eventId: r.eventId || newEventId(), source: 'broker_import', id: baseId + idx,
         date: r.date,
         time: r.time || '10:00',
         code: code6,
@@ -2587,9 +2337,16 @@ export default function App() {
       };
     });
 
-    setTradeLogs((prev) =>
-      [...enriched, ...(prev || [])].sort((a, b) => `${b.date || ''} ${b.time || ''}`.localeCompare(`${a.date || ''} ${a.time || ''}`))
-    );
+    let merged;
+    try {
+      merged = uniqueEvents([...enriched, ...(tradeLogsRef.current || [])])
+        .sort((a, b) => `${b.date || ''} ${b.time || ''}`.localeCompare(`${a.date || ''} ${a.time || ''}`));
+    } catch (err) {
+      toastErr(err.message);
+      return;
+    }
+    tradeLogsRef.current = merged;
+    setTradeLogs(merged);
     toastOk(`📥 已成功导入 ${enriched.length} 笔券商交割单并完成四维纪律审计！`);
   };
 
@@ -2749,7 +2506,7 @@ export default function App() {
   };
 
   /* ================= 3. 登录门禁拦截视图 ================= */
-  if (authState.checking) {
+  if (authState.checking || (authState.authenticated && !vaultStatus.ready && !vaultStatus.error)) {
     return (
       <div className="wrap">
         <div className="auth-gate-wrap">
@@ -2801,6 +2558,7 @@ export default function App() {
       />
 
       <div className="app-workspace">
+        <SafetyStatus {...{ vaultStatus, trustGateMeta, sentimentMeta, resolveVault }} />
         <TopNav
           activeTab={activeTab}
           onTabChange={handleTabChange}
@@ -2937,6 +2695,7 @@ export default function App() {
             onSelectStock={handleSelectStock}
             wbLatest={wbLatest}
             trustGates={strategyTrustGates}
+            liveSentiment={liveSentiment}
             dbStatus={dbStatus}
             onAddStock={handleAddStockByQuery}
             onBatchAdd={handleBatchAdd}
@@ -3015,6 +2774,7 @@ export default function App() {
             currentMktVal={marketValue}
             allowedCapPct={appAllowedCapPct}
             posRules={posRules}
+            tradeLogs={tradeLogs}
             actives={tailActives}
             wbLatest={wbLatest}
             sentiment={liveSentiment}
@@ -3115,11 +2875,12 @@ export default function App() {
             onOpenEodModal={() => setEodModalOpen(true)}
             todayArchived={todayArchived}
             onAddLog={(log) => {
-              setTradeLogs(prev => [log, ...prev]);
+              const event = { ...log, source: 'manual_reconciliation', eventId: log.eventId || newEventId() };
+              if (!tradeLogsRef.current.some(l => l.eventId === event.eventId)) recordFill(event);
               toastOk('✓ 交易记录已成功录入台账！');
             }}
             onUpdateLog={(updatedLog) => {
-              setTradeLogs(prev => prev.map(x => (x.id === updatedLog.id ? updatedLog : x)));
+              setTradeLogs(prev => prev.map(x => (x.id === updatedLog.id ? { ...updatedLog, eventId: x.eventId || updatedLog.eventId } : x)));
               toastOk('✓ 已保存该笔成交的复盘归因与纪律评分！');
             }}
             onDeleteLog={(id) => {

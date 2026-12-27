@@ -35,6 +35,7 @@ test('DEFAULT_POS_RULES 保留双引擎推荐默认值且 SYSTEM_VIOLATION_TAGS 
 
 test('resolveStockTradePlan 承接起爆契约、尾盘契约与可调潜伏最大交易日', () => {
   const ignStock = {
+    open: 10, prevClose: 10,
     code: '601908',
     name: '京运通',
     tier: 'short',
@@ -79,12 +80,16 @@ test('resolveStockTradePlan 承接起爆契约、尾盘契约与可调潜伏最�
   assert.equal(tailPlan.sourceLabel, '尾盘隔夜契约');
 });
 
+const readyGates = Object.fromEntries(['ignition', 'short', 'tail', 'steady'].map(k => [k, { tier: 'L2', recR: 1 }]));
+const readyContext = { trustGates: readyGates, sentiment: { riskValve: 'GREEN', rotationGate: { fiveState: 'BROAD_RALLY' } } };
+
 test('computeOneRSizing 四重约束、M5(0%总仓红线)、M4(尾盘新票不扣recShares)、M8(止损>=买价校验)与可调尾盘预留金', () => {
   const tradeDayMorning = new Date('2026-12-22T10:30:00+08:00');
   const weekendMorning = new Date('2026-12-26T10:30:00+08:00');
 
   // 1) 标准 1R 定仓
   const res = computeOneRSizing({
+    ...readyContext,
     stock: { code: '600100', name: '同方股份', shares: 0, stopPrice: 9.4 },
     entryPrice: 10.0,
     totalAssets: 200000,
@@ -108,6 +113,7 @@ test('computeOneRSizing 四重约束、M5(0%总仓红线)、M4(尾盘新票不�
 
   // 可调 tailReservePct = 25%（预留 5万，非尾盘安全现金 4万 -> 3900股安全，5000股触发提醒）
   const higherReserve = computeOneRSizing({
+    ...readyContext,
     stock: { code: '600100', name: '同方股份', shares: 0, stopPrice: 9.4 },
     entryPrice: 10.0,
     totalAssets: 200000,
@@ -124,6 +130,7 @@ test('computeOneRSizing 四重约束、M5(0%总仓红线)、M4(尾盘新票不�
 
   // S2: 周末/休市日不应触发盘中 14:30 前尾盘弹药占用告警
   const weekendRes = computeOneRSizing({
+    ...readyContext,
     stock: { code: '600100', name: '同方股份', shares: 0, stopPrice: 9.4 },
     entryPrice: 10.0,
     totalAssets: 200000,
@@ -139,6 +146,7 @@ test('computeOneRSizing 四重约束、M5(0%总仓红线)、M4(尾盘新票不�
 
   // M5 回归：红灯总仓上限 0% 必须严格返回 0 股（绝不能回落到 80%）
   const redCapZero = computeOneRSizing({
+    ...readyContext,
     stock: { code: '600100', name: '同方股份', shares: 0, stopPrice: 9.4 },
     entryPrice: 10.0,
     totalAssets: 200000,
@@ -153,6 +161,7 @@ test('computeOneRSizing 四重约束、M5(0%总仓红线)、M4(尾盘新票不�
 
   // M4 回归：尾盘候选未持仓（shares: 0）且单票上限 10% 时，1R 建议股数必须正常算出（不得被 cand.shares=recShares 抵消成 0）
   const tailSingle10 = computeOneRSizing({
+    ...readyContext,
     stock: { code: '002200', name: '尾盘候选', shares: 0, isTailActive: true, stop: 9.7 },
     entryPrice: 10.0,
     stopPrice: 9.7,
@@ -168,6 +177,7 @@ test('computeOneRSizing 四重约束、M5(0%总仓红线)、M4(尾盘新票不�
 
   // M8 回归：显式传入止损价 >= 买入价时标记 explicitStopInvalid
   const invalidStop = computeOneRSizing({
+    ...readyContext,
     stock: { code: '600100', name: '同方股份', shares: 0 },
     entryPrice: 10.0,
     stopPrice: 10.2,
@@ -420,6 +430,7 @@ test('M3(正T越权标签落盘)、S1(时间倒序/长线隔离/固化1R/尾盘�
 test('resolvePositionRMultiplier 与 computeOneRSizing 联动五态分化门禁及 L0~L3 策略可信度系数', () => {
   const tradeMorning = new Date('2026-12-22T10:15:00+08:00');
   const ignStock = {
+    open: 10, prevClose: 10,
     code: '601908',
     name: '京运通',
     tier: 'short',
@@ -439,7 +450,7 @@ test('resolvePositionRMultiplier 与 computeOneRSizing 联动五态分化门禁�
     },
   };
 
-  // 1) 无上下文默认 1.0R 满额兼容（20万资产，1.5% = 3000元，每股风险 0.6 -> 5000股）
+  // 1) 未加载策略门控时不推荐新开仓
   const plain = computeOneRSizing({
     stock: ignStock,
     entryPrice: 10.0,
@@ -449,9 +460,9 @@ test('resolvePositionRMultiplier 与 computeOneRSizing 联动五态分化门禁�
     allowedCapPct: 80,
     now: tradeMorning,
   });
-  assert.equal(plain.rPolicy.hasContext, false);
-  assert.equal(plain.effectiveR, 1.0);
-  assert.equal(plain.recommendedShares, 5000);
+  assert.equal(plain.rPolicy.hasContext, true);
+  assert.equal(plain.effectiveR, 0);
+  assert.equal(plain.recommendedShares, 0);
 
   // 2) L2 (1.0R) + 结构分化期严选达标 -> 维持 1.0R (5000股)
   const l2RotPass = computeOneRSizing({
@@ -549,14 +560,14 @@ test('resolvePositionRMultiplier 与 computeOneRSizing 联动五态分化门禁�
   assert.equal(shortBlocked.effectiveR, 0);
   assert.equal(shortBlocked.recommendedShares, 0);
 
-  // 5) 尾盘隔夜 L0 日线代理保护：实盘前向未满20笔时不死锁为0，按 0.5R 试错；若实盘已满25笔仍 L0 负期望则严格锁 0R
+  // L0 不允许以日线代理为由上调仓位。
   const tailCand = { code: '002100', name: '尾盘测试', isTailActive: true, shares: 0, price: 10.0, stop: 9.7 };
   const tailProxyFallback = resolvePositionRMultiplier({
     stock: tailCand,
     trustGates: { tail: { tier: 'L0', recR: 0.0, liveClosedCount: 6 } },
   });
-  assert.equal(tailProxyFallback.isDailyProxyFallback, true);
-  assert.equal(tailProxyFallback.effectiveR, 0.5);
+  assert.equal(tailProxyFallback.isDailyProxyFallback, false);
+  assert.equal(tailProxyFallback.effectiveR, 0);
 
   const tailLiveFrozen = resolvePositionRMultiplier({
     stock: tailCand,
@@ -567,7 +578,7 @@ test('resolvePositionRMultiplier 与 computeOneRSizing 联动五态分化门禁�
 
   // 6) TailSection 尾盘建仓 computeOneRSizing 双因子联动（isTailBuy=true + 五态环境 + 可信度折算）
   const tailDay1440 = new Date('2026-12-22T14:40:00+08:00');
-  // (a) 结构分化期 + 实盘未满20笔 L0 代理保护 -> effectiveR=0.5 (10万资产, 1R=1500, 0.5R=750, 止损距0.3 -> 2500股, 再与10%单票顶格1000股取严=1000股; 若资产30万, 0.5R=2250 -> 7500股 vs 单票3万=3000股; 若止损距0.5即9.5, 10万资产 1R=3000股, 0.5R=1500股, 设 singleMaxPct=30 则 r_gate=1500 胜出)
+  // (a) 结构分化期 + 后端明确授权 L1 -> effectiveR=0.5 (10万资产, 1R=1500, 0.5R=750, 止损距0.3 -> 2500股, 再与10%单票顶格1000股取严=1000股; 若资产30万, 0.5R=2250 -> 7500股 vs 单票3万=3000股; 若止损距0.5即9.5, 10万资产 1R=3000股, 0.5R=1500股, 设 singleMaxPct=30 则 r_gate=1500 胜出)
   const tailHalfSizing = computeOneRSizing({
     stock: { code: '002100', name: '尾盘黑马A', shares: 0, isTailActive: true, stop: 9.5, tp1: 10.25 },
     entryPrice: 10.0,
@@ -582,7 +593,7 @@ test('resolvePositionRMultiplier 与 computeOneRSizing 联动五态分化门禁�
       riskValve: 'GREEN',
       rotationGate: { fiveState: 'STRUCTURAL_ROTATION', fiveStateLabel: '🎯 结构分化期', shortGateOpen: true },
     },
-    trustGates: { tail: { tier: 'L0', recR: 0.0, liveClosedCount: 5 } },
+    trustGates: { tail: { tier: 'L1', recR: 0.5, liveClosedCount: 5 } },
     now: tailDay1440,
   });
   assert.equal(tailHalfSizing.plan.strategyKey, 'tail');
@@ -614,8 +625,8 @@ test('resolvePositionRMultiplier 与 computeOneRSizing 联动五态分化门禁�
   assert.equal(tailSelloffZero.recommendedShares, 0);
 });
 
-test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串现金、0R越权、长线转轨与跨策略隔离', () => {
-  // 1) tail 日线代理保护在真实后端返回 todayEnvStats(todayRecR=0) 时不得被压成 0R
+test('Code Review Must-Fix 回归护栏：L0代理不豁免、空串现金、0R越权、长线转轨与跨策略隔离', () => {
+  // 后端冻结不可绕过
   const tailProxyRes = resolvePositionRMultiplier({
     stock: { code: '600001', category: 'tail', isTailActive: true, price: 10 },
     sentiment: {
@@ -633,11 +644,12 @@ test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串�
       },
     },
   });
-  assert.equal(tailProxyRes.isDailyProxyFallback, true);
-  assert.equal(tailProxyRes.effectiveR, 0.5);
+  assert.equal(tailProxyRes.isDailyProxyFallback, false);
+  assert.equal(tailProxyRes.effectiveR, 0);
 
   // 2) availableCash="" 不得隐式转为 0 锁死股数
   const emptyCashSizing = computeOneRSizing({
+    ...readyContext,
     stock: { code: '600001', price: 10, cost: 10 },
     totalAssets: 100000,
     availableCash: '',
@@ -648,6 +660,7 @@ test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串�
 
   // 3) 0R 暂停期只要买任意股数 (>0) 即判 exceedsEffectiveR=true（不留 +0.15R 宽容度）
   const zeroRSizing = computeOneRSizing({
+    ...readyContext,
     stock: { code: '600002', price: 10, stop: 9.5 },
     entryPrice: 10,
     stopPrice: 9.5,
@@ -664,6 +677,7 @@ test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串�
 
   // 4) explicitRMultiplier > 1.0 (如 1.5R) 必须真正放大 recommendedShares，不再被 1r 卡死
   const boostSizing = computeOneRSizing({
+    ...readyContext,
     stock: { code: '600003', price: 10, stop: 9.5 },
     entryPrice: 10,
     stopPrice: 9.5,
@@ -688,6 +702,7 @@ test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串�
 
   // 6) 起爆标的不受短线 wbLatest.candidates.rotationStrictPass=false 跨策略污染，且需满足第 3 项条件
   const ignNotPolluted = resolvePositionRMultiplier({
+    trustGates: readyGates,
     stock: {
       code: '600005',
       planStrategy: 'ignition',
@@ -708,6 +723,7 @@ test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串�
   assert.equal(ignNotPolluted.effectiveR, 1.0);
 
   const ignMissingStage3 = resolvePositionRMultiplier({
+    trustGates: readyGates,
     stock: {
       code: '600006',
       planStrategy: 'ignition',
@@ -726,6 +742,7 @@ test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串�
 
   // 7) 离线 wbLatest WARN->YELLOW(0.5R), UNKNOWN->0R，以及大盘 DOWNTREND 兜底 0R
   const warnWb = resolvePositionRMultiplier({
+    trustGates: readyGates,
     stock: { code: '600007', category: 'short', price: 10, rotationStrictPass: true },
     wbLatest: {
       env: {
@@ -737,12 +754,14 @@ test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串�
   assert.equal(warnWb.effectiveR, 0.5);
 
   const unknownWb = resolvePositionRMultiplier({
+    trustGates: readyGates,
     stock: { code: '600008', category: 'short', price: 10 },
     wbLatest: { env: { level: 'UNKNOWN', text: '缺少 plan' } },
   });
   assert.equal(unknownWb.effectiveR, 0);
 
   const downGuard = resolvePositionRMultiplier({
+    trustGates: readyGates,
     stock: { code: '600009', category: 'short', price: 10, rotationStrictPass: true },
     sentiment: {
       riskValve: 'GREEN',
@@ -866,6 +885,7 @@ test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串�
     totalAssets: 200000,
     availableCash: 100000,
     allowedCapPct: 80,
+    sentiment: { riskValve: 'GREEN', rotationGate: { fiveState: 'BROAD_RALLY' } },
     trustGates: { ignition: { tier: 'L2', recR: 1.0 } },
     now: auctionMorning,
   });
@@ -880,6 +900,7 @@ test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串�
     totalAssets: 200000,
     availableCash: 100000,
     allowedCapPct: 80,
+    sentiment: { riskValve: 'GREEN', rotationGate: { fiveState: 'BROAD_RALLY' } },
     trustGates: { ignition: { tier: 'L2', recR: 1.0 } },
     now: auctionMorning,
   });
@@ -894,6 +915,7 @@ test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串�
     totalAssets: 200000,
     availableCash: 100000,
     allowedCapPct: 80,
+    sentiment: { riskValve: 'GREEN', rotationGate: { fiveState: 'BROAD_RALLY' } },
     trustGates: { ignition: { tier: 'L2', recR: 1.0 } },
     now: auctionMorning,
   });
@@ -909,6 +931,7 @@ test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串�
     totalAssets: 200000,
     availableCash: 100000,
     allowedCapPct: 80,
+    sentiment: { riskValve: 'GREEN', rotationGate: { fiveState: 'BROAD_RALLY' } },
     trustGates: { ignition: { tier: 'L2', recR: 1.0 } },
     now: afterClose,
   });
@@ -922,6 +945,7 @@ test('Code Review Must-Fix 回归护栏：代理0.5R保护不被击穿、空串�
     totalAssets: 200000,
     availableCash: 100000,
     allowedCapPct: 80,
+    sentiment: { riskValve: 'GREEN', rotationGate: { fiveState: 'BROAD_RALLY' } },
     trustGates: { ignition: { tier: 'L2', recR: 1.0 } },
     now: auctionMorning,
   });
@@ -941,6 +965,7 @@ test('Code Review Must-Fix 回归与决策矩阵穷举格：昨日BEAR_STRICT不
     env: { level: 'BAD', regimeMode: 'BEAR_STRICT', text: '昨日大盘下行' },
   };
   const polRally = resolvePositionRMultiplier({
+    auctionOpenPct: 0,
     stock: { code: '601908', planStrategy: 'ignition', shares: 0, isMainTheme: true, score: 85, rs5d: 2.0 },
     sentiment: liveRallySent,
     wbLatest: staleBearWb,

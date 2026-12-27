@@ -154,7 +154,6 @@ export function evaluateIgnitionAuctionGate(
   } else {
     const pc = resolveFiniteNum(stock.prevClose, 0);
     const openPx = resolveFiniteNum(stock.open, 0);
-    if (!(pc > 0 && openPx > 0)) return null;
 
     if (!ignoreSessionWindow) {
       const ck = getCNClock(now || new Date());
@@ -171,6 +170,11 @@ export function evaluateIgnitionAuctionGate(
       if (!tradeDayActive) return null;
       const rawSigDate = String(stock.signalDate || stock.ignitionMeta?.signalDate || '').trim().slice(0, 10);
       if (ISO_DATE_RE.test(rawSigDate) && ckDateValid && rawSigDate >= ck.dateStr) return null;
+    }
+    if (!(pc > 0 && openPx > 0)) {
+      return { status: 'MISSING_QUOTE', pass: false, auctionR: 0, gapPct: null,
+        tag: '竞价行情缺失', tip: '缺少有效开盘价或昨收行情，暂停新开仓',
+        color: 'var(--warn-d)', border: 'var(--warn-b)', bg: 'var(--warn-bg)' };
     }
     gapPct = ((openPx - pc) / pc) * 100;
   }
@@ -217,7 +221,7 @@ export function evaluateIgnitionAuctionGate(
 
 /**
  * 解析「五态市场分化期严选门禁 × L0~L3 策略可信度 × 起爆09:25竞价红开门禁」三因子仓位系数 (1.0R / 0.5R / 0R)
- * 未传入任何环境、可信度或竞价上下文时默认返回 hasContext=false, effectiveR=1.0，保持存量单测与纯算手数完全兼容。
+ * 缺少信任门控时暂停新增风险。
  */
 export function resolvePositionRMultiplier({
   stock = null,
@@ -244,70 +248,15 @@ export function resolvePositionRMultiplier({
     now,
     nowMins,
   });
-  const hasContext = Boolean(sentiment || wbLatest || trustGates || hasExplicitMult || ignAuctionGate);
-
-  if (!hasContext) {
-    return {
-      hasContext: false,
-      strategyKey,
-      effectiveR: 1.0,
-      trustR: 1.0,
-      regimeR: 1.0,
-      auctionR: 1.0,
-      ignAuctionGate: null,
-      trustTier: null,
-      trustBadge: '',
-      fiveState: null,
-      fiveStateLabel: '',
-      badge: '✅ 1.0R 标准定仓',
-      shortTag: '1.0R标准',
-      reason: '',
-      isDailyProxyFallback: false,
-    };
-  }
-
-  // 1. L0~L3 策略可信度系数 (trustR)
-  const tg = trustGates && typeof trustGates === 'object' ? trustGates[strategyKey] || null : null;
-  let trustR = 1.0;
-  let trustTier = null;
-  let trustBadge = '';
-  let trustReason = '';
-  let isDailyProxyFallback = false;
-
-  if (tg) {
-    trustTier = tg.tier || null;
-    const liveN = Number(tg.liveClosedCount || 0);
-    const histN = Number(tg.closedCount ?? tg.histStats?.count ?? 0);
-    const histAvgR = resolveFiniteNum(tg.histStats?.avgR, null);
-    const histMeanNet = resolveFiniteNum(tg.histStats?.meanNetPct, null);
-    const histCausalFrozen = tg.causalHealth?.histAction === 'FREEZE';
-    const histFalsified =
-      tg.histFalsified === true ||
-      tg.allowProxyTrial === false ||
-      histCausalFrozen ||
-      (histN >= 20 && ((histAvgR !== null && histAvgR <= 0) || (histMeanNet !== null && histMeanNet <= 0)));
-    const liveAvgR = resolveFiniteNum(tg.liveStats?.avgR, null);
-    const recentAvgR = resolveFiniteNum(tg.recentAvgR, null);
-    const liveProxyBleed =
-      (liveN >= 8 && ((liveAvgR !== null && liveAvgR <= -0.25) || (recentAvgR !== null && recentAvgR <= -0.3))) ||
-      (recentAvgR !== null && recentAvgR <= -0.3 && histN >= 20);
-    if (
-      (strategyKey === 'tail' || strategyKey === 'board') &&
-      tg.tier === 'L0' &&
-      !histFalsified &&
-      liveN < 20 &&
-      !liveProxyBleed
-    ) {
-      trustR = 0.5;
-      isDailyProxyFallback = true;
-      trustBadge = `⚖️ 实盘样本外积累(${liveN}/20·0.5R)`;
-      trustReason = '尚无长周期负期望证伪，实盘分时样本未满20笔且未连续失血前按 0.5R 试错控仓';
-    } else {
-      trustR = Math.max(0, Math.min(1, resolveFiniteNum(tg.recR, 1.0)));
-      trustBadge = tg.badge || `${tg.tier || 'L1'} (${trustR}R)`;
-      trustReason = tg.reason || '';
-    }
-  }
+  const tg = trustGates?.[strategyKey];
+  const trustTier = tg?.tier || null;
+  const ready = typeof tg?.recR === 'number' && Number.isFinite(tg.recR);
+  const frozen = trustTier === 'L0' || tg?.code === 'L0_FREEZE';
+  const trustR = ready && !frozen ? Math.max(0, Math.min(1, tg.recR)) : 0;
+  const trustBadge = tg?.badge || (ready ? `${trustR}R` : '信任门控未就绪');
+  const trustReason = !ready ? '策略信任门控未就绪，暂停新开仓' :
+    tg.reason || (trustR === 0 ? '策略冻结，暂停新开仓' : trustBadge);
+  const isDailyProxyFallback = false;
 
   // 2. 五态市场环境与 STRUCTURAL_ROTATION 分化期个股严选系数 (regimeR)
   const { rotGate, valve } = deriveRotationGateFromSentiment(sentiment, wbLatest);
@@ -372,7 +321,10 @@ export function resolvePositionRMultiplier({
   let fiveStateLabel = rotGate?.fiveStateLabel || '';
   let regimeReason = '';
 
-  if (rotGate) {
+  if (!rotGate && !sentiment) {
+    regimeR = 0;
+    regimeReason = '天时总阀未就绪，暂停新开仓';
+  } else if (rotGate) {
     if (fiveState === 'BROAD_SELLOFF') {
       if (strategyKey === 'steady') {
         regimeR = 0.5;
@@ -475,17 +427,26 @@ export function resolvePositionRMultiplier({
   }
 
   const auctionR = ignAuctionGate ? ignAuctionGate.auctionR : 1.0;
-  const effectiveR = hasExplicitMult
+  if (valve === 'RED' && !(strategyKey === 'bottom' && fiveState === 'WASHOUT_BOUNCE')) {
+    regimeR = 0;
+    regimeReason = '红灯暂停新开仓';
+  }
+  if (sentiment && !['GREEN', 'YELLOW', 'RED'].includes(sentiment.riskValve)) {
+    regimeR = 0;
+    regimeReason = '天时总阀无效，暂停新开仓';
+  }
+  const blocked = Math.min(trustR, regimeR, auctionR) <= 0;
+  const effectiveR = blocked ? 0 : hasExplicitMult
     ? round2(Math.max(0, Math.min(1.5, Number(explicitRMultiplier))))
     : round2(Math.min(trustR, regimeR, auctionR));
 
   const reasonParts = [];
-  if (hasExplicitMult) {
+  if (hasExplicitMult && !blocked) {
     reasonParts.push(`显式指定风险系数 ${effectiveR}R`);
   } else {
     if (ignAuctionGate && !ignAuctionGate.pass) {
       reasonParts.push(
-        `${ignAuctionGate.tag}（竞价 ${ignAuctionGate.gapPct >= 0 ? '+' : ''}${ignAuctionGate.gapPct.toFixed(2)}%）：${ignAuctionGate.tip}`
+        ignAuctionGate.gapPct == null ? ignAuctionGate.tip : `${ignAuctionGate.tag}（竞价 ${ignAuctionGate.gapPct >= 0 ? '+' : ''}${ignAuctionGate.gapPct.toFixed(2)}%）：${ignAuctionGate.tip}`
       );
     }
     if (regimeR <= trustR && regimeReason) reasonParts.push(regimeReason);
@@ -498,7 +459,7 @@ export function resolvePositionRMultiplier({
   const badge =
     effectiveR <= 0
       ? ignAuctionGate && !ignAuctionGate.pass
-        ? `🛑 0R ${ignAuctionGate.status === 'SKIP_WEAK' ? '竞价绿开放弃' : '竞价高开不追'}`
+        ? `🛑 0R ${ignAuctionGate.status === 'MISSING_QUOTE' ? '竞价行情缺失' : ignAuctionGate.status === 'SKIP_WEAK' ? '竞价绿开放弃' : '竞价高开不追'}`
         : '🛑 0R 暂停开仓'
       : effectiveR <= 0.5
       ? `⚖️ ${effectiveR}R 减半试错`

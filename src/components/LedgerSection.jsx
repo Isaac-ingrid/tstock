@@ -1000,7 +1000,7 @@ export default function LedgerSection({
   return (
     <div className="ledger-wrap" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       {/* 🛡️ 本地磁盘自动双写金库防丢保护提示横幅 */}
-      {vaultStatus?.guarded && vaultStatus?.remoteSummary && (
+      {vaultStatus?.guarded && !vaultStatus.conflict && vaultStatus?.remoteSummary && (
         <div className="ledger-vault-guard">
           <div style={{ color: 'var(--warn-d)' }}>
             <b>🛡️ 本地磁盘金库防误删保护已触发：</b>
@@ -1041,7 +1041,7 @@ export default function LedgerSection({
             <h2 className="ledger-head-title">
               <span>📒</span> 实盘交易台账与人机对决复盘系统
               <span className="tag ledger-sub-badge">全链路点位审计 · 本地磁盘双写</span>
-              {vaultStatus && (
+              {vaultStatus && !vaultStatus.conflict && (
                 <span
                   style={{
                     fontSize: '11px',
@@ -1109,7 +1109,7 @@ export default function LedgerSection({
             >
               <span>⚙️</span> {hasAiKey ? 'AI已就绪' : 'AI配置'}
             </button>
-            {vaultStatus?.connected && onForceSyncVault && (
+            {vaultStatus?.connected && !vaultStatus.conflict && onForceSyncVault && (
               <button
                 type="button"
                 onClick={() => onForceSyncVault(false)}

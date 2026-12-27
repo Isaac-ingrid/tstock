@@ -26,6 +26,7 @@ export default function TradePage({
   onUpdateInitialCapital,
   wbLatest,
   trustGates = null,
+  liveSentiment,
   dbStatus,
   tradeLogs = [],
   isTailAlertTime = false,
@@ -96,7 +97,7 @@ export default function TradePage({
       <ConsoleSection
         pool={pool}
         tailActives={tailActives}
-        sentiment={sentiment}
+        sentiment={liveSentiment === undefined ? sentiment : liveSentiment}
         wbLatest={wbLatest}
         trustGates={trustGates}
         noticeRisks={noticeRisks}

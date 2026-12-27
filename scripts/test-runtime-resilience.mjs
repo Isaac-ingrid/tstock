@@ -6,12 +6,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import vm from 'node:vm';
+import * as inventory from '../src/services/inventory.js';
+import * as utils from '../src/services/utils.js';
+import * as calendar from '../src/services/calendar.js';
+import * as vaultSync from '../src/services/vaultSync.js';
+import { feedMeta, FEED_TTL } from '../src/services/preTradeGuard.js';
 import { deriveRotationGateFromSentiment, evaluateIgnitionAuctionGate } from '../src/services/positionSizing.js';
 
 const require = createRequire(import.meta.url);
 const swc = require('../node_modules/next/dist/build/swc');
 
-function createReactComponentHarness(jsxRelPath, stubModules = {}) {
+function createReactComponentHarness(jsxRelPath, stubModules = {}, { entry = 'default', globals = {}, onUpdate } = {}) {
   const fullPath = path.resolve(jsxRelPath);
   const src = fs.readFileSync(fullPath, 'utf8');
   const transformed = swc.transformSync(src, {
@@ -41,6 +46,7 @@ function createReactComponentHarness(jsxRelPath, stubModules = {}) {
       const setState = (valOrFn) => {
         const nextVal = typeof valOrFn === 'function' ? valOrFn(hooks[idx]) : valOrFn;
         hooks[idx] = nextVal;
+        onUpdate?.(nextVal);
       };
       return [hooks[idx], setState];
     },
@@ -63,6 +69,7 @@ function createReactComponentHarness(jsxRelPath, stubModules = {}) {
     useCallback(fn, deps) {
       return reactStub.useMemo(() => fn, deps);
     },
+    useLayoutEffect(effect, deps) { reactStub.useEffect(effect, deps); },
     useEffect(effect, deps) {
       const idx = hookIdx++;
       const prev = hooks[idx];
@@ -98,14 +105,16 @@ function createReactComponentHarness(jsxRelPath, stubModules = {}) {
     Object,
     Boolean,
     document: { hidden: false },
+    queueMicrotask,
+    ...globals,
   });
-  Component = moduleObj.exports.default || moduleObj.exports;
+  Component = moduleObj.exports[entry] || moduleObj.exports;
 
   function commitRender(props = currentProps) {
     currentProps = props;
     hookIdx = 0;
     pendingEffects = [];
-    lastTree = Component(props);
+    lastTree = Array.isArray(props) ? Component(...props) : Component(props);
     const toRun = pendingEffects;
     pendingEffects = [];
     for (const item of toRun) {
@@ -472,4 +481,224 @@ test('vwap.js 凭据发送边界、403/401 分流及非指数股前复权口径'
     else process.env.TSTOCK_INTERNAL_CRON_TOKEN = prevCronTok;
     fs.rmSync(tmpData, { recursive: true, force: true });
   }
+});
+
+test('实装金库 Hook：401 后按账号恢复、同版续传、异版冻结及显式拉取', async () => {
+  const store = new Map();
+  const localStorage = {
+    getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k),
+  };
+  let local = { pool: [], logs: [], availableCash: 100000 };
+  let remote = { ...local, revision: 1 };
+  let offline = true;
+  let expired = 0;
+  const writes = [];
+  const api = {
+    AUTH_LAST_USER_KEY: 'last',
+    fetchUserVault: async () => ({ ok: true, exists: true, vault: remote }),
+    saveUserVault: async payload => {
+      writes.push(payload);
+      if (offline) throw Object.assign(new Error('expired'), { status: 401 });
+      assert.equal(payload.expectedRevision, remote.revision);
+      remote = { ...payload, revision: remote.revision + 1 };
+      return { ok: true, revision: remote.revision };
+    },
+  };
+  const harness = createReactComponentHarness('src/services/useVaultSync.js', {
+    './api.js': api, './vaultSync.js': vaultSync, './utils.js': { toastWarn() {}, toastOk() {} },
+  }, { entry: 'useVaultSync', globals: { localStorage, window: { confirm: () => true } } });
+  const props = { read: () => local, apply: v => { local = v; }, reset: () => { local = { logs: [] }; },
+    expire: () => { expired++; }, refresh() {}, user: 'alice' };
+  const render = () => harness.render({ ...props, signature: JSON.stringify(local) });
+  const login = async () => {
+    await render().hydrateAuthenticatedVault({ username: 'alice' }, 'login');
+    await new Promise(resolve => setImmediate(resolve));
+    return render();
+  };
+  try {
+    await login();
+    local = { ...local, availableCash: 98000, logs: [{ eventId: 'fill-1' }] };
+    await render().performVaultSync();
+    assert.equal(expired, 1);
+    const key = 't-vault-outbox:alice';
+    assert.equal(JSON.parse(store.get(key)).snapshot.availableCash, 98000);
+    assert.equal(store.has('t-vault-outbox:bob'), false);
+    local = { logs: [] };
+    offline = false;
+    await login();
+    assert.equal(local.availableCash, 98000);
+    assert.equal(remote.logs.length, 1);
+    assert.equal(store.has(key), false);
+    local = { ...local, logs: [...local.logs, { eventId: 'fill-2' }], availableCash: 97000 };
+    render();
+    assert.equal(JSON.parse(store.get(key)).snapshot.logs.length, 2);
+    remote = { ...remote, revision: 3, availableCash: 98500 };
+    const conflict = await login();
+    assert.equal(conflict.vaultStatus.conflict, true);
+    assert.equal(local.availableCash, 97000);
+    await conflict.performVaultSync(true);
+    assert.equal(writes.length, 2);
+    await conflict.resolveVault('pull');
+    assert.equal(local.availableCash, 98500);
+    assert.equal(store.has(key), false);
+  } finally { harness.unmount(); }
+});
+
+test('实装轮询 Hook：成功后持续更新，超时清空有效值并暴露错误', async () => {
+  const timers = [];
+  let attempts = 0;
+  const api = {
+    fetchLimitUpPool: async () => ({ ok: true, sentiment: { riskValve: 'GREEN' } }),
+    fetchStrategyPerf: async () => {
+      if (++attempts === 2) throw new Error('timeout');
+      return { ok: true, trustGates: { short: { recR: 1 } } };
+    },
+  };
+  const harness = createReactComponentHarness('src/services/useRiskFeeds.js', {
+    './api.js': api, './preTradeGuard.js': { feedMeta, FEED_TTL },
+  }, { entry: 'useRiskFeeds', globals: { document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    setInterval: fn => timers.push(fn), setTimeout: () => 0 } });
+  const args = [true, () => {}];
+  try {
+    harness.render(args);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(harness.render(args).strategyTrustGates.short.recR, 1);
+    await timers[1]();
+    const after = harness.render(args);
+    assert.equal(after.strategyTrustGates, null);
+    assert.equal(after.trustGateMeta.error, 'timeout');
+    await timers[1]();
+    assert.equal(harness.render(args).strategyTrustGates.short.recR, 1);
+  } finally { harness.unmount(); }
+});
+
+test('尾盘页真实按钮：当日禁用并展示锁仓，下一交易日可提交', () => {
+  const harness = createReactComponentHarness('src/components/TailSection.jsx', {
+    '../services/inventory.js': inventory,
+    '../services/utils.js': utils,
+    '../services/calendar.js': { ...calendar, syncRemoteTradeCalendar: async () => true },
+    '../services/risk.js': { loadPosRules: () => ({}) },
+    '../services/tradingSystem.js': { resolvePositionRMultiplier: () => ({ effectiveR: 0, reason: '冻结' }) },
+    '../services/tail.js': { getTailBuyCandidates: () => [] },
+    '../services/api.js': { loadLocalTrackedCodes: () => [], fetchIgnitionTracking: async () => ({ ok: false }) },
+    './board/boardShared.jsx': {}, './DirectMoneyInput.jsx': {},
+  });
+  const act = { id: 'tail1', code: '600001', cost: 10, price: 10, shares: 100, buyDate: '2026-12-22' };
+  let received;
+  const render = day => harness.render({ referenceDate: day + 'T10:00:00+08:00', totalAssets: 100000,
+    actives: [act], onExecTailExit: item => { received = item; } });
+  try {
+    const first = render('2026-12-22');
+    const lock = collectElements(first, e => e.type === 'span' && e.props.children.join('').includes('T+1 锁仓'));
+    assert.equal(lock.length, 1);
+    assert.ok(collectElements(first, e => e.type === 'button' && e.props.children.includes(lock[0]))[0].props.disabled);
+    assert.ok(JSON.stringify(render('2026-12-26')).includes('非交易日休市'));
+    delete act.buyDate;
+    assert.ok(JSON.stringify(render('2026-12-23')).includes('建仓日缺失 · 请核账'));
+    act.buyDate = '2026-12-22';
+    const next = render('2026-12-23');
+    const exit = collectElements(next, e => e.type === 'button' && e.props.children.includes('⚡ 平仓回笼现金'))[0];
+    assert.equal(exit.props.disabled, false);
+    exit.props.onClick();
+    assert.equal(received, act);
+  } finally { harness.unmount(); }
+});
+
+test('损坏 outbox 隔离并显式拉取，云端 ACK 先释放 outbox，修订号缓存超额不误报', async () => {
+  const key = 't-vault-outbox:alice';
+  const store = new Map([[key, '{broken']]);
+  const revWrites = [];
+  const localStorage = {
+    getItem: k => store.get(k) ?? null,
+    removeItem: k => store.delete(k),
+    setItem: (k, v) => {
+      if (k.startsWith('t-vault-revision:')) {
+        revWrites.push([v, store.has(key)]);
+        throw new Error('QuotaExceededError');
+      }
+      store.set(k, v);
+    },
+  };
+  let local = { logs: [], availableCash: 100 };
+  let writes = 0;
+  const harness = createReactComponentHarness('src/services/useVaultSync.js', {
+    './api.js': { AUTH_LAST_USER_KEY: 'last',
+      fetchUserVault: async () => ({ ok: true, exists: true, revision: 3, vault: { logs: [], availableCash: 500 } }),
+      saveUserVault: async () => { writes++; return { ok: true, revision: 4 }; } },
+    './vaultSync.js': vaultSync, './utils.js': { toastWarn() {}, toastOk() {} },
+  }, { entry: 'useVaultSync', globals: { localStorage, window: { confirm: () => true } } });
+  const props = { user: 'alice', read: () => local, apply: v => { local = v; }, refresh() {}, reset() {}, expire() {} };
+  const render = () => harness.render({ ...props, signature: JSON.stringify(local) });
+  try {
+    await render().hydrateAuthenticatedVault({ username: 'alice' }, 'login');
+    const result = render();
+    assert.equal(result.vaultStatus.ready, true);
+    assert.equal(result.vaultStatus.conflict, true);
+    assert.match(result.vaultStatus.error, /缓存损坏/);
+    await result.resolveVault('keep');
+    assert.equal(store.get(key), '{broken');
+    assert.equal(writes, 0);
+    assert.equal(local.availableCash, 100);
+    await result.resolveVault('pull');
+    assert.equal(render().vaultStatus.conflict, false);
+    assert.equal(local.availableCash, 500);
+    local = { ...local, logs: [{ eventId: 'new' }] };
+    const saved = await render().performVaultSync();
+    assert.equal(saved.ok, true);
+    assert.equal(writes, 1);
+    assert.deepEqual(revWrites.at(-1), ['4', false]);
+    assert.equal(store.has(key), false);
+    assert.equal(render().vaultStatus.error, undefined);
+  } finally { harness.unmount(); }
+});
+
+test('风控轮询挂起时 TTL 定时器主动唤醒两路状态并撤下有效值', async () => {
+  let now = 1000000;
+  const timers = [], intervals = [], updates = [];
+  const fetch = value => async () => now === 1000000 ? { ok: true, ...value } : new Promise(() => {});
+  const harness = createReactComponentHarness('src/services/useRiskFeeds.js', {
+    './api.js': { fetchLimitUpPool: fetch({ sentiment: { riskValve: 'GREEN' } }),
+      fetchStrategyPerf: fetch({ trustGates: { short: { recR: 1 } } }) },
+    './preTradeGuard.js': { feedMeta, FEED_TTL },
+  }, { entry: 'useRiskFeeds', onUpdate: v => updates.push(v), globals: {
+    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    Date: { now: () => now }, setInterval: fn => intervals.push(fn),
+    setTimeout: (fn, ms) => timers.push({ fn, ms }), clearTimeout() {},
+  } });
+  const args = [true, () => {}];
+  try {
+    harness.render(args);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(harness.render(args).liveSentiment.riskValve, 'GREEN');
+    assert.deepEqual(timers.map(t => t.ms), [FEED_TTL, FEED_TTL]);
+    now += FEED_TTL - 1;
+    intervals[0]();
+    intervals[1]();
+    assert.equal(harness.render(args).trustGateMeta.isStale, false);
+    updates.length = 0;
+    now++;
+    timers.forEach(t => t.fn());
+    assert.deepEqual(updates.map(v => v.value), [null, null]);
+    const expired = harness.render(args);
+    assert.ok(expired.sentimentMeta.isStale && expired.trustGateMeta.isStale);
+    assert.equal(expired.liveSentiment, null);
+    assert.equal(expired.strategyTrustGates, null);
+  } finally { harness.unmount(); }
+});
+
+test('冲突统一交给 SafetyStatus，损坏缓存只允许显式拉取，台账隐藏旧覆盖按钮', () => {
+  const ledger = fs.readFileSync('src/components/LedgerSection.jsx', 'utf8');
+  assert.match(ledger, /vaultStatus\?\.guarded && !vaultStatus\.conflict && vaultStatus\?\.remoteSummary/);
+  assert.match(ledger, /vaultStatus\?\.connected && !vaultStatus\.conflict && onForceSyncVault/);
+  const harness = createReactComponentHarness('src/components/SafetyStatus.jsx');
+  const actions = [];
+  const props = { trustGateMeta: {}, sentimentMeta: {}, resolveVault: action => actions.push(action) };
+  try {
+    for (const corrupt of [true, false]) {
+      actions.length = 0;
+      const tree = harness.render({ ...props, vaultStatus: { ready: true, conflict: true, corrupt, error: '缓存损坏' } });
+      collectElements(tree, e => e.type === 'button').forEach(e => e.props.onClick());
+      assert.deepEqual(actions, corrupt ? ['pull'] : ['keep', 'merge', 'pull']);
+    }
+  } finally { harness.unmount(); }
 });

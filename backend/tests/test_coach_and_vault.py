@@ -10,6 +10,24 @@ from backend.user_vault import load_user_vault, save_user_vault
 
 
 class TestCoachAndUserVault(unittest.IsolatedAsyncioTestCase):
+    def test_vault_snapshot_event_idempotence_and_conflict_on_force(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            trade = {"eventId": "order-1", "qty": 100}
+            holding = {"code": "600123", "shares": 100, "tp1Triggered": True,
+                       "tp1FilledQty": 100, "effectiveStop": 10.5}
+            payload = {"logs": [trade, trade], "availableCash": 12345, "pool": [holding]}
+            opts = {"data_dir": tmpdir, "username": "trader"}
+            for rev in (0, 1):
+                self.assertTrue(save_user_vault(payload, expected_revision=rev, **opts)["ok"])
+            stale = save_user_vault({"logs": []}, force=True, expected_revision=1, **opts)
+            self.assertTrue(stale["conflict"])
+            saved = load_user_vault(**opts)["vault"]
+            self.assertEqual(saved["logs"], [trade])
+            self.assertEqual(saved["availableCash"], 12345)
+            self.assertEqual(saved["pool"], [holding])
+            with self.assertRaises(ValueError):
+                save_user_vault({"logs": [trade, dict(trade, qty=200)]}, **opts)
+
     def test_user_vault_atomic_save_backup_and_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             # 初始为空状态

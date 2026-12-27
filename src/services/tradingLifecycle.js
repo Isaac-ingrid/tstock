@@ -4,7 +4,8 @@
    引擎 B：尾盘隔夜突击 + T+1早盘冲高兑现（截止时刻锁 + 禁水下正T）
    ============================================================ */
 
-import { getTodayTStatus, resolveStockCategory } from './utils.js';
+import { inventoryStatus } from './inventory.js';
+import { resolveStockCategory } from './utils.js';
 import { getCNClock, isAShareTradeDay } from './calendar.js';
 import { DEFAULT_POS_RULES, SYSTEM_VIOLATION_TAGS } from './risk.js';
 import { resolveStockTradePlan } from './positionSizing.js';
@@ -76,7 +77,7 @@ function inferEntryFromLogs(code6, tradeLogs = []) {
 /**
  * 评估持仓生命周期纪律锁：
  * - 尾盘隔夜仓：T+0锁仓 / T+1 兑现窗 / 超 cutoff 滞留红牌 + 禁水下正T
- * - 起爆潜伏仓：潜伏第 D/N 日时间止损 + 做T降本安全垫（需真实做T覆盖初始风险且现价高于止损）+ 交易日未平正T联动 getTodayTStatus
+ * - 起爆潜伏仓：潜伏第 D/N 日时间止损 + 做T降本安全垫（需真实做T覆盖初始风险且现价高于止损）+ 交易日未平正T联动 inventoryStatus
  */
 export function evaluateHoldingLifecycle(stock, { tradeLogs = [], now = new Date(), calcSnap = null, posRules = null } = {}) {
   const shares = Math.max(0, Number(stock?.shares) || 0);
@@ -88,7 +89,7 @@ export function evaluateHoldingLifecycle(stock, { tradeLogs = [], now = new Date
   const code6 = String(stock.code || '').padStart(6, '0');
   const plan = resolveStockTradePlan(stock, calcSnap, rules);
   const inferred = inferEntryFromLogs(code6, tradeLogs);
-  const entryDate = String(stock.entryDate || stock.date || inferred.entryDate || '').slice(0, 10);
+  const entryDate = String(stock.buyDate || stock.entryDate || stock.date || inferred.entryDate || '').slice(0, 10);
   const heldTradeDays = entryDate ? countHeldTradeDays(entryDate, ck.dateStr) : 0;
 
   const px = Math.max(0, Number(stock.price) || Number(stock.cost) || 0);
@@ -146,8 +147,8 @@ export function evaluateHoldingLifecycle(stock, { tradeLogs = [], now = new Date
       tCushionPerShare >= Math.max(0.02, round2(initialRiskPerShare - 0.005))
   );
 
-  // 统一复用 getTodayTStatus 计算当日真实未平正T敞口（非交易日不报警）
-  const tStatus = isTradeDayNow ? getTodayTStatus(stock, tradeLogs) : null;
+  // 统一复用 inventoryStatus 计算当日真实未平正T敞口（非交易日不报警）
+  const tStatus = isTradeDayNow ? inventoryStatus(stock, tradeLogs, ck.dateStr) : null;
   const unclosedShares = isTradeDayNow ? Math.max(0, Number(tStatus?.unclosedShares) || 0) : 0;
   const unclosedWarn = isTradeDayNow && unclosedShares > 0 && ck.mins >= 865;
 
@@ -219,7 +220,15 @@ export function evaluateHoldingLifecycle(stock, { tradeLogs = [], now = new Date
       ? `触及 T1(¥${plan.tp1.toFixed(2)}) 先锁半仓推保本，余仓沿 MA60(¥${ma60.toFixed(2)}) 趋势防守（硬止损 ¥${plan.stopPrice.toFixed(2)}）`
       : `围绕分时均线高抛低吸磨低成本，硬防守线 ¥${plan.stopPrice.toFixed(2)}`;
 
-  if (unclosedWarn) {
+  if (stock.tp1Triggered && +stock.effectiveStop > 0) {
+    const effectiveStop = Math.max(+stock.effectiveStop, plan.stopPrice || 0);
+    const breached = px > 0 && px <= effectiveStop;
+    phase = breached ? 'TP1_STOP_ALERT' : 'TP1_FILLED';
+    tone = breached ? 'risk' : 'safe';
+    badge = breached ? '⚠️ 跌至保本防守线' : 'TP1 已兑现 · 保本止损';
+    text = `TP1 已兑现 ${stock.tp1FilledQty} 股，保本止损 ¥${effectiveStop.toFixed(2)}${breached ? '，请立即核对可卖数量并执行防守' : '，余仓继续跟踪'}`;
+    if (unclosedWarn) text += `，另有 ${unclosedShares} 股未平T`;
+  } else if (unclosedWarn) {
     phase = 'UNCLOSED_T_WARN';
     tone = 'risk';
     badge = `⚠️ 未平T敞口 ${unclosedShares}股`;
@@ -261,6 +270,7 @@ export function evaluateHoldingLifecycle(stock, { tradeLogs = [], now = new Date
     forbidPositiveT: false,
     timeStopDue,
     ma60,
+    effectiveStop: stock.tp1Triggered ? Math.max(+stock.effectiveStop || 0, plan.stopPrice) : plan.stopPrice,
     ma60TrendBroken,
     unclosedWarn,
     unclosedShares,
@@ -302,7 +312,7 @@ export function resolveDailyExecutionPhase({
   activeTails.forEach((t) => {
     const c6 = String(t.code || '').padStart(6, '0');
     activeTailCodes.add(c6);
-    const lc = evaluateHoldingLifecycle({ ...t, isTailActive: true, entryDate: t.date }, { tradeLogs, now, posRules: rules });
+    const lc = evaluateHoldingLifecycle({ ...t, isTailActive: true, entryDate: t.buyDate || t.entryDate || t.date }, { tradeLogs, now, posRules: rules });
     if (lc && lc.phase !== 'T0_LOCKED') pendingTailExitCount += 1;
     if (lc && lc.phase === 'TAIL_OVERDUE') overdueTailCount += 1;
   });
