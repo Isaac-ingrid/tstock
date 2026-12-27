@@ -291,6 +291,7 @@ async function fetchSnapshot({ force = true } = {}) {
 const { detectBearishKlineRisk } = require('./backtest');
 const {
   evaluateLiveMacroGate,
+  evaluateRotationStrictGate,
   resolveMainThemeSectors,
   computeStockMacroMetrics,
 } = require('./macro_gate');
@@ -389,6 +390,16 @@ function scoreTail(c, vw, kl, medianTI, isMainTheme = false) {
     console.error('  东财 clist 限流时，可先跑 node snapshot_fallback.js 生成兜底快照（但那不是实时价，仅供试跑）。');
     process.exit(2);
   }
+  // Do not confuse a strong-movers subset with full breadth.
+  const shDdRisk = env.distributionDays?.sh?.riskLevel || 'UNAVAILABLE';
+  const zzDdRisk = env.distributionDays?.zz?.riskLevel || shDdRisk;
+  const ddOrder = { SEVERE: 4, HIGH: 3, CAUTION: 2, NORMAL: 1, UNAVAILABLE: 0 };
+  const worstDdRisk = (ddOrder[zzDdRisk] || 0) > (ddOrder[shDdRisk] || 0) ? zzDdRisk : shDdRisk;
+  env.rotationGate = evaluateRotationStrictGate({
+    ...env, envLevel: env.level, shDdRisk, worstDdRisk,
+    upRatioPct: all.length && all.length === totalMarketCount
+      ? 100 * all.filter(s => s.chgPct > 0).length / all.length : null,
+  });
   const mainThemeSet = resolveMainThemeSectors(all);
   console.log(`  已抓取强势区间样本 ${all.length} 只（全市场 ${totalMarketCount} 只，识别热点主线 ${mainThemeSet.size} 个）`);
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
+import math
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -683,11 +684,13 @@ async def fetch_tencent_market_snapshot(
                             continue
                         px = safe_float(f[3])
                         prev_c = safe_float(f[4])
-                        if px <= 0 or prev_c <= 0:
+                        if not (0 < px < math.inf and 0 < prev_c < math.inf):
                             continue
                         name = str(f[1] or "").strip()
                         open_px = safe_float(f[5], px)
-                        chg = round(safe_float(f[32]), 2)
+                        chg = round(safe_float(f[32], math.nan), 2)
+                        if not math.isfinite(chg):
+                            continue
                         high = safe_float(f[33], px)
                         low = safe_float(f[34], px)
                         amt = safe_float(f[37]) * 10000.0
@@ -750,10 +753,15 @@ async def fetch_tencent_market_snapshot(
         dn_c = 0
         fl_c = 0
         quote_batch: Dict[str, dict] = {}
-        for g in groups:
-            if not isinstance(g, list):
+        failed_batches = 0
+        for batch, g in zip(chunks, groups):
+            expected = {tc[2:] for tc in batch}
+            if not isinstance(g, list) or not any(item["code"] in expected for item in g):
+                failed_batches += 1
                 continue
             for item in g:
+                if item["code"] not in expected or item["code"] in quote_batch:
+                    continue
                 all_rows.append(item)
                 if item["chg"] > 0:
                     up_c += 1
@@ -785,6 +793,12 @@ async def fetch_tencent_market_snapshot(
         dominant_date = max(date_counts.items(), key=lambda kv: kv[1])[0] if date_counts else ""
         snap_obj = {
             "date": dominant_date,
+            "dominantQuoteDate": dominant_date,
+            "expectedSymbols": len(sec_map),
+            "fetchedSymbols": len(quote_batch),
+            "failedBatches": failed_batches,
+            "totalBatches": len(chunks),
+            "coveragePct": 100 * len(quote_batch) / len(sec_map) if sec_map else 0.0,
             "rows": all_rows,
             "byCode": {r["code"]: r for r in all_rows},
             "upCount": up_c,

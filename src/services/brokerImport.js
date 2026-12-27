@@ -124,13 +124,11 @@ function normalizeIsoDate(raw) {
   return '';
 }
 
-function normalizeHHMM(raw) {
+function normalizeTradeTime(raw) {
   const s = String(raw || '').trim();
-  const m = s.match(/(\d{1,2}):(\d{2})/);
-  if (m) return `${m[1].padStart(2, '0')}:${m[2]}`;
-  const m2 = s.match(/^(\d{2})(\d{2})(\d{2})?$/);
-  if (m2 && Number(m2[1]) <= 23 && Number(m2[2]) <= 59) return `${m2[1]}:${m2[2]}`;
-  return '';
+  const m = s.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/) || s.match(/^(\d{2})(\d{2})(\d{2})?$/);
+  if (!m || +m[1] > 23 || +m[2] > 59 || +m[3] > 59) return '10:00';
+  return m[1].padStart(2, '0') + ':' + m[2] + (m[3] ? ':' + m[3] : '');
 }
 
 function findColumnIndex(headers, patterns) {
@@ -173,6 +171,7 @@ export function parseBrokerPositions(rawText, existingPool = []) {
       colMap = {
         code: codeIdx,
         name: findColumnIndex(h, [/证券名称/, /股票名称/, /^名称$/, /^简称$/, /^name$/i]),
+        sector: findColumnIndex(h, [/行业/, /^板块$/, /^sector$/i]),
         shares: sharesIdx,
         sellable: findColumnIndex(h, [/可用余额/, /可卖数量/, /可用数量/, /可卖股数/, /^可用$/]),
         cost: costIdx,
@@ -274,6 +273,7 @@ export function parseBrokerPositions(rawText, existingPool = []) {
     mergedByCode.set(code, {
       code,
       name: name || existing?.name || code,
+      ...(colMap?.sector >= 0 ? { hybk: cols[colMap.sector] } : {}),
       shares: cleanShares,
       sellableShares: cleanSellable,
       cost: Math.round(cleanCost * 100) / 100,
@@ -386,7 +386,8 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
       return;
     }
     const date = (colMap.date >= 0 ? normalizeIsoDate(cols[colMap.date]) : '') || fallbackDate;
-    const time = (colMap.time >= 0 ? normalizeHHMM(cols[colMap.time]) : '') || '10:00';
+    const rawTime = normalizeTradeTime(cols[colMap.time]);
+    const time = rawTime.slice(0, 5);
     const name = colMap.name >= 0 ? String(cols[colMap.name] || '').trim() : code;
 
     // 汇总券商显式给出的费用列；若未导出费用列则用全站统一 A 股费用公式自动补算
@@ -411,7 +412,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
         }).totalFee;
 
     rawExecs.push({
-      seq: idx,
+      seq: idx, rawTime,
       date,
       time,
       code,
@@ -425,18 +426,50 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
 
   // 按时间正序排列便于同日正T/倒T配对
   rawExecs.sort((a, b) => {
-    const ka = `${a.date} ${a.time}`;
-    const kb = `${b.date} ${b.time}`;
+    const ka = `${a.date} ${a.rawTime}`;
+    const kb = `${b.date} ${b.rawTime}`;
     if (ka !== kb) return ka.localeCompare(kb);
     return a.seq - b.seq;
   });
 
+  // 跨批次可能只重叠一条腿。先识别已导入的原始成交，再分组配对，避免旧买单配上新卖单。
+  const seenLegs = new Map();
+  const legacyLegs = new Map();
+  const existingSet = new Map();
+  const add = (map, key, count = 1) => map.set(key, (map.get(key) || 0) + count);
+  function take(map, key) {
+    const count = map.get(key) || 0;
+    if (count < 1) return false;
+    map.set(key, count - 1);
+    return true;
+  }
+  const legacyKey = (date, code, side, price, qty) =>
+    [date, code, side, Number(price), Number(qty)].join('|');
+  for (const log of existingLogs || []) {
+    if (log.brokerLegs?.length) {
+      // A single execution can appear in several partial matches. Count its allocated shares once.
+      for (const leg of log.brokerLegs) add(seenLegs, leg, +log.qty || +leg.split('|').at(-1));
+    } else if ((+log.buy > 0) !== (+log.sell > 0)) {
+      const code = normalizeCode6(log.code || String(log.stock || '').match(/[0-9]{6}/)?.[0]);
+      const buy = +log.buy > 0;
+      add(legacyLegs, legacyKey(log.date, code, buy ? 'BUY' : 'SELL', buy ? log.buy : log.sell, log.qty));
+    } else {
+      add(existingSet, buildTradeFingerprint(log));
+    }
+  }
+  for (const [leg, shares] of seenLegs) seenLegs.set(leg, Math.ceil(shares / +leg.split('|').at(-1)));
+  for (const ex of rawExecs) {
+    const key = time => [ex.date, time, ex.code, ex.side, ex.price, ex.qty].join('|');
+    ex.leg = key(ex.rawTime);
+    ex.imported = take(seenLegs, ex.leg) || (ex.time !== ex.rawTime && take(seenLegs, key(ex.time))) ||
+      take(legacyLegs, legacyKey(ex.date, ex.code, ex.side, ex.price, ex.qty));
+  }
   const produced = [];
   if (pairSameDayT) {
     // 按 (date, code) 分组配对同日买卖做T
     const groups = new Map();
     rawExecs.forEach((ex) => {
-      const k = `${ex.date}|${ex.code}`;
+      const k = `${ex.date}|${ex.code}|${ex.imported}`;
       if (!groups.has(k)) groups.set(k, []);
       groups.get(k).push(ex);
     });
@@ -452,7 +485,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
         const s = sells[si];
         const matchQty = Math.min(b.rem, s.rem);
         if (matchQty > 0) {
-          const buyFirst = `${b.time}` <= `${s.time}` && (b.time !== s.time || b.seq < s.seq);
+          const buyFirst = b.rawTime < s.rawTime || (b.rawTime === s.rawTime && b.seq < s.seq);
           const dir = buyFirst ? '正T' : '倒T';
           const bFeeShare = b.qty > 0 ? (b.fee * matchQty) / b.qty : 0;
           const sFeeShare = s.qty > 0 ? (s.fee * matchQty) / s.qty : 0;
@@ -461,6 +494,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
           const net = Math.round((gross - totalFee) * 100) / 100;
           produced.push({
             date: b.date,
+            imported: b.imported, rawTime: buyFirst ? s.rawTime : b.rawTime, brokerLegs: [b.leg, s.leg],
             time: buyFirst ? s.time : b.time,
             code: b.code,
             name: b.name || s.name,
@@ -487,6 +521,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
         const feeShare = Math.round(((b.fee * b.rem) / b.qty) * 100) / 100;
         produced.push({
           date: b.date,
+          imported: b.imported, rawTime: b.rawTime, brokerLegs: [b.leg],
           time: b.time,
           code: b.code,
           name: b.name,
@@ -506,6 +541,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
         const feeShare = Math.round(((s.fee * s.rem) / s.qty) * 100) / 100;
         produced.push({
           date: s.date,
+          imported: s.imported, rawTime: s.rawTime, brokerLegs: [s.leg],
           time: s.time,
           code: s.code,
           name: s.name,
@@ -526,6 +562,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
       const isBuy = ex.side === 'BUY';
       produced.push({
         date: ex.date,
+        imported: ex.imported, rawTime: ex.rawTime, brokerLegs: [ex.leg],
         time: ex.time,
         code: ex.code,
         name: ex.name,
@@ -543,15 +580,13 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
   }
 
   // 与现有台账指纹去重
-  const existingSet = new Set((existingLogs || []).map(buildTradeFingerprint));
   let skippedDuplicates = 0;
   const records = produced
-    .sort((a, b) => `${b.date} ${b.time}`.localeCompare(`${a.date} ${a.time}`))
-    .map((rec) => {
+    .sort((a, b) => `${b.date} ${b.rawTime}`.localeCompare(`${a.date} ${a.rawTime}`))
+    .map(({ imported, ...rec }) => {
       const fp = buildTradeFingerprint(rec);
-      const isDuplicate = existingSet.has(fp);
+      const isDuplicate = imported || take(existingSet, fp);
       if (isDuplicate) skippedDuplicates += 1;
-      existingSet.add(fp);
       return { ...rec, fingerprint: fp, isDuplicate };
     });
 

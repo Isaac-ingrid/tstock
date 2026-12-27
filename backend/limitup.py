@@ -316,6 +316,21 @@ def format_time_str(val: Any) -> str:
     return str(val)
 
 
+def _breadth_provenance(has_breadth, snapshot):
+    keys = ("expectedSymbols", "fetchedSymbols", "failedBatches", "totalBatches",
+            "coveragePct", "dominantQuoteDate")
+    stats = {k: (snapshot or {}).get(k) for k in keys}
+    if snapshot is None:
+        verified = has_breadth
+        level = "NORMAL" if verified else "BLOCKED"
+    else:
+        verified = ((stats["coveragePct"] or 0) >= 80 and stats["failedBatches"] == 0
+                    and sum(snapshot.get(k) or 0 for k in ("upCount", "downCount", "flatCount")) > 0)
+        level = "LIMITED_SENTIMENT" if verified else "BLOCKED"
+    return dict(degraded=level != "NORMAL", degradationLevel=level,
+                breadthVerified=verified, coverageStats=stats)
+
+
 async def get_limitup_pool(
     date_str: Optional[str] = None,
     mystic_roots: Optional[str] = None,
@@ -674,10 +689,12 @@ async def _build_limitup_pool_inner(
             except Exception:
                 pass
 
+        breadth_snapshot = qq_snap if used_qq_fallback else None
         # 若广度接口单独被限流导致 0/0，从腾讯全市场实时快照补齐真实涨跌家数
         if (up_count + down_count) == 0 and not is_history_mode:
             try:
                 qq_b = qq_snap or await fetch_tencent_market_snapshot(client, mainboard_only=False, ttl=12.0)
+                breadth_snapshot = qq_b
                 up_count = int(qq_b.get("upCount") or 0)
                 down_count = int(qq_b.get("downCount") or 0)
                 flat_count = int(qq_b.get("flatCount") or 0)
@@ -1193,7 +1210,7 @@ async def _build_limitup_pool_inner(
     cov_reasons: Dict[str, int] = {}
     channels_total = 3  # 涨停池 / 炸板池 / 全市场涨跌广度
     channels_ok = 3
-    if used_qq_fallback:
+    if breadth_snapshot is not None:
         channels_ok = 2
         cov_reasons["upstream_degraded"] = 1
     elif not items and not zb_items and not has_breadth:
@@ -1209,17 +1226,20 @@ async def _build_limitup_pool_inner(
         not_evaluated_reasons=cov_reasons,
         label="连板情绪与广度通道",
     )
+    proof = _breadth_provenance(has_breadth, breadth_snapshot)
     data_provenance = build_data_provenance(
-        provider="tencent_realtime_fallback" if used_qq_fallback else "eastmoney",
+        provider="tencent_realtime_fallback" if breadth_snapshot is not None else "eastmoney",
         endpoint="getTopicZTPool+getTopicZBPool+clist",
         as_of=actual_date,
         adjusted=True,
         point_in_time=not is_history_mode,
         survivorship_bias_free=False,
-        degraded=bool(used_qq_fallback),
-        notes="东财实时池限流时降级至腾讯活跃主板快照，炸板与封单金额为近似口径" if used_qq_fallback else "东财实时涨停/炸板/跌停全市场池",
+        degraded=proof["degraded"],
+        notes=("东财实时池限流时降级至腾讯活跃主板快照，炸板与封单金额为近似口径" if used_qq_fallback
+               else "东财实时池，腾讯快照补充广度" if breadth_snapshot is not None else "东财实时涨停/炸板/跌停全市场池"),
     )
 
+    data_provenance.update(proof)
     result = {
         "ok": True,
         "date": actual_date,
@@ -1250,8 +1270,9 @@ async def _build_limitup_pool_inner(
     if not raw_pool and (up_count + down_count) == 0:
         async with _CACHE_LOCK:
             stale = _LIMITUP_STALE_BACKUP.get(cache_key)
-        if stale is not None:
-            return {**stale, "fromStaleBackup": True}
+        if stale is not None and not proof["breadthVerified"]:
+            return {**stale, "fromStaleBackup": True,
+                    "dataProvenance": {**stale["dataProvenance"], **proof}}
 
     ttl_val = HISTORY_CACHE_TTL if is_history_mode else CACHE_TTL
     now_done = time.monotonic()

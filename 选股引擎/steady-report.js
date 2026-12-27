@@ -71,7 +71,7 @@ tr:hover td{background:var(--surface2)}
 <div class="funnel">
   <div class="fs"><div class="n">${pool}</div><div class="l">股息+市值+ROE 交集</div></div>
   <span class="arw">→</span>
-  <div class="fs"><div class="n">${fit}</div><div class="l">振幅 1.5–5.5% 适配</div></div>
+  <div class="fs"><div class="n">${fit}</div><div class="l">硬门禁通过</div></div>
   <span class="arw">→</span>
   <div class="fs"><div class="n">${top.length}</div><div class="l">四维打分入榜</div></div>
 </div>
@@ -94,8 +94,7 @@ tr:hover td{background:var(--surface2)}
   </table>
   <p class="small" style="margin-top:10px">
     打分权重：股息率 30 + ROE 30 + 振幅适配 20 + 趋势 20。
-    振幅一栏是<b>刻意保留的门槛</b>——稳健不等于死水，20 日均振幅低于 1.5% 的票做T连手续费都赚不回，
-    高于 5.5% 的又不是底仓该有的性格。2–4% 是这类标的的舒适区。
+  20 日均振幅采用与历史研究一致的 1.2%–3.8% 区间。
   </p>
 </section>
 
@@ -108,7 +107,7 @@ tr:hover td{background:var(--surface2)}
         <li><b>总市值 ≥ 300 亿</b>：流动性 + 抗操纵，10 万级资金进出无冲击</li>
         <li><b>股息率 ≥ 2%</b>：愿不愿意分钱是态度问题，也是底仓的现金流来源</li>
         <li><b>ROE ≥ 10%</b>：用 2026Q3 加权 ROE，单期值不是五年均值</li>
-        <li><b>20 日均振幅 1.5%–5.5%</b>：决定了这票"能不能做T"</li>
+        <li><b>20 日均振幅 1.2%–3.8%</b>：决定了这票"能不能做T"</li>
         <li><b>趋势与 MA20 方向</b>：价在 MA60 上方且 MA20 上行记为多头</li>
       </ul>
     </div>

@@ -47,6 +47,7 @@ const EXIT_REASON_LABELS = {
   SKIPPED_GAP: '🚫 高开超买区放弃',
   SKIPPED_GAP_DOWN: '⬇️ 跳空破买区放弃',
   SKIPPED_WEAK_AUCTION: '🥀 竞价绿开放弃',
+  UNFILLED_POST_AUCTION: '09:30 竞价确认后未成交',
   BLOCKED_LIMIT_UP: '🔒 一字涨停排不进',
   OPEN_T0_LOCKED: '🌙 T+0锁仓中',
   OPEN_HOLDING: '⏳ 在途持仓中',
@@ -287,6 +288,7 @@ function ShadowEquitySvgChart({ curve = [], trackMode = 'historical' }) {
 }
 
 export default function PerfPage({
+  initialData = null,
   tradeLogs = [],
   pool = [],
   onAddStock,
@@ -295,8 +297,8 @@ export default function PerfPage({
   onTabChange,
   onTrustGatesChange = null,
 }) {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState(initialData);
+  const [loading, setLoading] = useState(!initialData);
   const [syncing, setSyncing] = useState(false);
   const [replaying, setReplaying] = useState(false);
   const [replayDays, setReplayDays] = useState(680);
@@ -329,11 +331,9 @@ export default function PerfPage({
       }
       const res = await fetchStrategyPerf(forceRefresh);
       if (!mountedRef.current || seq !== loadSeqRef.current) return false;
+      onTrustGatesChange?.(res);
       if (res && res.ok) {
         setData(res);
-        if (onTrustGatesChange && res.trustGates) {
-          onTrustGatesChange(res.trustGates);
-        }
         // 若本地尚未生成多年度历史回溯账本，首次自动落到实盘视图并在顶部引导一键生成
         if (!res.historicalReplay?.ok) {
           setEvalTrack(prev => (prev === 'historical' ? 'live' : prev));
@@ -343,6 +343,7 @@ export default function PerfPage({
       throw new Error(res?.detail || '获取战绩统计失败');
     } catch (err) {
       if (mountedRef.current && seq === loadSeqRef.current) {
+        onTrustGatesChange?.(null);
         setError(err?.message || '战绩接口不可用，请确认后端已启动');
       }
       return false;
@@ -490,8 +491,8 @@ export default function PerfPage({
     if (evalTrack === 'historical' && histReplay) {
       return {
         mode: 'historical',
-        title: `近 ${Number.isFinite(Number(histReplay.actualTradingDays)) && Number(histReplay.actualTradingDays) > 0 ? (Number(histReplay.actualTradingDays) / 242).toFixed(1) : '—'} 年跨周期历史回溯 (${histReplay.startDate} ~ ${histReplay.endDate})`,
-        fidelityBadge: `日线无乐观保守撮合 · 单边滑点 ${histReplay.slippageSidePct}% + 税费 ${histReplay.feeRatePct}%`,
+        title: `近 ${Number.isFinite(Number(histReplay.actualTradingDays)) && Number(histReplay.actualTradingDays) > 0 ? (Number(histReplay.actualTradingDays) / 242).toFixed(1) : '—'} 年跨周期历史回溯 (${histReplay.startDate || '—'} ~ ${histReplay.endDate || '—'})`,
+        fidelityBadge: `${histReplay.researchProxy ? "研究代理 · 存续样本 · 组合整手及逐单最低佣金" : "日线撮合"} · 单边滑点 ${histReplay.slippageSidePct == null ? '—' : histReplay.slippageSidePct + '%'}`,
         contractSummaries: histReplay.contractSummaries || {},
         regimeBreakdown: histReplay.regimeBreakdown || { states: [] },
         transitionMatrix: histReplay.transitionMatrix || { transitions: [], dangerPaths: [], goldenPaths: [] },
@@ -503,7 +504,7 @@ export default function PerfPage({
     return {
       mode: 'live',
       title: `实盘前向样本外账本 (${liveEval?.startDate || data?.baselineDate || '2026-10-29'} ~ ${liveEval?.endDate || '至今'})`,
-      fidelityBadge: `每日真实跑批建档 · 零幸存者偏差 · 税费 ${data?.feeRatePct ?? 0.102}%`,
+      fidelityBadge: `前向纸面信号 · 按日建档 · 税费 ${data?.feeRatePct ?? 0.102}%`,
       contractSummaries: liveEval?.contractSummaries || {},
       regimeBreakdown: liveEval?.regimeBreakdown || { states: [] },
       transitionMatrix: liveEval?.transitionMatrix || { transitions: [], dangerPaths: [], goldenPaths: [] },
@@ -589,7 +590,7 @@ export default function PerfPage({
   const filteredRecords = useMemo(() => {
     return records.filter(r => {
       if (stratTab !== 'all' && r.strategy !== stratTab) return false;
-      if (stateFilter !== 'all' && (r.contractEval?.entryState || r.marketState) !== stateFilter) return false;
+      if (stateFilter !== 'all' && (r.contractEval?.decisionState || r.contractEval?.entryState || r.marketState) !== stateFilter) return false;
       if (dateFilter !== 'all' && r.signalDate !== dateFilter) return false;
       if (onlyFillable && r.contractEval?.fillStatus !== 'FILLED') return false;
       if (searchKw.trim()) {
@@ -755,13 +756,13 @@ export default function PerfPage({
                 k: 'historical',
                 disabled: !histReplay,
                 label: histReplay
-                  ? `🔬 近3年跨周期回溯 (${histReplay.actualTradingDays}交易日 · ${histReplay.totalSignals}笔)`
+                  ? `🔬 近3年跨周期回溯 (${histReplay.actualTradingDays ?? '—'}交易日 · ${histReplay.totalSignals ?? histReplay.records?.length ?? '—'}笔)`
                   : '🔬 近3年跨周期回溯 (待首次生成)',
               },
               {
                 k: 'live',
                 disabled: false,
-                label: `📡 实盘前向样本外账本 (${data?.totalSignals || 0}笔 · 零近似真值)`,
+                label: `📡 实盘前向样本外账本 (${data?.totalSignals || 0}笔 · 纸面撮合)`,
               },
               {
                 k: 'compare',
@@ -1014,9 +1015,14 @@ export default function PerfPage({
                 const passedFloor = Boolean(floorTier?.passLiveFloor);
                 return (
                 <div style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px dashed var(--line)' }}>
+                        {histReplay?.confirmationImpactPct != null && (
+                          <div style={{ color: 'var(--sub)', fontSize: '11px' }}>
+                            起爆在 09:25 确认，日线模拟 09:30 追价 +{histReplay.confirmationImpactPct}%，另计单边滑点。组合佣金每单最低 5 元。
+                          </div>
+                        )}
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px', marginBottom: '6px' }}>
                           <b style={{ fontSize: '11.5px', color: 'var(--text)' }}>
-                            🧪 三档真实滑点抗压压测（{isCore2Stress ? 'Core-2 起爆+稳健 隔离组合' : '全5赛道'}）
+                            🧪 三档滑点情景压测（{isCore2Stress ? 'Core-2 起爆+稳健 隔离组合' : '全5赛道'}）
                           </b>
                           <span
                             style={{
@@ -1037,7 +1043,7 @@ export default function PerfPage({
                         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '6px', fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', fontSize: '10.5px' }}>
                           {stressList.map(t => (
                             <div key={t.key} style={{ padding: '5px 8px', borderRadius: '6px', background: 'var(--surface)', border: '1px solid var(--line)' }}>
-                              <div style={{ fontWeight: 700, color: 'var(--text)' }}>{t.label} <span style={{ color: 'var(--mute)' }}>(往返 {t.roundTripCostPct}%)</span></div>
+                              <div style={{ fontWeight: 700, color: 'var(--text)' }}>{t.label} <span style={{ color: 'var(--mute)' }}>(比例往返 {t.roundTripCostPct}%)</span></div>
                               <div style={{ color: retColor(t.totalReturnPct), fontWeight: 800 }}>
                                 {fmtRet(t.totalReturnPct)} <span style={{ color: 'var(--sub)', fontWeight: 400 }}>(年化 {fmtRet(t.cagrPct)})</span>
                               </div>
@@ -1523,7 +1529,7 @@ export default function PerfPage({
             const sm = STRAT_META[r.strategy] || STRAT_META.short;
             const c6 = String(r.code || '').padStart(6, '0');
             const ce = r.contractEval || {};
-            const stKey = ce.entryState || r.marketState || 'STRUCTURAL_ROTATION';
+            const stKey = ce.decisionState || ce.entryState || r.marketState || 'STRUCTURAL_ROTATION';
             const stBadge = STATE_BADGE_META[stKey] || STATE_BADGE_META.STRUCTURAL_ROTATION;
             const fillSt = ce.fillStatus || '';
             const isUnfilled =
@@ -1531,6 +1537,7 @@ export default function PerfPage({
               fillSt === 'SKIPPED_GAP' ||
               fillSt === 'SKIPPED_GAP_DOWN' ||
               fillSt === 'SKIPPED_WEAK_AUCTION' ||
+              fillSt === 'UNFILLED_POST_AUCTION' ||
               fillSt === 'BLOCKED_LIMIT_UP';
             const dispNet = isUnfilled ? null : (ce.netReturnPct != null ? ce.netReturnPct : r.retLatest);
             return (
@@ -1575,7 +1582,7 @@ export default function PerfPage({
                   {isUnfilled ? (
                     <>
                       <div style={{ color: 'var(--sub)' }}>锚 ¥{f2(r.refPrice || r.buy)}</div>
-                      <div style={{ color: 'var(--mute)' }}>未成交</div>
+                      <div style={{ color: 'var(--mute)' }}>{fillSt === 'UNFILLED_POST_AUCTION' ? EXIT_REASON_LABELS[fillSt] : '未成交'}</div>
                     </>
                   ) : (
                     <>

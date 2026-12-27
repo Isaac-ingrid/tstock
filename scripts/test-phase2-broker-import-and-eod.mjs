@@ -125,3 +125,26 @@ test('eod.js 节前降仓显式拆分今日可卖与明日解锁股数，且网�
   // 高波动股明日止盈/高抛带应显著宽于静态 ±2%（至少 > 10.22）
   assert.ok(res.holdingSummary[0].tp1 >= 10.20);
 });
+
+test('交割拆单按秒及重复次数核销，旧手工买腿不能参与新增做T', () => {
+  const header = '成交日期,成交时间,证券代码,证券名称,买卖标志,成交均价,成交数量';
+  const buy = '20261222,09:35:11,600123,测试,买入,10,100';
+  const sell = '20261222,09:39:01,600123,测试,卖出,11,100';
+  const parse = (rows, logs = []) => parseBrokerTrades([header,...rows].join('\n'), logs, { pairSameDayT: true });
+  const rows = [buy, buy, buy.replace(':11,', ':12,')];
+  const first = parse(rows);
+  assert.equal(first.newCount, 3);
+  assert.equal(first.records[0].time, '09:35');
+  assert.equal(first.records[0].rawTime, '09:35:12');
+  assert.match(first.records[0].brokerLegs[0], /09:35:12/);
+  assert.equal(parse(rows, first.records).newCount, 0);
+  assert.equal(parse(rows, first.records.slice(1)).newCount, 1);
+  const legacy = { date: '2026-12-22', code: '600123', buy: 10, sell: 0, qty: 100 };
+  const fresh = parse([buy,sell], [legacy]).records.filter(x => !x.isDuplicate);
+  assert.equal(fresh.length, 1);
+  assert.equal(fresh[0].sell, 11);
+  assert.equal(+fresh[0].buy, 0);
+  assert.equal(parse([buy,buy,sell], [legacy,legacy]).newCount, 1);
+  const partial = [buy.replace(',100', ',200'), sell, sell];
+  assert.equal(parse(partial, parse(partial).records).newCount, 0);
+});

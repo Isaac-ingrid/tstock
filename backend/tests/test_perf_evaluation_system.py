@@ -186,7 +186,7 @@ class TestPerfEvaluationSystem(unittest.TestCase):
                 },
             },
         ]
-        sp = shadow_portfolio.simulate_shadow_portfolio(records, breadth, initial_capital=100000.0)
+        sp = shadow_portfolio.simulate_shadow_portfolio(records, breadth, initial_capital=100000.0, warmup_mode="legacy_paper_1r")
         self.assertTrue(sp["ok"])
         self.assertEqual(sp["totalTrades"], 1)  # 红灯单被严格拦截，仅执行绿灯单
         self.assertEqual(sp["gateBlockedCount"], 1)
@@ -371,7 +371,7 @@ class TestPerfEvaluationSystem(unittest.TestCase):
             mixed_records, breadth, freeze_l0_daily_proxy=False
         )
         sp_frozen = shadow_portfolio.simulate_shadow_portfolio(
-            mixed_records, breadth, freeze_l0_daily_proxy=True
+            mixed_records, breadth, freeze_l0_daily_proxy=True, warmup_mode="legacy_paper_1r"
         )
         self.assertGreater(sp_frozen["finalEquity"], sp_unfrozen["finalEquity"])
         self.assertIn("tail", sp_frozen["frozenL0Strategies"])
@@ -445,7 +445,7 @@ class TestPerfEvaluationSystem(unittest.TestCase):
             },
         ]
         active, _, _, _ = ignition_regime.apply_regime_hysteresis_filter(
-            cands,
+            [dict(row, marketState="STRUCTURAL_ROTATION") for row in cands],
             baseline_codes=set(),
             hysteresis_codes=set(),
             failure_reasons={},
@@ -701,12 +701,12 @@ class TestPerfEvaluationSystem(unittest.TestCase):
         sp_cum_only = shadow_portfolio.simulate_shadow_portfolio(
             records,
             breadth,
-            rolling_l0_window=0,
+            warmup_mode="legacy_paper_1r", rolling_l0_window=0,
         )
         sp_dual_l0 = shadow_portfolio.simulate_shadow_portfolio(
             records,
             breadth,
-            rolling_l0_window=25,
+            warmup_mode="legacy_paper_1r", rolling_l0_window=25,
         )
 
         # 仅全历史累计模式下吃老本未触发任何冻结；双重因果熔断模式精准拦截阶段二中后段失血单
@@ -899,7 +899,7 @@ class TestPerfEvaluationSystem(unittest.TestCase):
         }
         ce0 = contract_matcher.evaluate_signal_contract(sig, bars, slippage_side=historical_replay.REPLAY_SLIPPAGE_SIDE)
         rec = {**sig, "contractEval": ce0}
-        stress = historical_replay.build_slippage_stress_test([rec], {"600001": bars}, breadth)
+        stress = historical_replay.build_slippage_stress_test([rec], {"600001": bars}, breadth, shadow_kwargs={"warmup_mode": "legacy_paper_1r"})
         self.assertEqual(len(stress), 3)
         self.assertGreaterEqual(stress[0]["totalTrades"], 1)
         self.assertGreaterEqual(stress[0]["totalReturnPct"], stress[1]["totalReturnPct"])
@@ -974,7 +974,7 @@ class TestPerfEvaluationSystem(unittest.TestCase):
             }
             for k in range(10)
         ]
-        sp_cold = shadow_portfolio.simulate_shadow_portfolio(live_bleed_tail, live_breadth)
+        sp_cold = shadow_portfolio.simulate_shadow_portfolio(live_bleed_tail, live_breadth, warmup_mode="legacy_paper_1r")
         sp_seeded = shadow_portfolio.simulate_shadow_portfolio(
             live_bleed_tail, live_breadth, prior_records=prior_hist
         )
@@ -1155,7 +1155,8 @@ class TestPerfEvaluationSystem(unittest.TestCase):
         ]
         res_sweet = contract_matcher.evaluate_signal_contract(ign_sig, sweet_auc_bars, slippage_side=0.0012)
         self.assertEqual(res_sweet["fillStatus"], "FILLED")
-        self.assertAlmostEqual(res_sweet["entryPrice"], 10.12, places=2)
+        self.assertAlmostEqual(res_sweet["idealOpenPrice"], 10.12, places=2)
+        self.assertAlmostEqual(res_sweet["entryPrice"], 10.13, places=2)
         self.assertGreater(res_sweet["netReturnPct"], 5.0)
 
         # 2) Exp-A: steady 废除 15 日机械 TIME_STOP（第18日仍在 MA60 上方微盈 +1% 不被强平，后续跌破 MA60*0.99 连续2日触发 MA60_TREND_STOP）

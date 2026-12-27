@@ -17,6 +17,7 @@ src/services/tradingLifecycle.js (evaluateHoldingLifecycle) 100% 口径对齐：
 
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from .auction_execution import POST, CONFIRM_IMPACT, auction_execution
 from .patterns import is_one_word_limit_bar, limit_pct_for_stock
 
 DEFAULT_ROUND_TRIP_FEE = 0.00102  # 双边佣金万2.5*2 + 卖出印花税千0.5 + 双边过户费万0.1*2 = 0.102%
@@ -274,6 +275,9 @@ def evaluate_signal_contract(
     fee_rate: float = DEFAULT_ROUND_TRIP_FEE,
     slippage_side: float = DEFAULT_SLIPPAGE_SIDE,
     simulate_steady_t: bool = False,
+    execution_mode: str = POST,
+    delay_seconds: int = 0,
+    confirmation_impact: float = CONFIRM_IMPACT,
 ) -> Dict[str, Any]:
     """
     对单条信号执行完整的买卖点契约闭环撮合，返回确定性的成交状态、出场原因、净收益与净 R 倍数。
@@ -285,10 +289,15 @@ def evaluate_signal_contract(
     lim_pct = limit_pct_for_stock(code, name)
     fidelity = "INTRADAY_BARS" if intraday_bars else "DAILY_CONSERVATIVE"
 
-    sig_day_info = (breadth_by_date or {}).get(sig_date) or {}
-    sig_market_state = str(sig.get("marketState") or sig_day_info.get("marketState") or "STRUCTURAL_ROTATION")
+    # An intraday decision can use its own frozen snapshot, never that session's EOD valve.
+    intraday_decision = contract["entryTiming"].startswith("T0_")
+    sig_day_info = {} if intraday_decision else (breadth_by_date or {}).get(sig_date) or {}
+    state = sig.get("decisionState")
+    if not state or state == "UNKNOWN":
+        state = sig.get("marketState") or sig_day_info.get("marketState")
+    sig_market_state = str(state or ("UNKNOWN" if sig.get("strategyVersion") else "STRUCTURAL_ROTATION"))
     gate_blocked = bool(
-        sig.get("gateBlocked")
+        sig.get("gateBlocked") or sig_market_state == "UNKNOWN"
         or str(sig.get("env") or "").upper() in ("BAD", "RED")
         or str(sig.get("regimeMode") or "") == "BEAR_STRICT"
         or sig_day_info.get("riskValve") == "RED"
@@ -301,6 +310,12 @@ def evaluate_signal_contract(
         "contract": contract,
         "fidelity": fidelity,
         "signalMarketState": sig_market_state,
+        "decisionState": sig_market_state,
+        "eodState": None,
+        "slippageSide": slippage_side,
+        "executionMode": execution_mode if contract["strategy"] == "ignition" else contract["entryTiming"],
+        "auctionFinalAt": None, "decisionAt": None, "submittedAt": None,
+        "idealOpenPrice": None, "effectiveEntryPrice": None, "implementationShortfallPct": None,
         "gateBlocked": gate_blocked,
         "fillStatus": "PENDING",  # FILLED | MISSED | SKIPPED_GAP | BLOCKED_LIMIT_UP | PENDING
         "closed": False,
@@ -308,6 +323,7 @@ def evaluate_signal_contract(
         "entryPrice": None,
         "exitDate": None,
         "exitPrice": None,
+        "finalFillPrice": None,
         "exitReason": "PENDING",
         "heldDays": 0,
         "delayedExit": False,
@@ -322,17 +338,17 @@ def evaluate_signal_contract(
         "benchCsi1000Pct": 0.0,
         "alphaVsMedianPct": None,
         "alphaVsCsi1000Pct": None,
-        "entryState": sig_market_state,
+        "entryState": sig_market_state,  # compatibility: EOD state once a fill is available
         "worstHoldState": sig_market_state,
-        "exitState": sig_market_state,
+        "exitState": None,
     }
 
     if not daily_bars:
         return base_res
 
     anchor_idx = _find_anchor_index(daily_bars, sig_date)
-    if anchor_idx < 0:
-        return base_res
+    if anchor_idx < 0 or daily_bars[anchor_idx]["date"] != sig_date:
+        return {**base_res, "exitReason": "MISSING_SIGNAL_BAR"}
 
     anchor_bar = daily_bars[anchor_idx]
     prev_anchor_close = daily_bars[anchor_idx - 1]["close"] if anchor_idx >= 1 else anchor_bar["open"]
@@ -357,7 +373,10 @@ def evaluate_signal_contract(
         b1 = daily_bars[anchor_idx + 1]
         pc0 = anchor_bar["close"]
         open_chg_pct = ((b1["open"] - pc0) / pc0) * 100.0 if pc0 > 0 else 0.0
-        if open_chg_pct >= lim_pct - 0.35 or (is_one_word_limit_bar(b1, pc0, code, name) and b1["close"] > pc0):
+        if contract["strategy"] == "ignition":
+            base_res.update(idealOpenPrice=b1["open"], auctionFinalAt=b1["date"] + "T09:25:00+08:00",
+                            decisionAt=b1["date"] + "T09:25:00+08:00")
+        if open_chg_pct >= lim_pct - 0.35 or (contract["strategy"] != "ignition" and is_one_word_limit_bar(b1, pc0, code, name) and b1["close"] > pc0):
             return {**base_res, "fillStatus": "BLOCKED_LIMIT_UP", "exitReason": "BLOCKED_LIMIT_UP"}
 
         buy_lo = float(contract.get("buyLo") or 0.0)
@@ -375,11 +394,16 @@ def evaluate_signal_contract(
             # 横盘起爆 T+1 09:25 集合竞价红开承接确认（严格因果：仅依据 09:25 定盘开盘价与昨收，绝不窥视盘中高低收）
             min_auc_pct = float(contract.get("minAuctionOpenPct", 0.0))
             max_auc_pct = float(contract.get("maxAuctionOpenPct", 2.5))
-            if open_chg_pct < min_auc_pct - 1e-6:
+            if pc0 <= 0 or open_chg_pct < min_auc_pct - 1e-6:
                 return {**base_res, "fillStatus": "SKIPPED_WEAK_AUCTION", "exitReason": "SKIPPED_WEAK_AUCTION"}
             if open_chg_pct > max_auc_pct + 1e-6:
                 return {**base_res, "fillStatus": "SKIPPED_GAP", "exitReason": "SKIPPED_GAP"}
-            entry_px = round(b1["open"], 2)
+            meta, refusal = auction_execution(b1, pc0, lim_pct, intraday_bars or None, execution_mode,
+                                              delay_seconds, confirmation_impact)
+            base_res.update(meta)
+            if refusal:
+                return {**base_res, "fillStatus": refusal, "exitReason": refusal}
+            entry_px = meta["effectiveEntryPrice"]
         else:
             # 抄底 / 稳健：拒绝次日大幅跳空低开（破买区下沿/跌停利空接飞刀）与无回踩过热高开
             if buy_lo > 0 and b1["open"] < buy_lo:
@@ -408,6 +432,10 @@ def evaluate_signal_contract(
     min_floor_pct = 2.0 if contract["engine"] == "tail" else 3.0
     risk_pct = max(min_floor_pct, ((entry_px - init_stop) / entry_px) * 100.0)
 
+    base_res["entryState"] = ((breadth_by_date or {}).get(entry_date) or {}).get("marketState") or sig_market_state
+    base_res.update(effectiveEntryPrice=entry_px, stopPrice=init_stop,
+                    eodState=((breadth_by_date or {}).get(entry_date) or {}).get("marketState"),
+                    tp1Price=tp1_px, tp2Price=tp2_px)
     # T+0 当日仅记录不利波动 (如打板炸板或尾盘跳水)，严守 T+1 锁仓绝不当天卖出
     max_hi = max(entry_px, entry_bar["close"])
     min_lo = min(entry_px, entry_bar["low"] if timing != "T0_TAIL" else entry_bar["close"])
@@ -420,8 +448,8 @@ def evaluate_signal_contract(
             "fillStatus": "FILLED",
             "closed": False,
             "entryDate": entry_date,
-            "entryPrice": entry_px,
-            "exitDate": entry_date,
+            "entryPrice": round(entry_px, 2),
+            "exitDate": None, "markDate": entry_date,
             "exitPrice": entry_bar["close"],
             "exitReason": "OPEN_T0_LOCKED",
             "heldDays": 0,
@@ -459,13 +487,14 @@ def evaluate_signal_contract(
     final_reason = "OPEN_HOLDING"
     exit_idx = len(daily_bars) - 1
     closed = False
+    final_fill_px = None
     below_ma60_streak = 0
 
     # 若提供分钟线，构建按日期分组的分钟序列以消除同日先后歧义
     intraday_by_date: Dict[str, List[dict]] = {}
     if intraday_bars:
-        for mb in intraday_bars:
-            mds = str(mb.get("date") or mb.get("time") or "")[:10]
+        for mb in sorted(intraday_bars, key=lambda b: str(b.get("time") or b.get("datetime") or b.get("date") or "")):
+            mds = str(mb.get("date") or mb.get("datetime") or mb.get("time") or "")[:10]
             if len(mds) == 10:
                 intraday_by_date.setdefault(mds, []).append(mb)
 
@@ -499,6 +528,7 @@ def evaluate_signal_contract(
                     leg_ret = _net_leg_return_pct(entry_px, fill_px, fee_rate=fee_rate, slippage_side=slippage_side)
                     realized_weighted_net += rem_weight * leg_ret
                     realized_weighted_px += rem_weight * fill_px
+                    final_fill_px = round(fill_px, 2)
                     rem_weight = 0.0
                     final_reason = "BREAKEVEN_STOP" if tp1_hit else "HARD_STOP"
                     exit_idx = idx
@@ -513,12 +543,19 @@ def evaluate_signal_contract(
                     tp1_hit = True
                     tp1_idx = idx
                     tp1_leg_net = leg1
+                    if rem_weight == 0:
+                        final_fill_px = round(fill1, 2)
+                        final_reason = "TP1_FULL"
+                        exit_idx = idx
+                        closed = True
+                        break
                     active_stop = entry_px  # 推保本零风险安全垫
                     if mc <= active_stop and rem_weight > 0:
                         fill_be = min(mc, active_stop)
                         leg_be = _net_leg_return_pct(entry_px, fill_be, fee_rate=fee_rate, slippage_side=slippage_side)
                         realized_weighted_net += rem_weight * leg_be
                         realized_weighted_px += rem_weight * fill_be
+                        final_fill_px = round(fill_be, 2)
                         rem_weight = 0.0
                         final_reason = "BREAKEVEN_STOP"
                         exit_idx = idx
@@ -529,6 +566,7 @@ def evaluate_signal_contract(
                     leg2 = _net_leg_return_pct(entry_px, fill2, fee_rate=fee_rate, slippage_side=slippage_side)
                     realized_weighted_net += rem_weight * leg2
                     realized_weighted_px += rem_weight * fill2
+                    final_fill_px = round(fill2, 2)
                     rem_weight = 0.0
                     final_reason = "TP2_TARGET"
                     exit_idx = idx
@@ -549,6 +587,7 @@ def evaluate_signal_contract(
                 leg_ret = _net_leg_return_pct(entry_px, fill_px, fee_rate=fee_rate, slippage_side=slippage_side)
                 realized_weighted_net += rem_weight * leg_ret
                 realized_weighted_px += rem_weight * fill_px
+                final_fill_px = round(fill_px, 2)
                 rem_weight = 0.0
                 final_reason = "STOP_GAP_OPEN" if not tp1_hit else "BREAKEVEN_STOP"
                 exit_idx = idx
@@ -565,6 +604,7 @@ def evaluate_signal_contract(
                 leg_ret = _net_leg_return_pct(entry_px, fill_px, fee_rate=fee_rate, slippage_side=slippage_side)
                 realized_weighted_net += rem_weight * leg_ret
                 realized_weighted_px += rem_weight * fill_px
+                final_fill_px = round(fill_px, 2)
                 rem_weight = 0.0
                 final_reason = "HARD_STOP" if not tp1_hit else "BREAKEVEN_STOP"
                 exit_idx = idx
@@ -581,6 +621,12 @@ def evaluate_signal_contract(
                 tp1_hit = True
                 tp1_idx = idx
                 tp1_leg_net = leg1
+                if rem_weight == 0:
+                    final_fill_px = round(fill1, 2)
+                    final_reason = "TP1_FULL"
+                    exit_idx = idx
+                    closed = True
+                    break
                 active_stop = entry_px  # 止盈半仓后剩余仓位推至成本保本线
 
                 # 若当日强势大阳线同时穿过 tp2 且收盘站稳 tp1 上方，兑现剩余仓位
@@ -589,6 +635,7 @@ def evaluate_signal_contract(
                     leg2 = _net_leg_return_pct(entry_px, fill2, fee_rate=fee_rate, slippage_side=slippage_side)
                     realized_weighted_net += rem_weight * leg2
                     realized_weighted_px += rem_weight * fill2
+                    final_fill_px = round(fill2, 2)
                     rem_weight = 0.0
                     final_reason = "TP2_FULL_SURGE"
                     exit_idx = idx
@@ -603,6 +650,7 @@ def evaluate_signal_contract(
                     leg_be = _net_leg_return_pct(entry_px, fill_be, fee_rate=fee_rate, slippage_side=slippage_side)
                     realized_weighted_net += rem_weight * leg_be
                     realized_weighted_px += rem_weight * fill_be
+                    final_fill_px = round(fill_be, 2)
                     rem_weight = 0.0
                     final_reason = "BREAKEVEN_STOP"
                     exit_idx = idx
@@ -613,6 +661,7 @@ def evaluate_signal_contract(
                 leg2 = _net_leg_return_pct(entry_px, fill2, fee_rate=fee_rate, slippage_side=slippage_side)
                 realized_weighted_net += rem_weight * leg2
                 realized_weighted_px += rem_weight * fill2
+                final_fill_px = round(fill2, 2)
                 rem_weight = 0.0
                 final_reason = "TP2_TARGET"
                 exit_idx = idx
@@ -665,6 +714,7 @@ def evaluate_signal_contract(
             leg_c = _net_leg_return_pct(entry_px, fill_c, fee_rate=fee_rate, slippage_side=slippage_side)
             realized_weighted_net += rem_weight * leg_c
             realized_weighted_px += rem_weight * fill_c
+            final_fill_px = round(fill_c, 2)
             rem_weight = 0.0
             final_reason = reason_if_exit
             exit_idx = idx
@@ -733,13 +783,15 @@ def evaluate_signal_contract(
         "stopPrice": init_stop,
         "tp1Price": tp1_px,
         "tp2Price": tp2_px,
-        "exitDate": exit_date,
+        "exitDate": exit_date if closed else None, "markDate": exit_date,
         "exitPrice": round(avg_exit_px, 2),
         "exitReason": final_reason,
         "heldDays": held_trade_days,
         "delayedExit": delayed_exit,
         "tp1Hit": tp1_hit,
         "tp1Date": daily_bars[tp1_idx]["date"] if tp1_hit and tp1_idx >= 0 else None,
+        "tp1FillPrice": fill1 if tp1_hit else None,
+        "finalFillPrice": final_fill_px if closed else None,
         "tp1Weight": tp1_w,
         "tp1NetPct": round(tp1_leg_net, 2) if tp1_hit else None,
         "tAlphaPct": round(t_alpha_pct, 2),
@@ -750,6 +802,7 @@ def evaluate_signal_contract(
         "mfePct": round(((max_hi - entry_px) / entry_px) * 100.0, 2),
         "maePct": round(((min_lo - entry_px) / entry_px) * 100.0, 2),
         **bench_win,
+        "exitState": bench_win["exitState"] if closed else None,
         "alphaVsMedianPct": round(net_rounded - bench_win["benchMedianPct"], 2),
         "alphaVsCsi1000Pct": round(net_rounded - bench_win["benchCsi1000Pct"], 2),
     }

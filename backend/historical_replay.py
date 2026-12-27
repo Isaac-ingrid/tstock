@@ -26,6 +26,9 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import httpx
 
 from .contract_matcher import DEFAULT_ROUND_TRIP_FEE, evaluate_signal_contract
+from .contract_versioning import RULE_ALIGNMENT, stamp, short_zone, evaluate_ignition_rotation_gate
+from .replay_experiments import experiments
+from .strategy_validation import validate
 from .data_contract import build_data_provenance
 from .market_breadth import (
     BENCHMARK_INDICES,
@@ -49,7 +52,7 @@ from .shadow_portfolio import (
     simulate_shadow_portfolio,
 )
 from .storage import atomic_write_json, get_async_file_lock, resolve_data_dir
-from .trade_calendar import cn_now_str
+from .trade_calendar import cn_now_str, next_trade_day
 
 REPLAY_SLIPPAGE_SIDE = 0.0012  # 跨周期历史回溯默认采用更严苛的单边 0.12% 滑点（双边滑点+税费 ≈ 0.342%）
 STEADY_MIN_PIT_MV_YI = 200.0   # 稳健底仓无前视动态流通市值底线（Fail-Closed：无换手率或低于200亿均不放行）
@@ -196,17 +199,15 @@ def scan_historical_signals_pit(
 
     target_dates = [d["date"] for d in days_info[-max(30, int(eval_days)) :]]
     target_date_set = set(target_dates)
+    bars_by_tcode = {tc: [b for b in seq if b["date"] <= target_dates[-1]]
+                     for tc, seq in bars_by_tcode.items()}
 
-    # 识别每周最后一个交易日（用于周频稳健底仓选股，与 README 每周收官跑 steady.js 一致）
-    weekly_anchor_dates: set[str] = set()
-    for i, ds in enumerate(target_dates):
-        if i == len(target_dates) - 1 or ds[:7] != target_dates[i + 1][:7]:
-            weekly_anchor_dates.add(ds)
-            continue
-        # 跨自然周分界
-        cur_iso_w = _dt.date.fromisoformat(ds).isocalendar()[:2]
-        nxt_iso_w = _dt.date.fromisoformat(target_dates[i + 1]).isocalendar()[:2]
-        if cur_iso_w != nxt_iso_w:
+    # Preserve the original week/month-end schedule without treating a truncated window as week end.
+    weekly_anchor_dates = set()
+    for ds in target_dates:
+        cur = _dt.date.fromisoformat(ds)
+        nxt = _dt.date.fromisoformat(next_trade_day(ds))
+        if cur.month != nxt.month or cur.isocalendar()[:2] != nxt.isocalendar()[:2]:
             weekly_anchor_dates.add(ds)
 
     # 上证 5 日涨跌幅查表用于计算个股无前视偏差 rs5d
@@ -267,8 +268,8 @@ def scan_historical_signals_pit(
             "steady": -99,
         }
 
-        # 扫描区间保留末尾至少 1 根 K 线供 T+1 结算（最近一日亦可生成 pending）
-        for i in range(60, n - 1):
+        # T+1 remains pending at the cutoff.
+        for i in range(60, n):
             b = bars[i]
             ds = b["date"]
             if ds not in target_date_set:
@@ -389,7 +390,7 @@ def scan_historical_signals_pit(
                         "id": f"hist:bottom:{ds}:{code6}",
                         "track": "historical",
                         "strategy": "bottom",
-                        "subType": "ANTI_DROP_BOTTOM",
+                        "subType": "ANTI_DROP_BOTTOM", "volumeRatio5": vol_ratio,
                         "signalDate": ds,
                         "code": code6,
                         "tcode": tc,
@@ -446,8 +447,7 @@ def scan_historical_signals_pit(
 
                     sh_score = round(70.0 + close_pos * 12.0 + min(10.0, (vol_ratio - 1.0) * 6.0) + max(0.0, min(6.0, rs5d)), 1)
                     if strict_rotation:
-                        buy_px = round(b["close"] * 0.994, 2)
-                        buy_lo = round(buy_px * 0.985, 2)
+                        buy_lo, buy_px = short_zone(b["close"])
                         buy_hi = buy_px
                         stop_px = round(buy_px * 0.975, 2)
                         tp1_px = round(buy_px * 1.022, 2)
@@ -553,7 +553,7 @@ def scan_historical_signals_pit(
                         "track": "historical",
                         "strategy": "board",
                         "subType": "RESEAL_OR_RUSH" if sealed_zt else "BROKEN_BOARD",
-                        "isBrokenBoard": not sealed_zt,
+                        "isBrokenBoard": not sealed_zt, "dayVolLots": b["vol"],
                         "isDailyProxy": True,
                         "lbc": lbc,
                         "signalDate": ds,
@@ -661,12 +661,20 @@ def scan_historical_signals_pit(
         "steady": 3,
     }
 
+    # No intraday breadth archive for daily proxies. Use the last known close for market risk.
+    previous = {b["date"]: a for a, b in zip(days_info, days_info[1:])}
     evaluated_out: List[Dict[str, Any]] = []
     for (ds, strat), items in sorted(daily_buckets.items()):
         items.sort(key=lambda tup: tup[0], reverse=True)
         d_info = breadth_by_date.get(ds) or {}
-        st_day = str(d_info.get("marketState") or "STRUCTURAL_ROTATION")
-        for _, sig, stock_bars in items[: DAILY_CAP.get(strat, 2)]:
+        st_day = str(d_info.get("marketState") or "UNKNOWN")
+        for rank, (_, sig, stock_bars) in enumerate(items[: DAILY_CAP.get(strat, 2)], 1):
+            if strat in ("tail", "board"):
+                prior = previous.get(ds, {})
+                st_day = prior.get("marketState", "UNKNOWN")
+                sig.update(marketState=st_day, decisionState=st_day, decisionSource="prior_close_proxy",
+                           env=prior.get("envLevel", "UNKNOWN"), regimeMode=prior.get("regimeMode"),
+                           gateBlocked=prior.get("riskValve", "RED") == "RED")
             ce = evaluate_signal_contract(
                 sig,
                 stock_bars,
@@ -687,20 +695,12 @@ def scan_historical_signals_pit(
 
                 if strat == "ignition" and not ce.get("gateBlocked"):
                     is_shk = sig.get("subType") == "SHAKEOUT_READY"
-                    if st_day == "STRUCTURAL_ROTATION":
-                        ok_rot = (in_main_sec or rs_val >= 1.5) and sc_val >= 80.0 and (is_shk or rs_val >= 0.8)
-                        if not ok_rot:
-                            ce["gateBlocked"] = True
-                            ce["filterReason"] = "ROTATION_WEAK_LAGGARD"
-                            sig["gateBlocked"] = True
-                    elif st_day in ("CLIMAX_TRANSITION", "WASHOUT_BOUNCE"):
-                        ok_def = (in_main_sec and rs_val >= 1.2 and sc_val >= 82.0) or (
-                            is_shk and rs_val >= 1.5 and sc_val >= 82.0
-                        )
-                        if not ok_def:
-                            ce["gateBlocked"] = True
-                            ce["filterReason"] = "TRANSITION_STRICT_GUARD"
-                            sig["gateBlocked"] = True
+                    passed, reason = evaluate_ignition_rotation_gate(
+                        st_day, sc_val, in_main_sec, rs_val, is_shk, d_info.get("regimeMode"))
+                    sig.update(rotationGateTag=reason, rotationGateReason=reason)
+                    if not passed:
+                        ce.update(gateBlocked=True, filterReason=reason)
+                        sig["gateBlocked"] = True
 
                 elif strat == "short" and not ce.get("gateBlocked"):
                     ex_m = short_extra_meta.get((ds, sig["code"])) or {}
@@ -732,19 +732,28 @@ def scan_historical_signals_pit(
                         ce["filterReason"] = "STEADY_WEAK_TREND_OR_LAGGING"
                         sig["gateBlocked"] = True
 
+            sig["decisionState"] = st_day
+            sig["eligibilityReasons"] = [ce.get("filterReason") or "MARKET_GATE"] if ce["gateBlocked"] else []
+            if strat == "short":
+                sig.update(rotationStrictPass=not ce["gateBlocked"], executablePlan=not ce["gateBlocked"])
+            elif strat == "ignition":
+                sig["rotationStrictQualified"] = not ce["gateBlocked"]
+            elif strat == "steady":
+                sig["passedHardGate"] = True
+            sig = stamp(sig, rank, research=True)
             sig_out = {
                 **sig,
                 "status": "active"
                 if ce["fillStatus"] == "FILLED"
                 else (
                     "missed"
-                    if ce["fillStatus"] in ("MISSED", "SKIPPED_GAP", "SKIPPED_GAP_DOWN", "SKIPPED_WEAK_AUCTION", "BLOCKED_LIMIT_UP")
+                    if ce["fillStatus"] in ("MISSED", "SKIPPED_GAP", "SKIPPED_GAP_DOWN", "SKIPPED_WEAK_AUCTION", "BLOCKED_LIMIT_UP", "UNFILLED_POST_AUCTION")
                     else "pending"
                 ),
                 "entryDate": ce["entryDate"],
                 "entryPrice": ce["entryPrice"],
                 "latestPrice": ce["exitPrice"] or sig["refPrice"],
-                "latestDate": ce["exitDate"] or ds,
+                "latestDate": ce.get("markDate") or ce["exitDate"] or ds,
                 "holdDays": ce["heldDays"],
                 "retLatest": ce["netReturnPct"],
                 "tAlphaPct": ce.get("tAlphaPct", 0.0),
@@ -779,7 +788,7 @@ def summarize_contract_strategies(records: Sequence[Dict[str, Any]]) -> Dict[str
             if isinstance(r.get("contractEval"), dict)
             and not r["contractEval"].get("gateBlocked")
             and r["contractEval"].get("fillStatus")
-            in ("MISSED", "SKIPPED_GAP", "SKIPPED_GAP_DOWN", "SKIPPED_WEAK_AUCTION", "BLOCKED_LIMIT_UP")
+            in ("MISSED", "SKIPPED_GAP", "SKIPPED_GAP_DOWN", "SKIPPED_WEAK_AUCTION", "BLOCKED_LIMIT_UP", "UNFILLED_POST_AUCTION")
         )
 
         exit_reasons: Dict[str, int] = {}
@@ -827,6 +836,7 @@ def _build_optimization_comparison(
 
     def _strip_sp(sp: Dict[str, Any]) -> Dict[str, Any]:
         keys = (
+            "openPositionsCount", "openPositions", "warmupMode", "realLots",
             "finalEquity",
             "totalReturnPct",
             "cagrPct",
@@ -869,8 +879,8 @@ def _build_optimization_comparison(
             and r["contractEval"].get("closed")
             and not r["contractEval"].get("gateBlocked")
         ]
-        b_rot = [c for c in b_exec if c.get("entryState") == "STRUCTURAL_ROTATION"]
-        a_rot = [c for c in a_exec if c.get("entryState") == "STRUCTURAL_ROTATION"]
+        b_rot = [c for c in b_exec if c.get("decisionState") == "STRUCTURAL_ROTATION"]
+        a_rot = [c for c in a_exec if c.get("decisionState") == "STRUCTURAL_ROTATION"]
         strat_cmp[sk] = {
             "allBefore": _agg_contract_metrics(b_exec),
             "allAfter": _agg_contract_metrics(a_exec),
@@ -964,6 +974,7 @@ def build_slippage_stress_test(
             "sharpeRatio": sp_t.get("sharpeRatio"),
             "calmarRatio": sp_t.get("calmarRatio"),
             "totalTrades": sp_t.get("totalTrades"),
+            "openPositionsCount": sp_t.get("openPositionsCount"),
             "winRate": sp_t.get("winRate"),
             "profitFactor": sp_t.get("profitFactor"),
             "passLiveFloor": bool(
@@ -1008,6 +1019,8 @@ async def run_historical_replay(
     backfill_turnover: bool = True,
     data_dir: Optional[str] = None,
     persist: bool = True,
+    cache_only: bool = False,
+    legacy_baseline: Optional[dict] = None,
 ) -> Dict[str, Any]:
     """
     一键拉取/更新近 2.5~3 年历史前复权日K，完成五态市场宽度构建、无前视偏差策略滚动回放与优化前后双曲线影子账户仿真，
@@ -1018,103 +1031,24 @@ async def run_historical_replay(
     lock = get_async_file_lock(target_fp)
 
     async with lock:
-        need_bars = max(int(days) + 85, 760)
-        close_client = http_client is None
-        client = http_client or httpx.AsyncClient(
-            timeout=httpx.Timeout(15.0),
-            trust_env=False,
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        try:
-            sem = asyncio.Semaphore(16)
-            idx_tasks = [
-                fetch_or_cache_symbol_bars(
-                    client,
-                    tc,
-                    min_bars=need_bars,
-                    secid_override=secid,
-                    sem=sem,
-                    force_refresh=force_refresh_klines,
-                    data_dir=data_dir,
-                )
-                for tc, secid, _ in BENCHMARK_INDICES
-            ]
-            idx_results = await asyncio.gather(*idx_tasks, return_exceptions=True)
-            index_bars_map: Dict[str, List[dict]] = {
-                tc: (res if isinstance(res, list) else [])
-                for (tc, _, _), res in zip(BENCHMARK_INDICES, idx_results)
-            }
-            latest_idx_date = (
-                index_bars_map.get("sh000001", [])[-1]["date"]
-                if index_bars_map.get("sh000001")
-                else None
-            )
-
+        if cache_only:
+            breadth_ledger = await asyncio.to_thread(load_saved_market_breadth, data_dir)
+            if not breadth_ledger or len(breadth_ledger["days"]) != days:
+                raise ValueError("cache-only requires an exact breadth window")
             sample_uni = await asyncio.to_thread(build_stratified_sample_universe, universe_size)
-            s_tasks = [
-                fetch_or_cache_symbol_bars(
-                    client,
-                    item["tcode"],
-                    min_bars=need_bars,
-                    sem=sem,
-                    force_refresh=force_refresh_klines,
-                    latest_expected_date=latest_idx_date,
-                    data_dir=data_dir,
-                )
-                for item in sample_uni
-            ]
-            s_results = await asyncio.gather(*s_tasks, return_exceptions=True)
-            bars_by_tcode: Dict[str, List[dict]] = {}
-            bars_by_code6: Dict[str, List[dict]] = {}
-            for item, res in zip(sample_uni, s_results):
-                if isinstance(res, list) and len(res) >= 65:
-                    bars_by_tcode[item["tcode"]] = res
-                    bars_by_code6[item["code"]] = res
-
-            turnover_backfill_report: Optional[Dict[str, Any]] = None
-            if backfill_turnover and bars_by_tcode:
-                need_to_tcodes = [
-                    tc
-                    for tc, bl in bars_by_tcode.items()
-                    if bl
-                    and (
-                        sum(1 for b in bl if b.get("turnover") is None or float(b.get("amount") or 0.0) <= 0.0)
-                        / len(bl)
-                    )
-                    >= 0.05
-                ]
-                if need_to_tcodes:
-                    turnover_backfill_report = await backfill_cached_turnover_metadata(
-                        need_to_tcodes,
-                        http_client=client,
-                        concurrency=4,
-                        data_dir=data_dir,
-                    )
-                    for tc in need_to_tcodes:
-                        reloaded = await asyncio.to_thread(load_cached_symbol_bars, tc, data_dir)
-                        if len(reloaded) >= 65:
-                            bars_by_tcode[tc] = reloaded
-                            bars_by_code6[tc[2:]] = reloaded
-        finally:
-            if close_client:
-                await client.aclose()
-
-        close_snaps = await asyncio.to_thread(_load_close_snapshots_breadth)
-        breadth_ledger = await asyncio.to_thread(
-            build_breadth_series_from_bars,
-            index_bars_map,
-            bars_by_tcode,
-            close_snaps,
-            max_days=days,
-        )
-        if breadth_ledger.get("ok"):
-            b_fp = _breadth_ledger_path(data_dir)
-            async with get_async_file_lock(b_fp):
-                existing_b = await asyncio.to_thread(load_saved_market_breadth, data_dir)
-                existing_days = int((existing_b or {}).get("totalDays") or 0)
-                if existing_days == 0 or int(breadth_ledger.get("totalDays") or 0) >= existing_days or days >= 500:
-                    b_save = {k: v for k, v in breadth_ledger.items() if k != "byDate"}
-                    await asyncio.to_thread(atomic_write_json, b_fp, b_save, indent=2)
+            bars_by_tcode = await asyncio.to_thread(lambda: {
+                u["tcode"]: load_cached_symbol_bars(u["tcode"], data_dir) for u in sample_uni})
+            if len(sample_uni) != universe_size or not all(bars_by_tcode.values()):
+                raise ValueError("incomplete cached universe")
+            turnover_backfill_report = None
+        else:
+            sample_uni, bars_by_tcode, breadth_ledger, turnover_backfill_report = await _fetch_inputs(
+                http_client, days, universe_size, force_refresh_klines, backfill_turnover, data_dir, persist)
+        if not breadth_ledger.get("days"):
+            raise ValueError("missing trading calendar for replay")
+        cutoff = breadth_ledger["days"][-1]["date"]
+        bars_by_tcode = {tc: [b for b in seq if b["date"] <= cutoff] for tc, seq in bars_by_tcode.items()}
+        bars_by_code6 = {tc[2:]: seq for tc, seq in bars_by_tcode.items()}
 
         evaluated_hist = await asyncio.to_thread(
             scan_historical_signals_pit,
@@ -1217,9 +1151,15 @@ async def run_historical_replay(
         )
         turnover_cov_pct = round((covered_to_bars / total_uni_bars) * 100.0, 2) if total_uni_bars > 0 else 0.0
 
+        extra = await asyncio.to_thread(experiments, evaluated_hist, bars_by_code6, breadth_ledger,
+                                        initial_capital, risk_per_trade_pct, core2_slippage_stress, legacy_baseline)
+        extra["week3Validation"] = await asyncio.to_thread(validate, evaluated_hist, bars_by_code6, breadth_ledger)
         elapsed_sec = round(time.monotonic() - t0, 2)
         payload = {
             "ok": True,
+            **extra,
+            "researchProxy": True, "ruleAlignment": RULE_ALIGNMENT,
+            "universeWarning": "Research proxy: current surviving mainboard sample, not survivor-free all-A.",
             "generatedAt": cn_now_str(),
             "elapsedSec": elapsed_sec,
             "fidelity": "DAILY_CONSERVATIVE",
@@ -1282,3 +1222,102 @@ async def run_historical_replay(
                 )
                 _REPLAY_DISK_CACHE.pop(str(target_fp), None)
         return payload
+
+
+async def _fetch_inputs(http_client, days, universe_size, force_refresh_klines, backfill_turnover, data_dir, persist):
+    need_bars = max(int(days) + 85, 760)
+    close_client = http_client is None
+    client = http_client or httpx.AsyncClient(
+        timeout=httpx.Timeout(15.0),
+        trust_env=False,
+        headers={"User-Agent": "Mozilla/5.0"},
+    )
+    try:
+        sem = asyncio.Semaphore(16)
+        idx_tasks = [
+            fetch_or_cache_symbol_bars(
+                client,
+                tc,
+                min_bars=need_bars,
+                secid_override=secid,
+                sem=sem,
+                force_refresh=force_refresh_klines,
+                data_dir=data_dir,
+            )
+            for tc, secid, _ in BENCHMARK_INDICES
+        ]
+        idx_results = await asyncio.gather(*idx_tasks, return_exceptions=True)
+        index_bars_map: Dict[str, List[dict]] = {
+            tc: (res if isinstance(res, list) else [])
+            for (tc, _, _), res in zip(BENCHMARK_INDICES, idx_results)
+        }
+        latest_idx_date = (
+            index_bars_map.get("sh000001", [])[-1]["date"]
+            if index_bars_map.get("sh000001")
+            else None
+        )
+
+        sample_uni = await asyncio.to_thread(build_stratified_sample_universe, universe_size)
+        s_tasks = [
+            fetch_or_cache_symbol_bars(
+                client,
+                item["tcode"],
+                min_bars=need_bars,
+                sem=sem,
+                force_refresh=force_refresh_klines,
+                latest_expected_date=latest_idx_date,
+                data_dir=data_dir,
+            )
+            for item in sample_uni
+        ]
+        s_results = await asyncio.gather(*s_tasks, return_exceptions=True)
+        bars_by_tcode: Dict[str, List[dict]] = {}
+        for item, res in zip(sample_uni, s_results):
+            if isinstance(res, list) and len(res) >= 65:
+                bars_by_tcode[item["tcode"]] = res
+
+        turnover_backfill_report: Optional[Dict[str, Any]] = None
+        if backfill_turnover and bars_by_tcode:
+            need_to_tcodes = [
+                tc
+                for tc, bl in bars_by_tcode.items()
+                if bl
+                and (
+                    sum(1 for b in bl if b.get("turnover") is None or float(b.get("amount") or 0.0) <= 0.0)
+                    / len(bl)
+                )
+                >= 0.05
+            ]
+            if need_to_tcodes:
+                turnover_backfill_report = await backfill_cached_turnover_metadata(
+                    need_to_tcodes,
+                    http_client=client,
+                    concurrency=4,
+                    data_dir=data_dir,
+                )
+                for tc in need_to_tcodes:
+                    reloaded = await asyncio.to_thread(load_cached_symbol_bars, tc, data_dir)
+                    if len(reloaded) >= 65:
+                        bars_by_tcode[tc] = reloaded
+    finally:
+        if close_client:
+            await client.aclose()
+
+    close_snaps = await asyncio.to_thread(_load_close_snapshots_breadth)
+    breadth_ledger = await asyncio.to_thread(
+        build_breadth_series_from_bars,
+        index_bars_map,
+        bars_by_tcode,
+        close_snaps,
+        max_days=days,
+    )
+    if persist and breadth_ledger.get("ok"):
+        b_fp = _breadth_ledger_path(data_dir)
+        async with get_async_file_lock(b_fp):
+            existing_b = await asyncio.to_thread(load_saved_market_breadth, data_dir)
+            existing_days = int((existing_b or {}).get("totalDays") or 0)
+            if existing_days == 0 or int(breadth_ledger.get("totalDays") or 0) >= existing_days or days >= 500:
+                b_save = {k: v for k, v in breadth_ledger.items() if k != "byDate"}
+                await asyncio.to_thread(atomic_write_json, b_fp, b_save, indent=2)
+
+    return sample_uni, bars_by_tcode, breadth_ledger, turnover_backfill_report

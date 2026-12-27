@@ -248,11 +248,19 @@ export function resolvePositionRMultiplier({
     now,
     nowMins,
   });
-  const tg = trustGates?.[strategyKey];
+  const parent = trustGates?.[strategyKey];
+  const subtype = stock?.ignitionSubtype || stock?.subType || stock?.ignitionMeta?.ignitionSubtype ||
+    stock?.ignitionMeta?.subType || stock?.stage || stock?.ignitionMeta?.stage;
+  const child = strategyKey === 'ignition' && subtype && Object.hasOwn(parent?.subTypeGates || {}, subtype)
+    ? parent.subTypeGates[subtype] : null;
+  const limit = gate => gate?.tier === 'L0' || gate?.code === 'L0_FREEZE' || !Number.isFinite(gate?.recR)
+    ? 0 : Math.min(gate.recR, Number.isFinite(gate.todayRecR) ? gate.todayRecR : gate.recR);
+  const tg = child ? { ...(limit(child) < limit(parent) ? child : parent),
+    recR: Math.min(limit(parent), limit(child)) } : parent;
   const trustTier = tg?.tier || null;
   const ready = typeof tg?.recR === 'number' && Number.isFinite(tg.recR);
   const frozen = trustTier === 'L0' || tg?.code === 'L0_FREEZE';
-  const trustR = ready && !frozen ? Math.max(0, Math.min(1, tg.recR)) : 0;
+  const trustR = ready && !frozen ? Math.max(0, Math.min(1, limit(tg))) : 0;
   const trustBadge = tg?.badge || (ready ? `${trustR}R` : '信任门控未就绪');
   const trustReason = !ready ? '策略信任门控未就绪，暂停新开仓' :
     tg.reason || (trustR === 0 ? '策略冻结，暂停新开仓' : trustBadge);
@@ -435,9 +443,13 @@ export function resolvePositionRMultiplier({
     regimeR = 0;
     regimeReason = '天时总阀无效，暂停新开仓';
   }
+  if (strategyKey === 'ignition' && fiveState !== 'BROAD_RALLY' && explicitRotPass === false) {
+    regimeR = 0;
+    regimeReason = '起爆严选未通过，暂停新增风险';
+  }
   const blocked = Math.min(trustR, regimeR, auctionR) <= 0;
   const effectiveR = blocked ? 0 : hasExplicitMult
-    ? round2(Math.max(0, Math.min(1.5, Number(explicitRMultiplier))))
+    ? round2(Math.max(0, Math.min(trustR, regimeR, auctionR, Number(explicitRMultiplier))))
     : round2(Math.min(trustR, regimeR, auctionR));
 
   const reasonParts = [];

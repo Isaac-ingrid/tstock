@@ -38,12 +38,16 @@ export default function MarketSentimentBar({
     try {
       const res = await fetchLimitUpPool();
       if (!mountedRef.current) return;
+      if (onSentimentChangeRef.current?.(res) === false) {
+        setSentiment(null);
+        return;
+      }
       if (res && res.ok && res.sentiment) {
         setSentiment(res.sentiment);
         setCoverage(res.evaluationCoverage || null);
-        if (onSentimentChangeRef.current) onSentimentChangeRef.current(res.sentiment);
       }
     } catch (_) {
+      if (mountedRef.current) onSentimentChangeRef.current?.(null);
     } finally {
       inFlightRef.current = false;
       if (!silent && mountedRef.current) setLoading(false);
@@ -53,7 +57,6 @@ export default function MarketSentimentBar({
   useEffect(() => {
     if (externalSentiment) {
       setSentiment(externalSentiment);
-      if (onSentimentChangeRef.current) onSentimentChangeRef.current(externalSentiment);
       return undefined;
     }
     loadSentiment(true);

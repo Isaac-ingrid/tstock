@@ -15,11 +15,9 @@ const path = require('path');
 const LEDGER = path.join(__dirname, 'ledger');
 const GRID = 4 / 3;
 const STOP = 1.5;
-const GAP = 0.63;          // 统计的次日平均低开幅度 %
 const T1 = 1.0, T2 = 2.0;  // 主副目标
 
 const date = process.argv[2] || new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
-const picks = JSON.parse(fs.readFileSync(path.join(LEDGER, `picks-${date}.json`), 'utf8'));
 
 const { fetchDailyKline } = require('./vwap');
 const {
@@ -66,7 +64,16 @@ async function kline(code, n = 70) {
 
 const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.close, 0) / w.length; };
 
-(async function main() {
+function shortZone(pc) {
+  const cents = Math.round(pc * 100);
+  const hi = Math.floor((cents * 994 + 500) / 1000);
+  return { buyHi: hi / 100, buyLo: Math.floor((hi * 985 + 500) / 1000) / 100 };
+}
+
+module.exports = { shortZone };
+
+if (require.main === module) (async function main() {
+  const picks = JSON.parse(fs.readFileSync(path.join(LEDGER, `picks-${date}.json`), 'utf8'));
   const cands = picks.picks.filter((p) => p.score >= 60 && p.verdict !== '放弃');
   console.log(`候选 ${picks.picks.length} 只 → 进入计划 ${cands.length} 只\n`);
 
@@ -114,8 +121,8 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
       : p.volRatio < 1 ? { c: 'wait', t: `量比 ${p.volRatio.toFixed(2)} 缩量` }
         : { c: 'ok', t: `量比 ${p.volRatio.toFixed(2)} 中性` };
 
-    // 价位：以「预期开盘价」为锚
-    const expOpen = pc * (1 - GAP / 100);
+    // expOpen 兼容旧消费者，价格锚为回踩买区上沿。
+    const { buyLo, buyHi: expOpen } = shortZone(pc);
     const sell1 = expOpen * (1 + T1 / 100);
     const sell2 = expOpen * (1 + T2 / 100);
     const stop = expOpen * (1 - STOP / 100);
@@ -144,9 +151,10 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
       { score: p.score, bull, amp: +amp.toFixed(2), isMainTheme, rs5d: macroMetrics.rs5d },
       rotationGate
     );
+    const rallyExempt = rotationGate.fiveState === 'BROAD_RALLY';
     let finalPos = pos;
     if (
-      rotationGate.fiveState !== 'BROAD_RALLY' &&
+      !rallyExempt &&
       !rotAudit.qualified &&
       finalPos > 0 &&
       action.startsWith('按计划挂单')
@@ -172,9 +180,9 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
       rs1d: macroMetrics.rs1d,
       isResilient: macroMetrics.isResilient,
       rightSideConfirm: macroMetrics.rightSideConfirm,
-      rotationStrictPass: rotAudit.qualified,
-      rotationTag: rotAudit.tag,
-      rotationReason: rotAudit.reason,
+      rotationStrictPass: rallyExempt || rotAudit.qualified,
+      rotationTag: rallyExempt ? 'BROAD_RALLY_EXEMPT' : rotAudit.tag,
+      rotationReason: rallyExempt ? '普涨豁免分化严选' : rotAudit.reason,
       regimeMode: liveGate.regimeMode,
       leaderRole: p.leaderRole || '',
       roleLabel: p.roleLabel || '',
@@ -183,6 +191,7 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
       limitUpDate: p.limitUpDate || null,
       limitUpCount30d: p.limitUpCount30d ?? null,
       pullback: p.pullback ?? null,
+      strategyVersion: "short-v2", buyLo, buyHi: expOpen,
       expOpen: +expOpen.toFixed(2), sell1: +sell1.toFixed(2), sell2: +sell2.toFixed(2), stop: +stop.toFixed(2),
       t1Note: '无底仓新开仓受A股T+1约束，买入当日不可卖出/止损，卖点与止损自次日开盘生效',
       pos: finalPos, action, g1, g2, g3,
@@ -235,6 +244,12 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
   const usedPlanPos = normalizeTier(planRows, maxTotalPos);
   const remWatchCap = Math.max(0, maxTotalPos - usedPlanPos);
   normalizeTier(watchRows, remWatchCap);
+  rows.forEach((row, index) => {
+    row.selectionRank = index + 1;
+    row.executablePlan = row.action.startsWith('按计划挂单');
+    if (rotationGate.fiveState === 'BROAD_RALLY') row.rotationStrictPass = row.executablePlan;
+    row.eligibilityReasons = row.executablePlan ? [] : [row.action];
+  });
   const active = rows.filter((r) => r.pos > 0 && r.action.startsWith('按计划挂单'));
 
   for (const x of envIdx) {
@@ -257,6 +272,7 @@ const ma = (b, n) => { const w = b.slice(-n); return w.reduce((a, c) => a + c.cl
   fs.writeFileSync(path.join(__dirname, 'out', `plan-${date}.json`),
     JSON.stringify({
       date,
+      generatedAt: new Date().toISOString(),
       baseDate: picks.date,
       env: {
         level: envLevel,

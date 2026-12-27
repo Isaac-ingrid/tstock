@@ -62,6 +62,7 @@ from backend.meme_radar import get_meme_radar_overview, diagnose_stock_meme
 from backend.storage import resolve_data_dir
 from backend.strategy_ledger import (
     get_strategy_performance,
+    read_daily_paper,
     invalidate_strategy_perf_cache,
     snapshot_strategies,
 )
@@ -688,12 +689,36 @@ async def stock_herd_action(request: Request, payload: HerdActionReq) -> dict[st
         raise HTTPException(status_code=500, detail=f"抱团池更新失败: {exc}") from exc
 
 
+@app.get("/api/stock/paper_attribution")
+async def stock_paper_attribution(request: Request) -> JSONResponse:
+    from backend.paper_ledger import build_daily_paper_attribution
+    user = await _require_user(request)
+    username = str(user.get("username") or "").strip().lower()
+    if not username:
+        raise HTTPException(status_code=401, detail="缺少登录账号")
+    result = await asyncio.to_thread(load_user_vault, username=username)
+    if not isinstance(result, dict) or not result.get("ok") or result.get("username") != username:
+        raise HTTPException(status_code=503, detail="无法核验当前账户金库")
+    vault = result.get("vault")
+    if result.get("exists") is False and vault is None:
+        logs = []
+    elif isinstance(vault, dict) and isinstance(vault.get("logs", []), list):
+        logs = vault.get("logs", [])
+    else:
+        raise HTTPException(status_code=503, detail="账户金库交易记录损坏")
+    book = await read_daily_paper()
+    payload = build_daily_paper_attribution(book, vault_logs=logs)
+    return JSONResponse(payload, headers={"Cache-Control": "private, no-store", "Vary": "Cookie, Authorization"})
+
+
 @app.get("/api/stock/strategy_perf")
 async def stock_strategy_perf(
     request: Request,
     refresh: bool = Query(False),
 ) -> dict[str, object]:
     """四维策略推荐战绩与胜率统计"""
+    if refresh:
+        await _require_user_or_cron(request)
     try:
         http_client = getattr(request.app.state, "http", None)
         return await get_strategy_performance(http_client=http_client, force_snapshot=refresh)

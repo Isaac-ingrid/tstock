@@ -7,10 +7,14 @@ import math
 import os
 import statistics
 import time
+import threading
+import weakref
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from .contract_versioning import eligible, short_zone, upsert, ignition_subtype, legacy_forward
+from .paper_ledger import build_four_ledgers, daily_book
 from .contract_matcher import evaluate_signal_contract
 from .data_contract import build_data_provenance
 from .historical_replay import REPLAY_SLIPPAGE_SIDE, load_saved_historical_replay, summarize_contract_strategies
@@ -21,12 +25,13 @@ from .market_breadth import (
     ensure_market_breadth_ledger,
     load_cached_symbol_bars,
     load_saved_market_breadth,
-    save_cached_symbol_bars,
 )
 from .market_data import BoundedTTLCache, fetch_em_klines
 from .shadow_portfolio import (
+    TRUST_TIER_META,
     build_five_state_breakdown,
     build_regime_transition_matrix,
+    compress_equity_curve,
     compute_strategy_trust_gates,
     simulate_shadow_portfolio,
 )
@@ -50,7 +55,10 @@ def _active_ledger_file() -> str:
 
 
 def invalidate_strategy_perf_cache() -> None:
-    _PERF_CACHE.clear()
+    global _PERF_CACHE_EPOCH
+    with _CACHE_GUARD:
+        _PERF_CACHE_EPOCH += 1
+        _PERF_CACHE.clear()
 
 
 def _ledger_lock() -> asyncio.Lock:
@@ -106,17 +114,29 @@ def _slim_replay_for_perf_response(saved_replay: Optional[dict], max_records: in
 
 
 _PERF_CACHE: Dict[str, Tuple[float, dict]] = {}
-_PERF_CACHE_LOCK: Optional[asyncio.Lock] = None
+_PERF_CACHE_LOCKS = weakref.WeakKeyDictionary()
+_PERF_CACHE_EPOCH = 0
+_CACHE_GUARD = threading.Lock()
 _KLINE_MEM_CACHE: BoundedTTLCache[str, List[dict]] = BoundedTTLCache(maxsize=1024, default_ttl=120.0)
 PERF_CACHE_TTL = 45.0
 KLINE_CACHE_TTL = 120.0
 
 
 def _perf_cache_lock() -> asyncio.Lock:
-    global _PERF_CACHE_LOCK
-    if _PERF_CACHE_LOCK is None:
-        _PERF_CACHE_LOCK = asyncio.Lock()
-    return _PERF_CACHE_LOCK
+    loop = asyncio.get_running_loop()
+    with _CACHE_GUARD:
+        ref = _PERF_CACHE_LOCKS.get(loop)
+        lock = ref() if ref else None
+        if lock is None:
+            lock = asyncio.Lock()
+            _PERF_CACHE_LOCKS[loop] = weakref.ref(lock)
+        return lock
+
+
+def _cache_if_current(key, epoch, result):
+    with _CACHE_GUARD:
+        if epoch == _PERF_CACHE_EPOCH:
+            _PERF_CACHE[key] = (time.monotonic() + PERF_CACHE_TTL, result)
 
 
 def _sf(v: Any, default: float = 0.0) -> float:
@@ -162,13 +182,16 @@ def _norm_iso_date(raw: Any) -> str:
     return s[:10]
 
 
-def _load_ledger_sync() -> dict:
-    fp = _active_ledger_file()
+def _load_ledger_sync(data_dir=None) -> dict:
+    fp = _active_ledger_file() if data_dir is None else os.path.join(data_dir, "strategy_ledger.json")
     if os.path.exists(fp):
         try:
             with open(fp, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 if isinstance(data, dict) and isinstance(data.get("signals"), dict):
+                    for row in data["signals"].values():
+                        if isinstance(row, dict) and legacy_forward(row):
+                            row["legacyMissingMeta"] = True
                     return data
         except Exception:
             pass
@@ -194,17 +217,7 @@ def _read_json_safe(path: str) -> Optional[dict]:
 
 
 def _upsert_signal(signals: Dict[str, dict], record: dict, update_if_same_day: bool = False) -> bool:
-    sid = record["id"]
-    if sid not in signals:
-        signals[sid] = record
-        return True
-    if update_if_same_day:
-        existing = signals[sid]
-        merged = {**existing, **record}
-        if merged != existing:
-            signals[sid] = merged
-            return True
-    return False
+    return upsert(signals, record, update_if_same_day)
 
 
 def _ingest_node_engine_outputs_sync(signals: Dict[str, dict], today_iso: str) -> int:
@@ -215,32 +228,37 @@ def _ingest_node_engine_outputs_sync(signals: Dict[str, dict], today_iso: str) -
 
     files = sorted(os.listdir(ENGINE_OUT_DIR))
 
+    environments = {}
     # 1. 短线做T候选 (plan-YYYY-MM-DD.json)
     for fname in files:
         if not (fname.startswith("plan-") and fname.endswith(".json")):
             continue
         p_data = _read_json_safe(os.path.join(ENGINE_OUT_DIR, fname))
-        if not p_data or not p_data.get("rows"):
+        if not p_data or not isinstance(p_data.get("rows"), list):
             continue
         sig_date = _norm_iso_date(p_data.get("date") or fname[5:15])
         if sig_date < STRATEGY_BASELINE_DATE:
             continue
         p_env_obj = p_data.get("env") or {}
-        env_level = str(p_env_obj.get("level") or "OK").upper()
+        env_level = str(p_env_obj.get("level") or "UNKNOWN").upper()
         p_reg_mode = str(p_env_obj.get("regimeMode") or ("BEAR_STRICT" if env_level == "BAD" else ("RANGE_SELECTIVE" if env_level == "WARN" else "BULL_NORMAL")))
-        for row in p_data["rows"]:
+        state = (p_env_obj.get("rotationGate") or {}).get("fiveState")
+        environments[sig_date] = (env_level, state)
+        for rank, row in enumerate(p_data["rows"], 1):
             code6 = _to_six(row.get("code"))
             if not code6.isdigit() or code6.startswith("30"):
                 continue
             pc = _sf(row.get("pc"))
-            buy_px = round(_sf(row.get("expOpen"), pc), 2)
+            buy_lo, buy_px = short_zone(pc)
             if buy_px <= 0:
                 continue
-            buy_lo = round(buy_px * 0.995, 2)
-            buy_hi = round(buy_px * 1.005, 2)
+            buy_hi = buy_px
             rec = {
                 "id": f"short:{sig_date}:{code6}",
-                "strategy": "short",
+                "strategy": "short", "decisionState": state, "selectionRank": rank,
+                "strategyVersion": row.get("strategyVersion"),
+                "eligibilityReasons": row.get("eligibilityReasons") or [],
+                "asOf": p_data.get("generatedAt") or sig_date,
                 "subType": str(row.get("verdict") or "短线"),
                 "signalDate": sig_date,
                 "code": code6,
@@ -281,9 +299,7 @@ def _ingest_node_engine_outputs_sync(signals: Dict[str, dict], today_iso: str) -
         if sig_date < STRATEGY_BASELINE_DATE:
             continue
         t_env_obj = t_data.get("env") or {}
-        env_level = str(t_env_obj.get("level") or "OK").upper()
-        if env_level == "UNKNOWN":
-            env_level = "OK"
+        env_level = str(t_env_obj.get("level") or "UNKNOWN").upper()
         t_reg_mode = str(t_env_obj.get("regimeMode") or ("BEAR_STRICT" if env_level == "BAD" else ("RANGE_SELECTIVE" if env_level == "WARN" else "BULL_NORMAL")))
         for row in t_data["picks"]:
             code6 = _to_six(row.get("code"))
@@ -297,6 +313,8 @@ def _ingest_node_engine_outputs_sync(signals: Dict[str, dict], today_iso: str) -
                 "strategy": "tail",
                 "subType": str(row.get("verdict") or "尾盘黑马"),
                 "signalDate": sig_date,
+                "decisionState": (t_env_obj.get("rotationGate") or {}).get("fiveState"),
+                "asOf": t_data.get("generatedAt") or sig_date,
                 "scanTime": str(t_data.get("scanTime") or "14:30"),
                 "code": code6,
                 "tcode": _to_tcode(code6),
@@ -339,23 +357,29 @@ def _ingest_node_engine_outputs_sync(signals: Dict[str, dict], today_iso: str) -
         if not main_dt or main_dt not in seen_steady_dates:
             steady_sources.append(("steady.json", main_steady))
 
+    universe = _read_json_safe(os.path.join(DATA_DIR, "ashare_universe.json")) or []
+    industries = {row[0]: row[2] for row in universe if isinstance(row, list) and len(row) >= 3}
     for fname, sd in steady_sources:
         raw_date = _norm_iso_date(sd.get("date") or (fname[7:17] if fname.startswith("steady-") else ""))
         if len(raw_date) != 10 or raw_date < STRATEGY_BASELINE_DATE:
             continue
         sig_date = raw_date
 
-        pick_rows = sd.get("top") or (sd.get("rows") or [])[:15]
-        for row in pick_rows:
+        env = sd.get("env") or {}
+        level, state = environments.get(raw_date, (env.get("level", "UNKNOWN"),
+                                                   (env.get("rotationGate") or {}).get("fiveState")))
+        pick_rows = sd.get("top", (sd.get("rows") or [])[:15])
+        chosen = {_to_six(x.get("code")) for x in pick_rows}
+        for row in [*pick_rows, *(x for x in sd.get("rows") or [] if _to_six(x.get("code")) not in chosen)]:
             code6 = _to_six(row.get("code"))
             if not code6.isdigit() or code6.startswith("30"):
                 continue
             close_px = round(_sf(row.get("close")), 2)
-            if close_px <= 0:
+            if close_px <= 0 and row.get("passedHardGate") is not False:
                 continue
             rec = {
                 "id": f"steady:{sig_date}:{code6}",
-                "strategy": "steady",
+                "strategy": "steady", "strategyVersion": row.get("strategyVersion"),
                 "subType": "稳健底仓",
                 "signalDate": sig_date,
                 "sourceDate": raw_date,
@@ -364,7 +388,11 @@ def _ingest_node_engine_outputs_sync(signals: Dict[str, dict], today_iso: str) -
                 "name": str(row.get("name") or code6).replace(" ", ""),
                 "score": _sf(row.get("score")),
                 "verdict": "稳健底仓",
-                "env": "OK",
+                "asOf": sd.get("generatedAt") or raw_date,
+                "env": level, "decisionState": state,
+                "hybk": row.get("hybk") or row.get("sector") or industries.get(_to_tcode(code6), "未知"),
+                "passedHardGate": row.get("passedHardGate"), "executablePlan": code6 in chosen,
+                "eligibilityReasons": list(row.get("eligibilityReasons") or []) + ([] if code6 in chosen else ["OUTSIDE_TOP"]),
                 "refPrice": close_px,
                 "buy": close_px,
                 "amp20": round(_sf(row.get("amp20"), 2.5), 2),
@@ -434,10 +462,8 @@ async def _ingest_board_signals(signals: Dict[str, dict], today_iso: str, http_c
         bw = str(item.get("buyWindow") or "").upper()
         if bw == "LOCKED":
             excluded_locked += 1
-            continue
         if bw == "LATE":
             excluded_late += 1
-            continue
 
         px = round(_sf(item.get("price")), 2)
         if px <= 0:
@@ -445,8 +471,9 @@ async def _ingest_board_signals(signals: Dict[str, dict], today_iso: str, http_c
         sp = sp_by_code.get(code6) or {}
         rec = {
             "id": f"board:{sig_date}:{code6}",
-            "strategy": "board",
-            "subType": bw or "NORMAL",
+            "strategy": "board", "asOf": lp.get("updatedAt") or sig_date,
+            "subType": bw or "NORMAL", "executablePlan": bw not in ("LOCKED", "LATE"),
+            "eligibilityReasons": [bw] if bw in ("LOCKED", "LATE") else [],
             "signalDate": sig_date,
             "code": code6,
             "tcode": _to_tcode(code6),
@@ -465,7 +492,7 @@ async def _ingest_board_signals(signals: Dict[str, dict], today_iso: str, http_c
             "isMysticResonant": bool(sp.get("isMysticResonant")),
             "mysticCluster": str(sp.get("mysticCluster") or ""),
             "verdict": str(item.get("verdict") or ""),
-            "env": valve,
+            "env": valve, "decisionState": (sentiment.get("rotationGate") or {}).get("fiveState") or sentiment.get("marketState"),
             "refPrice": px,
             "buy": px,
         }
@@ -487,7 +514,7 @@ async def _ingest_board_signals(signals: Dict[str, dict], today_iso: str, http_c
         sp = sp_by_code.get(code6) or {}
         rec = {
             "id": zb_key,
-            "strategy": "board",
+            "strategy": "board", "asOf": lp.get("updatedAt") or sig_date,
             "subType": "BROKEN_BOARD",
             "signalDate": sig_date,
             "code": code6,
@@ -508,7 +535,7 @@ async def _ingest_board_signals(signals: Dict[str, dict], today_iso: str, http_c
             "isMysticResonant": bool(sp.get("isMysticResonant")),
             "mysticCluster": str(sp.get("mysticCluster") or ""),
             "verdict": "炸板失败",
-            "env": valve,
+            "env": valve, "decisionState": (sentiment.get("rotationGate") or {}).get("fiveState") or sentiment.get("marketState"),
             "refPrice": px,
             "buy": px,
         }
@@ -550,9 +577,8 @@ async def _ingest_ignition_signals(
     ig_env = "BAD" if ig_reg_mode == "BEAR_STRICT" else ("WARN" if ig_reg_mode == "RANGE_SELECTIVE" else "OK")
 
     ig_added = 0
-    for item in ((ig.get("breakout") or {}).get("items") or [])[:25]:
-        if item.get("stage") not in ("SHAKEOUT_READY", "CONVERGED_WAIT"):
-            continue
+    for rank, item in enumerate((ig.get("breakout") or {}).get("items") or [], 1):
+        allowed = rank <= 25 and item.get("stage") in ("SHAKEOUT_READY", "CONVERGED_WAIT")
         code6 = _to_six(item.get("code"))
         px = round(_sf(item.get("price")), 2)
         if not code6.isdigit() or px <= 0:
@@ -560,7 +586,10 @@ async def _ingest_ignition_signals(
         rec = {
             "id": f"ignition:{sig_date}:{code6}",
             "strategy": "ignition",
-            "subType": str(item.get("stage") or "CONVERGED_WAIT"),
+            "strategyVersion": item.get("strategyVersion") or "ignition-v2",
+            "rotationGateReason": item.get("rotationGateReason"),
+            "subType": str(item.get("stage") or "OTHER"), "executablePlan": allowed, "selectionRank": rank,
+            "eligibilityReasons": [] if allowed else ["OUTSIDE_TOP" if rank > 25 else "STAGE"],
             "signalDate": sig_date,
             "code": code6,
             "tcode": _to_tcode(code6),
@@ -581,7 +610,8 @@ async def _ingest_ignition_signals(
             "rotationStrictQualified": item.get("rotationStrictQualified"),
             "entryMode": str(item.get("entryMode") or ""),
             "regimeMode": ig_reg_mode,
-            "env": ig_env,
+            "asOf": ig.get("scannedAt") or sig_date,
+            "env": ig_env, "decisionState": item.get("marketState") or mkt_reg.get("marketState"),
             "refPrice": px,
             "buy": px,
         }
@@ -589,9 +619,8 @@ async def _ingest_ignition_signals(
             ig_added += 1
 
     bot_added = 0
-    for item in ((ig.get("dipLeaders") or {}).get("items") or [])[:18]:
-        if item.get("dipSignal") != "ANTI_DROP_BOTTOM":
-            continue
+    for rank, item in enumerate((ig.get("dipLeaders") or {}).get("items") or [], 1):
+        allowed = rank <= 18 and item.get("dipSignal") == "ANTI_DROP_BOTTOM"
         code6 = _to_six(item.get("code"))
         px = round(_sf(item.get("price")), 2)
         if not code6.isdigit() or px <= 0:
@@ -599,7 +628,8 @@ async def _ingest_ignition_signals(
         rec = {
             "id": f"bottom:{sig_date}:{code6}",
             "strategy": "bottom",
-            "subType": str(item.get("dipSignal") or "ANTI_DROP_BOTTOM"),
+            "subType": str(item.get("dipSignal") or "OTHER"), "executablePlan": allowed, "selectionRank": rank,
+            "eligibilityReasons": [] if allowed else ["OUTSIDE_TOP" if rank > 18 else "STAGE"],
             "signalDate": sig_date,
             "code": code6,
             "tcode": _to_tcode(code6),
@@ -611,7 +641,8 @@ async def _ingest_ignition_signals(
             "worstBoardDd": round(_sf(item.get("worstBoardDd")), 1),
             "isResilient": True,
             "regimeMode": ig_reg_mode,
-            "env": ig_env,
+            "asOf": ig.get("scannedAt") or sig_date,
+            "env": ig_env, "decisionState": item.get("marketState") or mkt_reg.get("marketState"),
             "refPrice": px,
             "buy": px,
         }
@@ -625,6 +656,7 @@ async def snapshot_strategies(
     http_client: Optional[httpx.AsyncClient] = None,
     *,
     fast_local_only: bool = False,
+    persist: bool = True,
 ) -> dict:
     """触发一次全策略建档快照并按需原子落盘至 data/strategy_ledger.json。"""
     today_iso = cn_today_iso()
@@ -680,8 +712,11 @@ async def snapshot_strategies(
             state["updatedAt"] = cn_now_str()
             state["lastBoardExclude"] = new_board_exc
             state["signals"] = signals
-            await asyncio.to_thread(_save_ledger_sync, state)
-            _PERF_CACHE.clear()
+            if persist:
+                await asyncio.to_thread(_save_ledger_sync, state)
+                invalidate_strategy_perf_cache()
+        if not persist:
+            return state
         return {
             "ok": True,
             "totalSignals": len(signals),
@@ -703,11 +738,15 @@ async def _fetch_daily_bars(
     *,
     allow_disk_cache: bool = True,
     bypass_mem_cache: bool = False,
+    fallback_codes: Optional[set] = None,
 ) -> List[dict]:
     if not bypass_mem_cache:
         cached = await _KLINE_MEM_CACHE.get(code6)
-        if cached:
+        if cached and (not latest_expected_date or cached[-1]["date"] >= latest_expected_date):
             return cached
+        if cached:
+            # The provider also has a TTL cache and a superslice cache.
+            bypass_mem_cache = True
 
     tcode = _to_tcode(code6)
     disk_bars = await asyncio.to_thread(load_cached_symbol_bars, tcode)
@@ -732,7 +771,7 @@ async def _fetch_daily_bars(
                 klt=101,
                 lmt=180,
                 tcode_fallback=tcode,
-                ttl=0.0 if bypass_mem_cache else 300.0,
+                ttl=0.0 if bypass_mem_cache or latest_expected_date else 300.0,
             )
             for row in raw_bars or []:
                 if isinstance(row, dict):
@@ -758,15 +797,14 @@ async def _fetch_daily_bars(
                         "turnover": float(row[7]) if len(row) >= 8 and row[7] is not None else None,
                     })
         except Exception:
-            bars = disk_bars[-200:] if disk_bars else []
+            bars = []
 
-    if bars:
+    if not bars:
+        if disk_bars and fallback_codes is not None:
+            fallback_codes.add(code6)
+        return disk_bars[-200:] if disk_bars else []
+    if not latest_expected_date or bars[-1]["date"] >= latest_expected_date:
         await _KLINE_MEM_CACHE.set(code6, bars, ttl=KLINE_CACHE_TTL)
-        if len(bars) >= 30 and allow_disk_cache:
-            try:
-                await asyncio.to_thread(save_cached_symbol_bars, tcode, bars)
-            except Exception:
-                pass
     return bars
 
 
@@ -896,9 +934,16 @@ def _evaluate_signal_record(
 ) -> dict:
     """对单条策略信号按日K序列逐日计算可实现买入口径、T+1..T+20 节点收益、极值回撤、做T增厚及买卖点契约闭环结算。"""
     strategy = sig["strategy"]
+    if strategy == "ignition":
+        sig = dict(sig, ignitionSubtype=ignition_subtype(sig))
+    if legacy_forward(sig):
+        sig = {**sig, "legacyMissingMeta": True}
     sig_date = sig["signalDate"]
     anchor_idx, anchor_kind = _find_anchor_idx(bars, sig_date)
-    contract_eval = evaluate_signal_contract(
+    frozen = sig.get("frozenContractEval")
+    locked = isinstance(frozen, dict) and frozen.get("closed") is True
+    slid = bool(not locked and anchor_kind == "missing" and bars and sig_date < bars[0]["date"])
+    contract_eval = dict(frozen) if locked else evaluate_signal_contract(
         sig,
         bars,
         breadth_by_date=breadth_by_date,
@@ -906,20 +951,15 @@ def _evaluate_signal_record(
         slippage_side=LIVE_CONTRACT_SLIPPAGE_SIDE,
         simulate_steady_t=simulate_steady_t,
     )
-    # Train/Serve 口径对齐：仅对新近明确落盘 rotationStrictQualified/rotationStrictPass == False 的非普涨信号标为 gateBlocked
-    if not contract_eval.get("gateBlocked"):
-        sig_state = str(contract_eval.get("signalMarketState") or "")
-        if sig_state in ("STRUCTURAL_ROTATION", "CLIMAX_TRANSITION", "WASHOUT_BOUNCE"):
-            if strategy == "ignition" and sig.get("rotationStrictQualified") is False:
-                contract_eval["gateBlocked"] = True
-                contract_eval["filterReason"] = "LIVE_ROTATION_STRICT_UNQUALIFIED"
-            elif strategy == "short" and sig.get("rotationStrictPass") is False:
-                contract_eval["gateBlocked"] = True
-                contract_eval["filterReason"] = "LIVE_ROTATION_SHORT_UNQUALIFIED"
-
+    if slid:
+        contract_eval.update(windowSlidOut=True, fillStatus="WINDOW_SLID_OUT")
+    if not locked and not eligible(sig) and not sig.get("legacyMissingMeta"):
+        contract_eval.update(gateBlocked=True, filterReason="INELIGIBLE_OR_LEGACY")
+    # Preserve original matcher blocks on legacy rows for the loss-only veto.
     out = {
         **sig,
-        "marketState": contract_eval["signalMarketState"],
+        "marketState": contract_eval.get("signalMarketState", sig.get("marketState")),
+        "decisionState": contract_eval.get("decisionState", sig.get("decisionState")),
         "contractEval": contract_eval,
         "status": "pending",  # pending (T+0等待次日) | active (已成交追踪中) | missed (短线回踩未踩到踏空)
         "entryDate": None,
@@ -941,7 +981,11 @@ def _evaluate_signal_record(
         "totalReturnWithT": None,
     }
 
-    if anchor_idx < 0 or not bars:
+    if slid:
+        out.update(windowSlidOut=True, status="windowSlidOut")
+    if anchor_idx < 0 or not bars or (locked and not frozen.get("fillStatus")):
+        if locked:
+            out.update(status="closed", entryDate=frozen.get("entryDate"), entryPrice=frozen.get("entryPrice"))
         return out
 
     # 对历史存量建档记录无前视偏差补算信号当日技术确认特征（仅读取 <= anchor_idx 的收盘K线）
@@ -987,10 +1031,9 @@ def _evaluate_signal_record(
         out["status"] = "active"
         out["retLatest"] = _pct(last_bar["close"], entry_open)
 
-        # 并列口径B：T+1 低点是否回踩进入建议 buyHi
-        buy_hi = _sf(sig.get("buyHi"), _sf(sig.get("buy"), entry_open) * 1.005)
-        if b1["low"] <= buy_hi and buy_hi > 0:
-            pb_entry = round(min(b1["open"], buy_hi), 2)
+        # The open-price series is a research control. Executions use the matched zone.
+        if contract_eval["fillStatus"] == "FILLED":
+            pb_entry = contract_eval["entryPrice"]
             out["pullbackFilled"] = True
             out["pullbackEntryPrice"] = pb_entry
             out["retAltLatest"] = _pct(last_bar["close"], pb_entry)
@@ -1025,12 +1068,15 @@ def _evaluate_signal_record(
         return out
 
     if strategy == "steady":
-        # 稳健长线：若已有 T+1 则用 T+1 开盘，T+0 展示当前收盘基准待次日开盘
+        # 稳健长线同样服从 T+1 合约。
         if not future_bars:
             return out
         b1 = future_bars[0]
-        entry_px = round(b1["open"], 2)
-        out["entryDate"] = b1["date"]
+        if contract_eval["fillStatus"] != "FILLED":
+            out["status"] = "missed"
+            return out
+        entry_px = contract_eval["entryPrice"]
+        out["entryDate"] = contract_eval["entryDate"]
         out["entryPrice"] = entry_px
         out["status"] = "active"
         out["retLatest"] = _pct(last_bar["close"], entry_px)
@@ -1125,12 +1171,15 @@ def _evaluate_signal_record(
         return out
 
     if strategy in ("ignition", "bottom"):
-        # 起爆潜伏 / 深跌抗跌抄底：收盘/信号后 T+1 开盘介入追踪波段 T+1~T+20
+        # 起爆、抄底使用契约实际成交价追踪。
         if not future_bars:
             return out
         b1 = future_bars[0]
-        entry_px = round(b1["open"], 2)
-        out["entryDate"] = b1["date"]
+        if contract_eval["fillStatus"] != "FILLED":
+            out["status"] = "missed"
+            return out
+        entry_px = contract_eval["entryPrice"]
+        out["entryDate"] = contract_eval["entryDate"]
         out["entryPrice"] = entry_px
         out["status"] = "active"
         out["retLatest"] = _pct(last_bar["close"], entry_px)
@@ -1188,7 +1237,7 @@ def _build_strategy_summaries(
     steady_summary = {
         "totalSignals": len(steady_all),
         "activeCount": len(steady_active),
-        "pendingCount": len(steady_all) - len(steady_active),
+        "pendingCount": sum(r.get("status") == "pending" for r in steady_all),
         "steadyTSimulated": False,
         "holdStats": _agg_numeric([r["retLatest"] for r in steady_active], -5.0),
         "withTStats": _agg_numeric([r["totalReturnWithT"] for r in steady_active if r["totalReturnWithT"] is not None], -5.0),
@@ -1251,7 +1300,7 @@ def _build_strategy_summaries(
     tail_summary = {
         "totalSignals": len(tail_all),
         "activeCount": len(tail_active),
-        "pendingCount": len(tail_all) - len(tail_active),
+        "pendingCount": sum(r.get("status") == "pending" for r in tail_all),
         "t0DriftStats": _agg_numeric([r["horizons"]["t0Close"] for r in tail_all if r["horizons"].get("t0Close") is not None], -3.0),
         "t1OpenStats": _agg_numeric([r["horizons"]["t1Open"] for r in tail_active if r["horizons"].get("t1Open") is not None], -3.0),
         "t1HighStats": _agg_numeric([r["horizons"]["t1High"] for r in tail_active if r["horizons"].get("t1High") is not None], -3.0),
@@ -1278,7 +1327,7 @@ def _build_strategy_summaries(
     board_summary = {
         "totalSignals": len(board_all),
         "activeCount": len(board_active),
-        "pendingCount": len(board_all) - len(board_active),
+        "pendingCount": sum(r.get("status") == "pending" for r in board_all),
         "pairedBrokenCount": sum(1 for r in board_all if r.get("isBrokenBoard")),
         "unpairedDatesCount": len(unpaired_dates),
         "unpairedSurvivorBias": board_unpaired_bias,
@@ -1307,7 +1356,7 @@ def _build_strategy_summaries(
     ignition_summary = {
         "totalSignals": len(ig_all),
         "activeCount": len(ig_active),
-        "pendingCount": len(ig_all) - len(ig_active),
+        "pendingCount": sum(r.get("status") == "pending" for r in ig_all),
         "latestStats": _agg_numeric([r["retLatest"] for r in ig_active if r["retLatest"] is not None], -6.0),
         "shakeoutStats": _agg_numeric([r["retLatest"] for r in ig_shakeout if r["retLatest"] is not None], -6.0),
         "convergedStats": _agg_numeric([r["retLatest"] for r in ig_converged if r["retLatest"] is not None], -6.0),
@@ -1323,7 +1372,7 @@ def _build_strategy_summaries(
     bottom_summary = {
         "totalSignals": len(bot_all),
         "activeCount": len(bot_active),
-        "pendingCount": len(bot_all) - len(bot_active),
+        "pendingCount": sum(r.get("status") == "pending" for r in bot_all),
         "latestStats": _agg_numeric([r["retLatest"] for r in bot_active if r["retLatest"] is not None], -6.0),
         "byHorizon": {
             k: _agg_numeric([r["horizons"][k] for r in bot_active if r["horizons"].get(k) is not None], -6.0)
@@ -1765,42 +1814,82 @@ async def get_strategy_performance(
     force_snapshot: bool = False,
 ) -> dict:
     """获取六大策略推荐胜率、收益节点矩阵与逐只信号明细（自动自 2026-10-29 起建档）。"""
-    ledger_fp = _active_ledger_file()
-    if not force_snapshot and os.path.exists(ledger_fp):
-        cached = _PERF_CACHE.get("perf")
-        if cached and cached[0] > time.monotonic():
-            return cached[1]
-
     async with _perf_cache_lock():
-        if force_snapshot or not os.path.exists(ledger_fp):
-            await snapshot_strategies(http_client=http_client, fast_local_only=False)
-        else:
-            cached = _PERF_CACHE.get("perf")
-            if cached and cached[0] > time.monotonic():
-                return cached[1]
-            # 常规战绩查询仅快速纳管本地新产出的 plan/tail/steady/saved_ignition，避免阻塞触发全市场重扫超时
-            await snapshot_strategies(http_client=http_client, fast_local_only=True)
+        cached = _PERF_CACHE.get("perf")
+        if (not force_snapshot and cached and cached[0] > time.monotonic()
+                and cached[1]["dataProvenance"].get("expectedBarDate") == _resolve_live_bar_freshness()[0]):
+            return cached[1]
+        # 普通查询只在内存纳入本地选股产物，显式建档仍由快照入口持久化。
+        epoch = _PERF_CACHE_EPOCH
+        state = await snapshot_strategies(http_client=http_client, fast_local_only=not force_snapshot,
+                                          persist=force_snapshot)
+        return await _get_strategy_performance_locked(
+            http_client=http_client, force_snapshot=force_snapshot,
+            state=None if force_snapshot else state, epoch=None if force_snapshot else epoch)
 
-        return await _get_strategy_performance_locked(http_client=http_client, force_snapshot=force_snapshot)
+
+async def read_daily_paper():
+    """Account-free read. Never trigger a signal snapshot, provider fetch or ledger write."""
+    def lookup():
+        cached = _PERF_CACHE.get("paper")
+        if (cached and cached[0] > time.monotonic()
+                and "dailyPaper" in cached[1] and "expectedBarDate" in cached[1]
+                and cached[1]["expectedBarDate"] == _resolve_live_bar_freshness()[0]):
+            return cached[1]["dailyPaper"]
+        return None
+
+    book = lookup()
+    if book is not None:
+        return book
+    async with _perf_cache_lock():
+        book = lookup()
+        if book is None:
+            epoch = _PERF_CACHE_EPOCH
+            expected = _resolve_live_bar_freshness()[0]
+            book = (await _get_strategy_performance_locked(cache_only=True))["dailyPaper"]
+            _cache_if_current("paper", epoch, {"dailyPaper": book, "expectedBarDate": expected})
+        return book
+
+
+def has_global_data_gap(flags: dict) -> bool:
+    """停牌个股和滑出窗口的旧信号仅作诊断，不能据此判定全市场行情失效。"""
+    return (flags["staleBreadth"] or flags["missingKlines"] > 0
+            or flags["fallbackDiskBars"] > 0 or flags["allKlinesStale"])
 
 
 async def _get_strategy_performance_locked(
     http_client: Optional[httpx.AsyncClient] = None,
     force_snapshot: bool = False,
+    *, cache_only: bool = False, data_dir=None, state=None, epoch=None,
 ) -> dict:
+    if epoch is None:
+        epoch = _PERF_CACHE_EPOCH
 
-    state = await asyncio.to_thread(_load_ledger_sync)
+    if data_dir is not None and not cache_only:
+        raise ValueError("Explicit data directory requires cache_only")
+    args = () if data_dir is None else (data_dir,)
+    if state is None:
+        state = await asyncio.to_thread(_load_ledger_sync, *args)
     signals_map: Dict[str, dict] = state.get("signals", {})
     all_signals = list(signals_map.values())
-    unique_codes = sorted({s["code"] for s in all_signals})
+    unfrozen = [s for s in all_signals if not (
+        isinstance(s.get("frozenContractEval"), dict) and s["frozenContractEval"].get("closed") is True)]
+    active_codes = {s["code"] for s in unfrozen if eligible(s) and not legacy_forward(s)}
+    unique_codes = sorted({s["code"] for s in unfrozen if s.get("executablePlan") is not False})
+    disk_only = {s["code"] for s in all_signals} - set(unique_codes)
 
-    breadth_ledger = await asyncio.to_thread(load_saved_market_breadth)
+    breadth_ledger = await asyncio.to_thread(load_saved_market_breadth, *args)
     expected_bar_date, allow_disk_cache = _resolve_live_bar_freshness()
     if force_snapshot:
         allow_disk_cache = False
 
     bars_by_code: Dict[str, List[dict]] = {}
-    if unique_codes:
+    fallback_codes = set()
+    disk_codes = disk_only.union(unique_codes) if cache_only else disk_only
+    if disk_codes:
+        bars_by_code = await asyncio.to_thread(lambda: {
+            c: load_cached_symbol_bars(_to_tcode(c), *args)[-200:] for c in disk_codes})
+    if not cache_only and unique_codes:
         sem = asyncio.Semaphore(28)
         if http_client is not None:
             results = await asyncio.gather(
@@ -1812,6 +1901,7 @@ async def _get_strategy_performance_locked(
                         expected_bar_date,
                         allow_disk_cache=allow_disk_cache,
                         bypass_mem_cache=force_snapshot,
+                        fallback_codes=fallback_codes,
                     )
                     for c in unique_codes
                 ],
@@ -1832,6 +1922,7 @@ async def _get_strategy_performance_locked(
                             expected_bar_date,
                             allow_disk_cache=allow_disk_cache,
                             bypass_mem_cache=force_snapshot,
+                            fallback_codes=fallback_codes,
                         )
                         for c in unique_codes
                     ],
@@ -1844,25 +1935,25 @@ async def _get_strategy_performance_locked(
     breadth_stale = bool(
         not breadth_ledger
         or not breadth_ledger.get("days")
-        or (expected_bar_date and breadth_end and breadth_end < expected_bar_date)
+        or (expected_bar_date and breadth_end < expected_bar_date)
     )
-    if breadth_stale:
+    if breadth_stale and not cache_only:
         try:
-            # 无长周期缓存或宽度账本落后于最新实盘交易日时自动补齐：
-            # 若已有长周期账本且仅落后数日则增量续写保持连续；否则仅在内存中构建近期宽度不覆写全局 680 日账本
+            # 读路径仅在内存补齐宽度。
             has_long_saved = bool(breadth_ledger and int(breadth_ledger.get("totalDays") or 0) >= 500)
             if has_long_saved:
                 breadth_ledger = await ensure_market_breadth_ledger(
                     http_client=http_client,
                     days=max(680, int(breadth_ledger.get("totalDays") or 680)),
                     expected_end_date=expected_bar_date,
-                    persist=True,
+                    persist=False,
                 )
             else:
                 tcode_bars = {_to_tcode(c): bl for c, bl in bars_by_code.items() if bl}
                 breadth_ledger = await ensure_market_breadth_ledger(
                     http_client=http_client,
                     days=140,
+                    expected_end_date=expected_bar_date,
                     sample_bars_override=tcode_bars,
                     persist=False,
                 )
@@ -1871,7 +1962,21 @@ async def _get_strategy_performance_locked(
                 snaps = await asyncio.to_thread(_load_close_snapshots_breadth)
                 breadth_ledger = {"ok": False, "totalDays": len(snaps), "days": [], "byDate": {}}
 
-    saved_replay = await asyncio.to_thread(load_saved_historical_replay)
+    breadth = breadth_ledger or {}
+    active_bars = [bars_by_code[c] for c in active_codes]
+    flags = dict(
+        cacheOnly=cache_only,
+        missingKlines=sum(not bars for bars in active_bars),
+        staleKlines=sum(1 for bars in active_bars if bars and expected_bar_date
+                        and bars[-1]["date"] < expected_bar_date),
+        fallbackDiskBars=len(fallback_codes & active_codes),
+        staleBreadth=bool(not breadth.get("days") or not breadth.get("ok")
+                          or (expected_bar_date and (breadth.get("endDate") or "") < expected_bar_date)),
+    )
+    if len(bars_by_code) > len(active_codes):
+        flags["ignoredInactiveKlines"] = len(bars_by_code) - len(active_codes)
+    flags["allKlinesStale"] = bool(active_codes) and flags["staleKlines"] == len(active_codes)
+    saved_replay = await asyncio.to_thread(load_saved_historical_replay, *args)
 
     def _compute_perf_bundle_sync() -> dict:
         breadth_by_date = (breadth_ledger or {}).get("byDate") or {
@@ -1881,6 +1986,9 @@ async def _get_strategy_performance_locked(
             _evaluate_signal_record(sig, bars_by_code.get(sig["code"], []), breadth_by_date=breadth_by_date)
             for sig in all_signals
         ]
+        flags["windowSlidOut"] = sum(bool(r.get("windowSlidOut")) for r in evaluated)
+        raw_evaluated = evaluated
+        evaluated = [row for row in raw_evaluated if eligible(row)]
         evaluated.sort(key=lambda x: (x["signalDate"], float(x.get("score") or 0.0), x["code"]), reverse=True)
 
         live_dates = sorted({r["signalDate"] for r in evaluated if r.get("signalDate")})
@@ -1900,8 +2008,14 @@ async def _get_strategy_performance_locked(
         latest_regime = (breadth_ledger or {}).get("latestRegime") or (
             live_breadth_days[-1] if live_breadth_days else None
         )
-        trust_gates = compute_strategy_trust_gates(hist_records, evaluated, latest_regime)
+        trust_gates = compute_strategy_trust_gates(
+            hist_records, evaluated, latest_regime, legacy_live_records=raw_evaluated,
+        )
 
+        for key in ("tail", "board"):
+            gate = trust_gates[key]
+            gate.update(TRUST_TIER_META["L0_FREEZE"], todayRecR=0., paperOnly=True, allowProxyTrial=False,
+                        todayAdvice="仅限影子验证", reason="分时或逆向选择验证未完成，仅限 Paper。" + gate["reason"])
         summaries = _build_strategy_summaries(
             evaluated,
             state.get("lastBoardExclude") or {},
@@ -1917,8 +2031,16 @@ async def _get_strategy_performance_locked(
             evaluated,
             live_breadth_slice,
             bars_by_code=bars_by_code,
-            prior_records=hist_records,
+            prior_records=hist_records, audit=True, legacy_live_records=raw_evaluated,
         )
+        books = build_four_ledgers(raw_evaluated, live_shadow_portfolio)
+        daily = daily_book(raw_evaluated, live_shadow_portfolio, bars_by_code, breadth.get("days") or [])
+        live_shadow_portfolio.pop("closedTrades", None)
+        for day in live_shadow_portfolio["curve"]:
+            for field in ("positions", "orders", "decisions", "paperCount", "ewmaR", "ewmaNet"):
+                day.pop(field, None)
+
+        live_shadow_portfolio["curve"] = compress_equity_curve(live_shadow_portfolio["curve"], max_points=260)
 
         breadth_summary = {
             "ok": bool((breadth_ledger or {}).get("ok")),
@@ -1946,9 +2068,12 @@ async def _get_strategy_performance_locked(
                 adjusted=True,
                 point_in_time=True,
                 survivorship_bias_free=False,
-                degraded=False,
+                degraded=cache_only or has_global_data_gap(flags),
                 notes="实盘契约单边滑点已与回测统一为0.12%，L2影子账户继承680日因果L0先验；早期board建档含缺炸板对照日期已在summary显式标注。",
-            ),
+            ) | {"qualityFlags": flags, "expectedBarDate": expected_bar_date},
+            "fourLedgers": books, "dailyPaper": daily,
+            "rawSignalCount": len(raw_evaluated),
+            "excludedSignalCount": len(raw_evaluated) - len(evaluated),
             "totalSignals": len(evaluated),
             "summaries": summaries,
             "factorAttribution": factor_attribution,
@@ -1969,5 +2094,6 @@ async def _get_strategy_performance_locked(
         }
 
     out = await asyncio.to_thread(_compute_perf_bundle_sync)
-    _PERF_CACHE["perf"] = (time.monotonic() + PERF_CACHE_TTL, out)
+    if not cache_only:
+        _cache_if_current("perf", epoch, out)
     return out

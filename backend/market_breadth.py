@@ -205,6 +205,19 @@ def load_cached_symbol_bars(tcode: str, data_dir: Optional[str] = None) -> List[
     return []
 
 
+def _merge_symbol_bars(existing, cleaned):
+    merged_map = {b["date"]: b for b in existing}
+    for b in cleaned:
+        prev_b = merged_map.get(b["date"])
+        if prev_b:
+            if b.get("amount", 0.0) <= 0.0 and prev_b.get("amount", 0.0) > 0.0:
+                b["amount"] = prev_b["amount"]
+            if b.get("turnover") is None and prev_b.get("turnover") is not None:
+                b["turnover"] = prev_b["turnover"]
+        merged_map[b["date"]] = b
+    return [merged_map[k] for k in sorted(merged_map.keys())]
+
+
 def save_cached_symbol_bars(
     tcode: str,
     bars: Sequence[dict],
@@ -225,16 +238,7 @@ def save_cached_symbol_bars(
         if not replace:
             existing = load_cached_symbol_bars(tc, data_dir=data_dir)
             if existing and not _has_qfq_seam_mismatch(existing, cleaned):
-                merged_map = {b["date"]: b for b in existing}
-                for b in cleaned:
-                    prev_b = merged_map.get(b["date"])
-                    if prev_b:
-                        if b.get("amount", 0.0) <= 0.0 and prev_b.get("amount", 0.0) > 0.0:
-                            b["amount"] = prev_b["amount"]
-                        if b.get("turnover") is None and prev_b.get("turnover") is not None:
-                            b["turnover"] = prev_b["turnover"]
-                    merged_map[b["date"]] = b
-                cleaned = [merged_map[k] for k in sorted(merged_map.keys())]
+                cleaned = _merge_symbol_bars(existing, cleaned)
         atomic_write_json(
             fp,
             {
@@ -256,6 +260,7 @@ async def fetch_or_cache_symbol_bars(
     tcode: str,
     *,
     min_bars: int = 750,
+    persist: bool = True,
     secid_override: Optional[str] = None,
     sem: Optional[asyncio.Semaphore] = None,
     force_refresh: bool = False,
@@ -269,13 +274,13 @@ async def fetch_or_cache_symbol_bars(
     cached = await asyncio.to_thread(load_cached_symbol_bars, tc, data_dir)
     if (
         not force_refresh
-        and len(cached) >= int(min_bars * 0.85)
+        and cached and len(cached) >= int(min_bars * 0.85)
         and (not latest_expected_date or cached[-1]["date"] >= latest_expected_date)
     ):
         return cached
 
     secid = secid_override or to_em_secid(tc)
-    is_incremental = not force_refresh and len(cached) >= int(min_bars * 0.85)
+    is_incremental = not force_refresh and bool(cached) and len(cached) >= int(min_bars * 0.85)
     fetch_lmt = 80 if is_incremental else max(min_bars, 780)
     fetched = await fetch_em_klines(
         client,
@@ -284,7 +289,7 @@ async def fetch_or_cache_symbol_bars(
         lmt=fetch_lmt,
         sem=sem,
         tcode_fallback=tc,
-        ttl=600.0,
+        ttl=0.0 if latest_expected_date and (not cached or cached[-1]["date"] < latest_expected_date) else 600.0,
     )
     if fetched:
         cleaned_inc = _clean_bars(fetched)
@@ -303,7 +308,15 @@ async def fetch_or_cache_symbol_bars(
                     ttl=0.0,
                 )
                 if full_fetched:
+                    if not persist:
+                        return _clean_bars(full_fetched)
                     return await asyncio.to_thread(save_cached_symbol_bars, tc, full_fetched, data_dir, replace=True)
+                if not persist:
+                    return cached  # Never splice an unverified adjustment seam into the in-memory series.
+        if not persist:
+            if not is_incremental:
+                return cleaned_inc
+            return _merge_symbol_bars(cached, cleaned_inc)
         return await asyncio.to_thread(
             save_cached_symbol_bars,
             tc,
@@ -1224,7 +1237,9 @@ async def ensure_market_breadth_ledger(
                     client,
                     tc,
                     min_bars=need_bars,
+                    persist=persist,
                     secid_override=secid,
+                    latest_expected_date=expected_end_date,
                     sem=sem,
                     force_refresh=force_refresh,
                     data_dir=data_dir,
@@ -1251,6 +1266,7 @@ async def ensure_market_breadth_ledger(
                         client,
                         item["tcode"],
                         min_bars=need_bars,
+                        persist=persist,
                         sem=sem,
                         force_refresh=bool(force_refresh),
                         latest_expected_date=latest_idx_date,

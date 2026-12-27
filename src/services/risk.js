@@ -22,6 +22,28 @@ export const SYSTEM_VIOLATION_TAGS = new Set([
   'pre_holiday_overcap',
 ]);
 
+export const PILOT_POS_RULES = Object.freeze({
+  riskPerTradePct: 0.35, singleMaxPct: 12, maxOpenPositions: 2,
+  greenMaxPct: 25, yellowMaxPct: 15, redMaxPct: 0,
+  minCapitalForPilot: 50000,
+  paperOnlyStrategies: Object.freeze(['tail', 'board']),
+});
+
+export function evaluatePilotEligibility({ totalAssets, posRules } = {}) {
+  const r = { ...PILOT_POS_RULES, ...posRules };
+  const between = (n, low, high) => Number.isFinite(n) && n >= low && n <= high;
+  const reasons = [];
+  if (!Number.isFinite(totalAssets) || totalAssets < PILOT_POS_RULES.minCapitalForPilot)
+    reasons.push('试运行账户总资产至少 50000 元');
+  if (!between(r.riskPerTradePct, 0.25, 0.5)) reasons.push('单笔风险须在 0.25% 至 0.50%');
+  if (!between(r.singleMaxPct, 10, 15)) reasons.push('单票上限须在 10% 至 15%');
+  if (!Number.isInteger(r.maxOpenPositions) || !between(r.maxOpenPositions, 1, 2))
+    reasons.push('同时持仓上限须为 1 至 2 只');
+  if (!between(r.greenMaxPct, 20, 30) || !between(r.yellowMaxPct, 0, 15) || r.redMaxPct !== 0)
+    reasons.push('试运行总仓须为绿灯 20% 至 30%、黄灯最多 15%、红灯 0%');
+  return { ok: !reasons.length, eligible: !reasons.length, reason: reasons.join('，'), reasons };
+}
+
 export const DEFAULT_POS_RULES = {
   greenMaxPct: 80,
   yellowMaxPct: 50,
@@ -42,6 +64,18 @@ export const DEFAULT_POS_RULES = {
   scorecardFreezeAvgR: -0.2,
 };
 
+const unknownSectors = new Set(['', '-', '未知', '其他', '综合', '其他板块', '尾盘黑马', '诊股跟踪']);
+
+export function resolveRiskSector(raw) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  return unknownSectors.has(value) ? '' : value;
+}
+
+export function stockRiskSector(stock) {
+  return [stock?.hybk, stock?.industry, stock?.riskSector, stock?.sector, stock?._bd?.[0]]
+    .map(resolveRiskSector).find(Boolean) || '';
+}
+
 export function loadPosRules() {
   try {
     const raw = localStorage.getItem(POS_RULES_KEY);
@@ -50,10 +84,13 @@ export function loadPosRules() {
     const numOr = (val, def) => (val !== undefined && val !== null && val !== '' && Number.isFinite(Number(val)) ? Number(val) : def);
     return {
       greenMaxPct: Math.min(100, Math.max(10, numOr(parsed.greenMaxPct, DEFAULT_POS_RULES.greenMaxPct))),
-      yellowMaxPct: Math.min(100, Math.max(10, numOr(parsed.yellowMaxPct, DEFAULT_POS_RULES.yellowMaxPct))),
+      yellowMaxPct: Math.min(100, Math.max(0, numOr(parsed.yellowMaxPct, DEFAULT_POS_RULES.yellowMaxPct))),
       redMaxPct: Math.min(100, Math.max(0, numOr(parsed.redMaxPct, DEFAULT_POS_RULES.redMaxPct))),
       singleMaxPct: Math.min(100, Math.max(5, numOr(parsed.singleMaxPct, DEFAULT_POS_RULES.singleMaxPct))),
-      riskPerTradePct: Math.min(5, Math.max(0.3, numOr(parsed.riskPerTradePct, DEFAULT_POS_RULES.riskPerTradePct))),
+      ...(typeof parsed.pilotMode === 'boolean' ? { pilotMode: parsed.pilotMode } : {}),
+      ...(Number.isInteger(parsed.maxOpenPositions) && parsed.maxOpenPositions >= 1 && parsed.maxOpenPositions <= 20
+        ? { maxOpenPositions: parsed.maxOpenPositions } : {}),
+      riskPerTradePct: Math.min(5, Math.max(0.25, numOr(parsed.riskPerTradePct, DEFAULT_POS_RULES.riskPerTradePct))),
       maxConsecLosses: Math.min(10, Math.max(1, parseInt(parsed.maxConsecLosses ?? DEFAULT_POS_RULES.maxConsecLosses, 10) || DEFAULT_POS_RULES.maxConsecLosses)),
       dailyLossLimitPct: Math.min(15, Math.max(0.5, numOr(parsed.dailyLossLimitPct, DEFAULT_POS_RULES.dailyLossLimitPct))),
       weeklyLossLimitPct: Math.min(25, Math.max(1.0, numOr(parsed.weeklyLossLimitPct, DEFAULT_POS_RULES.weeklyLossLimitPct))),

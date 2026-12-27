@@ -4,7 +4,12 @@ export default function SafetyStatus({ vaultStatus: vault, trustGateMeta, sentim
   const warnings = [['策略信任门控', trustGateMeta], ['天时总阀', sentimentMeta]]
     .filter(([, meta]) => meta.isStale)
     .map(([name, meta]) => name + ' ' + (meta.error || (meta.loaded ? '数据已过期' : '未就绪')));
-  if (!warnings.length && !vault.error && !vault.conflict && vault.ready) return null;
+  if (!warnings.length && !vault.error && !vault.conflict && vault.ready) {
+    if (sentimentMeta.degradationLevel !== 'LIMITED_SENTIMENT') return null;
+    return <aside role="status" style={{ padding: '8px 16px', background: 'var(--warn-bg)', color: 'var(--warn)' }}>
+      情绪数据降级 · 仅稳健可买，黄灯总仓内最多 0.5R · 正倒 T 限可卖股数的一半
+    </aside>;
+  }
   return (
     <aside role="alert" style={{ padding: '10px 16px', background: 'var(--warn-bg)', color: 'var(--text)' }}>
       <strong>暂停新增风险 · 可减仓与对账</strong> {warnings.join(' · ')}

@@ -488,7 +488,7 @@ test('resolvePositionRMultiplier 与 computeOneRSizing 联动五态分化门禁�
   assert.equal(l2RotPass.effectiveR, 1.0);
   assert.equal(l2RotPass.recommendedShares, 5000);
 
-  // 3) 结构分化期但个股未达起爆严选（非主线且 RS5d=0.3 < 1.5%） -> 折半至 0.5R (2500股)，满额输入触发 exceedsEffectiveR
+  // 3) 非普涨环境中起爆严选明确失败，禁止买入。
   const weakIgnStock = {
     ...ignStock,
     ignitionMeta: {
@@ -499,7 +499,7 @@ test('resolvePositionRMultiplier 与 computeOneRSizing 联动五态分化门禁�
       rotationStrictQualified: false,
     },
   };
-  const halfByRot = computeOneRSizing({
+  const blockedByRotation = computeOneRSizing({
     stock: weakIgnStock,
     entryPrice: 10.0,
     totalAssets: 200000,
@@ -519,11 +519,11 @@ test('resolvePositionRMultiplier 与 computeOneRSizing 联动五态分化门禁�
     },
     now: tradeMorning,
   });
-  assert.equal(halfByRot.effectiveR, 0.5);
-  assert.equal(halfByRot.limitingKey, 'r_gate');
-  assert.equal(halfByRot.recommendedShares, 2500);
-  assert.equal(halfByRot.evalForQty(2500).exceedsEffectiveR, false);
-  assert.equal(halfByRot.evalForQty(5000).exceedsEffectiveR, true);
+  assert.equal(blockedByRotation.effectiveR, 0);
+  assert.equal(blockedByRotation.limitingKey, 'r_gate');
+  assert.equal(blockedByRotation.recommendedShares, 0);
+  assert.equal(blockedByRotation.evalForQty(2500).exceedsEffectiveR, true);
+  assert.equal(blockedByRotation.evalForQty(5000).exceedsEffectiveR, true);
 
   // 4) 短线做T在分化期未满足双门禁（派发日 CAUTION 或上涨占比 <48% -> shortGateOpen=false） -> 0R (0股)
   const shortStock = {
@@ -675,7 +675,7 @@ test('Code Review Must-Fix 回归护栏：L0代理不豁免、空串现金、0R�
   assert.equal(zeroRSizing.evalForQty(100).exceedsEffectiveR, true);
   assert.equal(zeroRSizing.evalForQty(0).exceedsEffectiveR, false);
 
-  // 4) explicitRMultiplier > 1.0 (如 1.5R) 必须真正放大 recommendedShares，不再被 1r 卡死
+  // 4) 显式指定 1.5R 仍受策略信任额度封顶。
   const boostSizing = computeOneRSizing({
     ...readyContext,
     stock: { code: '600003', price: 10, stop: 9.5 },
@@ -686,8 +686,8 @@ test('Code Review Must-Fix 回归护栏：L0代理不豁免、空串现金、0R�
     posRules: { riskPerTradePct: 1.5, singleMaxPct: 60 },
     rMultiplier: 1.5,
   });
-  assert.equal(boostSizing.effectiveR, 1.5);
-  assert.ok(boostSizing.recommendedShares > boostSizing.oneRShares);
+  assert.equal(boostSizing.effectiveR, 1);
+  assert.equal(boostSizing.recommendedShares, boostSizing.oneRShares);
 
   // 5) 起爆转长线底仓 (category='long' 且残留 ignitionMeta.stopPrice) 保持 steady/long 分类
   const convertedLongPlan = resolveStockTradePlan({

@@ -221,6 +221,7 @@ class LimitUpSingleflightAndFallbackTests(unittest.TestCase):
                         r3 = await lu.get_limitup_pool(http_client=client)
                         self.assertTrue(r3.get("fromStaleBackup"))
                         self.assertEqual(r3["totalCount"], 1)
+                        self.assertEqual(r3["dataProvenance"]["degradationLevel"], "BLOCKED")
 
                     # 东财全线被墙时，自动从腾讯全市场快照 + 14日K合成涨停连板天梯与涨跌家数
                     lu._LIMITUP_CACHE.clear()
@@ -232,6 +233,7 @@ class LimitUpSingleflightAndFallbackTests(unittest.TestCase):
                         r4 = await lu.get_limitup_pool(http_client=client)
                         self.assertEqual(r4.get("dataSource"), "tencent_realtime_fallback")
                         self.assertEqual(r4["totalCount"], 1)
+                        self.assertEqual(r4["dataProvenance"]["degradationLevel"], "BLOCKED")
                         self.assertEqual(r4["items"][0]["code"], "600977")
                         self.assertEqual(r4["items"][0]["lbc"], 2)
                         self.assertEqual(r4["items"][0]["statTag"], "2天2板 · 2连板")
@@ -283,6 +285,8 @@ class LimitUpSingleflightAndFallbackTests(unittest.TestCase):
                                 "isDt": False,
                                 "isOneWord": False,
                             }],
+                            "expectedSymbols": 5000, "fetchedSymbols": 4800, "coveragePct": 96.,
+                            "failedBatches": 0, "totalBatches": 63, "dominantQuoteDate": "20261120",
                             "upCount": 2800,
                             "downCount": 1900,
                             "flatCount": 100,
@@ -295,6 +299,8 @@ class LimitUpSingleflightAndFallbackTests(unittest.TestCase):
                         patch.object(lu, "fetch_em_klines", side_effect=_fake_klines_5d4b),
                     ):
                         r5 = await lu.get_limitup_pool(http_client=client)
+                        self.assertEqual(r5["dataProvenance"]["degradationLevel"], "LIMITED_SENTIMENT")
+                        self.assertTrue(r5["dataProvenance"]["breadthVerified"])
                         self.assertEqual(r5["items"][0]["lbc"], 3)
                         self.assertEqual(r5["items"][0]["statTag"], "5天4板 · 3连板")
             finally:

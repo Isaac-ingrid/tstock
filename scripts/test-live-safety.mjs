@@ -1,9 +1,13 @@
+import { applyLogUpdate } from '../src/services/buyRiskReview.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getTodayTStatus, todayStr } from '../src/services/utils.js';
 import { inventoryStatus, tailInventory, saleProtection, resetTP1 } from '../src/services/inventory.js';
 import { evaluateHoldingLifecycle } from '../src/services/tradingLifecycle.js';
-import { checkPreTrade, FEED_TTL } from '../src/services/preTradeGuard.js';
+import { computeOneRSizing } from '../src/services/positionSizing.js';
+import { oneRBudget } from '../src/services/positionSizing.js';
+import { stockRiskSector } from '../src/services/risk.js';
+import { code6 as riskCode, orderAccount, dailyRiskContext, checkPreTrade, FEED_TTL } from '../src/services/preTradeGuard.js';
 import { getAllowedPosCap } from '../src/services/risk.js';
 import { resolvePositionRMultiplier } from '../src/services/positionPolicy.js';
 import { isLocalEmpty, hydrationAction, queueSnapshot, acknowledge, mergeVault, uniqueEvents, newEventId } from '../src/services/vaultSync.js';
@@ -161,7 +165,7 @@ function executionHarness() {
   const noop = () => {};
   const fresh = { loaded: true, lastUpdatedAt: Date.now() };
   const state = { ...refs, uniqueEvents, saleProtection, resolveStockTradePlan, resetTP1, tailInventory, newEventId,
-    checkPreTrade, calculateAShareFees, isValidAShareLot, cash: 20000, totalAssets: 100000, marketValue: 3000,
+    riskCode, applyLogUpdate, oneRBudget, stockRiskSector, orderAccount, dailyRiskContext, computeOneRSizing, checkPreTrade, calculateAShareFees, isValidAShareLot, cash: 20000, totalAssets: 100000, marketValue: 3000,
     isStale: false, vaultStatus: { ready: true }, liveSentiment: sentiment,
     strategyTrustGates: { ...trustGates, tail: { recR: 1 } }, wbLatest: null, trustGateMeta: fresh, sentimentMeta: fresh,
     posRules: { greenMaxPct: 80 }, tiltState: {}, appAllowedCapPct: 80, todayStr: () => day, nowTimeHHMM: () => '14:45',
@@ -172,7 +176,7 @@ function executionHarness() {
     tradeLogs: [], pool: [initial], tailActives: [] };
   const handlers = vm.runInNewContext(app.slice(start, end) +
     app.slice(app.indexOf('  const handleApplyBrokerTrades ='), app.indexOf('  const handleExport =', end)) +
-    '\n({ handleApplyBrokerTrades, handleConfirmQuickT, handleExecTailBuy, handleExecTailExit })', state);
+    '\n({ handleUpdateLog, handleBuyStock, handleApplyBrokerTrades, handleConfirmQuickT, handleExecTailBuy, handleExecTailExit })', state);
   return { ...refs, ...handlers, errors, initial, state, advance: () => { day = '2026-12-23'; } };
 }
 
@@ -181,6 +185,8 @@ test('App 真实尾盘执行回调：禁止当日回款，跨日分批及重复�
   h.handleExecTailBuy({ code: '600789', name: '测试', stop: 9, tp1: 11 }, 10, 200);
   assert.deepEqual(h.errors, []);
   const [act] = h.tailActivesRef.current;
+  assert.ok(h.tradeLogsRef.current[0].usedRiskR > 0);
+  assert.equal(h.tradeLogsRef.current[0].riskStrategy, "tail");
   assert.equal(act.buyDate, date);
   assert.equal(act.entryDate, date);
   assert.equal(act.eventId, h.tradeLogsRef.current[0].eventId);
@@ -238,7 +244,8 @@ test('无天时上下文及缺日期缺行情均拒绝，明确当日信号免�
 
 test('快捷正T按买价核算仓位，容忍浮点误差，双腿价格均须有效，审计读取最新流水', () => {
   const h = executionHarness();
-  h.state.marketValue = 79000 + 1e-8;
+  h.tailActivesRef.current = [{ code: '000001', price: 10 + 1e-12, shares: 7600 }];
+  h.cashRef.current = 21000;
   const input = { stock: h.initial, dir: '正T', qty: 100, buy: 10, sell: 11 };
   h.handleConfirmQuickT({ ...input, buy: 10.01, sell: 9 });
   assert.match(h.errors.pop(), /总仓上限/);
@@ -297,4 +304,114 @@ test('合并持仓时补齐六位证券代码，避免生成重复仓位', () =>
   const merged = mergeVault(base, base, { pool: [{ code: '000001', shares: 200 }] });
   assert.deepEqual(merged.pool, [{ code: '000001', shares: 200 }]);
   assert.throws(() => mergeVault({}, base, { pool: [{ code: '000001', shares: 200 }] }), /双方均有修改/);
+});
+
+import { createReactComponentHarness } from './react-harness.mjs';
+import * as review from '../src/services/buyRiskReview.js';
+import * as guard from '../src/services/preTradeGuard.js';
+import * as sizing from '../src/services/positionSizing.js';
+import * as utils from '../src/services/utils.js';
+import * as ledger from '../src/services/ledger.js';
+import * as risk from '../src/services/risk.js';
+import * as system from '../src/services/tradingSystem.js';
+
+test('真实买入回调使用实时资产、单票市值、半R股数与同票当日累计占用', () => {
+  const h = executionHarness();
+  Object.assign(h.initial, { planStrategy: 'steady', hybk: '银行', price: 10, stopPrice: 9 });
+  h.state.strategyTrustGates.steady = { recR: 1 };
+  h.state.sentimentMeta = { ...h.state.sentimentMeta, degradationLevel: 'LIMITED_SENTIMENT' };
+  const buy = (qty, stopPriceOverride = 9) => h.handleBuyStock({ stock: h.initial, qty, buy: 10, stopPriceOverride });
+  assert.equal(buy(200), false);
+  assert.match(h.errors.pop(), /定仓/);
+  h.tailActivesRef.current = [{ code: 'sh600123', shares: 500, price: 10, stop: 9 }];
+  assert.equal(buy(100), false);
+  assert.match(h.errors.pop(), /单票/);
+  h.tailActivesRef.current = [];
+  assert.equal(buy(100, 8.99), false);
+  assert.match(h.errors.pop(), /止损/);
+  h.tailActivesRef.current = [{ code: '000001', shares: 5000, status: 'closed', hybk: '银行', price: 10 }];
+  assert.equal(buy(100), true, h.errors.join());
+  assert.equal(h.tradeLogsRef.current[0].oneRAmount, 345);
+  assert.equal(h.tradeLogsRef.current[0].riskSector, '银行');
+  assert.equal(buy(100), false);
+  assert.match(h.errors.pop(), /同票/);
+  assert.equal(h.poolRef.current[0].shares, 400);
+});
+
+function elements(node) {
+  if (Array.isArray(node)) return node.flatMap(elements);
+  return node?.props ? [node, ...elements(node.props.children)] : [];
+}
+
+test('台账逐笔核对仅改风险字段，止损与人工占用均可保存，超额继续限买', () => {
+  const input = { price: 10, qty: 100, totalAssets: 50000, posRules: { riskPerTradePct: .5 } };
+  assert.equal(sizing.computeBackfilledBuyRisk(input).ok, false);
+  const calc = sizing.computeBackfilledBuyRisk({ ...input, stopPrice: 9 });
+  assert.equal(calc.usedRiskR, .4);
+  for (const manualR of [null, .4, 2.1]) {
+    const h = executionHarness();
+    const row = { ...log('买入建仓'), eventId: 'order', stock: '证券 (600123)', buy: 10, sell: 0, net: 0, note: '保留' };
+    h.tradeLogsRef.current = [row];
+    const pending = () => dailyRiskContext(h.tradeLogsRef.current, date, 'steady', '', .1);
+    assert.ok(pending().missingRiskLog);
+    const Marker = () => null;
+    const view = createReactComponentHarness('src/components/LedgerSection.jsx', {
+      '../services/buyRiskReview.js': review, '../services/preTradeGuard.js': guard,
+      '../services/utils.js': { ...utils, todayStr: () => date }, '../services/ledger.js': ledger,
+      '../services/risk.js': risk, '../services/tradingSystem.js': system,
+      '../services/api.js': { fetchCoachConfig: async () => ({}) },
+      './BuyRiskFields.jsx': { __esModule: true, default: Marker },
+    });
+    const fields = createReactComponentHarness('src/components/BuyRiskFields.jsx', { '../services/buyRiskReview.js': review });
+    const render = () => elements(view.render({ ...input, logs: h.tradeLogsRef.current, onUpdateLog: h.handleUpdateLog }));
+    const button = () => render().find(n => n.type === 'button' && n.props.children.includes('逐笔核对'));
+    button().props.onClick();
+    const form = () => render().find(n => n.type === Marker).props;
+    const controls = elements(fields.render(form()));
+    assert.equal(controls.filter(n => n.type === 'input' && n.props.readOnly).length, 3);
+    const change = patch => form().setDraft(prev => ({ ...prev, ...patch }));
+    change({ riskSector: ' 银行 ', riskStrategy: 'steady', stopPrice: 9 });
+    if (manualR) {
+      change({ riskSource: 'manual_r', manualR: 0 });
+      assert.match(form().preview.error, /正数/);
+      change({ manualR });
+      assert.match(form().preview.error, /依据/);
+      change({ riskReason: '原止损缺失，按成交记录核定' });
+    }
+    assert.equal(form().preview.remaining, 2 - (manualR || .4));
+    render().find(n => n.type === 'form').props.onSubmit({ preventDefault() {} });
+    assert.equal(button(), undefined);
+    const [saved] = h.tradeLogsRef.current;
+    assert.equal(saved.usedRiskR, manualR || .4);
+    assert.equal(saved.riskSource, manualR ? 'manual_r' : 'confirmed_stop');
+    assert.ok(saved.riskConfirmedAt);
+    assert.equal(saved.oneRAmount, 250);
+    assert.equal(saved.riskSector, '银行');
+    for (const k of Object.keys(row)) assert.equal(saved[k], row[k]);
+    assert.equal(h.cashRef.current, 20000);
+    assert.equal(h.poolRef.current[0], h.initial);
+    assert.equal(pending().missingRiskLog, false);
+    assert.equal(checkPreTrade({ ...order, dailyRisk: pending() }).ok, manualR !== 2.1);
+    view.unmount();
+    fields.unmount();
+  }
+});
+
+test('显式倍率服从父级当日上限及嵌套子类型更低的限额', () => {
+  const ignition = { recR: 1, todayRecR: .5, subTypeGates: { SHAKEOUT_READY: { recR: 1, todayRecR: .25 } } };
+  const policy = patch => resolvePositionRMultiplier({ ...context, stock: { ...stock, ...patch }, trustGates: { ignition } });
+  assert.equal(policy({ rotationStrictQualified: false }).effectiveR, .5);
+  for (const patch of [{ subType: 'SHAKEOUT_READY' }, { stage: 'old', ignitionMeta: { subType: 'SHAKEOUT_READY' } }])
+    assert.equal(policy(patch).effectiveR, .25);
+});
+
+test('没有显式止损的老持仓也保留原有计划止损', () => {
+  const h = executionHarness();
+  Object.assign(h.initial, { planStrategy: 'steady', price: 10 });
+  h.state.strategyTrustGates.steady = { recR: 1 };
+  const buy = { stock: h.initial, buy: 10, qty: 100 };
+  assert.equal(h.handleBuyStock({ ...buy, stopPriceOverride: 9 }), false);
+  assert.match(h.errors.pop(), /止损/);
+  assert.equal(h.handleBuyStock(buy), true);
+  assert.equal(h.poolRef.current[0].stopPrice, 9.3);
 });

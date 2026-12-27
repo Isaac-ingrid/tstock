@@ -1628,6 +1628,8 @@ async def scan_breakout_ignition(
         tail_item.setdefault("isMainTheme", False)
         tail_item.setdefault("mainThemeName", "")
 
+    for item in qualified:
+        item["marketState"] = regime_core.get("marketState")
     raw_qual_count = len(qualified)
     qualified, extended_candidates, filtered_out_cnt, extended_diverted_cnt = apply_regime_hysteresis_filter(
         qualified,

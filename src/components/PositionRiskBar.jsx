@@ -519,9 +519,9 @@ export default function PositionRiskBar({
                 <DirectMoneyInput
                   value={posRules.yellowMaxPct}
                   onCommit={(v) => updateField('yellowMaxPct', v)}
-                  min={10}
+                  min={0}
                   max={100}
-                  allowZero={false}
+                  allowZero
                   formatThousand={false}
                   prefix=""
                   suffix="%"
@@ -564,7 +564,7 @@ export default function PositionRiskBar({
                 <DirectMoneyInput
                   value={posRules.riskPerTradePct}
                   onCommit={(v) => updateField('riskPerTradePct', v)}
-                  min={0.5}
+                  min={0.25}
                   max={5}
                   allowZero={false}
                   formatThousand={false}

@@ -1,3 +1,6 @@
+import BuyRiskFields from './BuyRiskFields.jsx';
+import { riskDraft, needsRiskReview, reviewBuyRisk } from '../services/buyRiskReview.js';
+import { isPureBuy, code6 as riskCode } from '../services/preTradeGuard.js';
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { f2, money, todayStr, toastOk, toastErr, copyPlain } from '../services/utils.js';
 import { fetchCoachConfig, testCoachConnection, fetchCoachReview, MKT } from '../services/api.js';
@@ -314,9 +317,8 @@ function DualEngineScorecardPanel({ logs = [], pool = [], totalAssets = 100000, 
 }
 
 function extractLogCode6(lg) {
-  if (lg?.code && /^\d{6}$/.test(String(lg.code).trim())) {
-    return String(lg.code).trim();
-  }
+  const code = riskCode(lg?.code);
+  if (/^[0-9]{6}$/.test(code) && code !== '000000') return code;
   const m = String(lg?.stock || '').match(/(\d{6})/);
   return m ? m[1] : '';
 }
@@ -356,6 +358,13 @@ export default function LedgerSection({
   const [showCoachModal, setShowCoachModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [editingLog, setEditingLog] = useState(null);
+  const [editRisk, setEditRisk] = useState(null);
+  const [addRisk, setAddRisk] = useState(() => riskDraft({}, null, true));
+  const reviewContext = { totalAssets, posRules, pool, tailActives, logs };
+  const day = todayStr();
+  const pendingBuys = logs.filter(row => row.date === day && needsRiskReview(row));
+  const riskStock = row => [...pool, ...tailActives].find(s => riskCode(s.code) === extractLogCode6(row));
+  const editPreview = editRisk && editingLog ? reviewBuyRisk({ ...editingLog, code: extractLogCode6(editingLog) }, editRisk, reviewContext) : null;
   const [selectedChartStock, setSelectedChartStock] = useState('ALL');
   const [hoverIdx, setHoverIdx] = useState(null);
   const svgRef = useRef(null);
@@ -543,9 +552,16 @@ export default function LedgerSection({
   }, [form.stock, form.dir, form.qty, wbLatest, pool]);
 
   const isOpenBuyOnlyDir = (d) => d === '底仓建仓' || d === '尾盘买入' || d === '买入建仓' || d === '买入加仓';
-  const handleFormChange = (k, v) =>
+  const handleFormChange = (k, v) => {
+    if (k === 'dir' && isOpenBuyOnlyDir(v)) {
+      setAddRisk(riskDraft({ ...form, dir: v }, riskStock(form), true));
+    }
     setForm(prev => {
       const next = { ...prev, [k]: v };
+      if (k === 'stock') {
+        const embedded = extractLogCode6({ stock: v });
+        if (embedded || prev.code === extractLogCode6(prev.stock ? { stock: prev.stock } : {})) next.code = embedded;
+      }
       if (k === 'track') {
         next.dir = v === 'long_t' ? '正T' : '尾盘平仓';
       }
@@ -554,6 +570,7 @@ export default function LedgerSection({
       }
       return next;
     });
+  };
 
   const toggleMistakeTag = (tagId) => {
     setForm(prev => {
@@ -567,8 +584,10 @@ export default function LedgerSection({
     });
   };
 
-  const openEditLogModal = (lg) => {
+  const openEditLogModal = (lg, review = needsRiskReview(lg)) => {
     if (!onUpdateLog) return;
+    setEditRisk(review ? riskDraft(lg, riskStock(lg)) : null);
+    if (review) { setEditingLog(lg); return; }
     setEditingLog({
       ...lg,
       mistakeTags: Array.isArray(lg.mistakeTags) ? [...lg.mistakeTags] : [],
@@ -583,16 +602,23 @@ export default function LedgerSection({
     });
   };
 
+  const addRow = { ...form, code: form.code ?? extractLogCode6(form) };
+  const addPreview = isOpenBuyOnlyDir(form.dir) ? reviewBuyRisk(addRow, addRisk, reviewContext) : null;
   const handleSubmit = (e) => {
     e.preventDefault();
     const b = parseFloat(form.buy) || 0;
     const openOnlyBuy = isOpenBuyOnlyDir(form.dir);
     const s = openOnlyBuy ? 0 : (parseFloat(form.sell) || 0);
-    const q = parseInt(form.qty, 10) || 0;
-    if (b <= 0 || q <= 0 || (!openOnlyBuy && s <= 0)) {
+    const q = Number(form.qty);
+    if (!Number.isFinite(b) || b <= 0 || !Number.isSafeInteger(q) || q <= 0 || (!openOnlyBuy && (!Number.isFinite(s) || s <= 0))) {
       toastErr(openOnlyBuy ? '请输入正确的建仓买入价与股数' : '请输入正确的买卖价格与股数');
       return;
     }
+    if (openOnlyBuy && (!/^[0-9]{6}$/.test(addRow.code) || addRow.code === '000000')) {
+      toastErr('请填写有效的 6 位股票代码');
+      return;
+    }
+    if (addPreview?.error) { toastErr(addPreview.error); return; }
     const buyFee = Math.max(5, b * q * 0.00025) + b * q * 0.00001;
     const sellFee = openOnlyBuy ? 0 : (Math.max(5, s * q * 0.00025) + s * q * 0.00051);
     const fee = Math.round((buyFee + sellFee) * 100) / 100;
@@ -603,6 +629,7 @@ export default function LedgerSection({
 
     const audit = auditTradeExecution({
       stockText: form.stock,
+      code: addRow.code,
       dir: form.dir,
       track: form.track,
       buy: b,
@@ -623,6 +650,9 @@ export default function LedgerSection({
 
     onAddLog({
       id: Date.now(),
+      code: addRow.code,
+      ...addPreview?.fields,
+      ...(addPreview?.fields?.usedRiskR ? { riskConfirmedAt: new Date().toISOString() } : {}),
       date: form.date,
       track: audit.track,
       stock: form.stock,
@@ -650,6 +680,7 @@ export default function LedgerSection({
     });
 
     setShowAddModal(false);
+    setAddRisk(riskDraft({}, null, true));
     setForm(prev => ({
       ...prev,
       buy: '',
@@ -664,6 +695,14 @@ export default function LedgerSection({
   const handleSaveEditLog = (e) => {
     e.preventDefault();
     if (!editingLog || !onUpdateLog) return;
+    if (editRisk) {
+      if (!editPreview?.fields?.usedRiskR) { toastErr(editPreview?.error || '请完成风险核对'); return; }
+      const updated = { ...editingLog, ...editPreview.fields, riskConfirmedAt: new Date().toISOString() };
+      if (onUpdateLog(updated, true) === false) return;
+      setEditingLog(null);
+      setEditRisk(null);
+      return;
+    }
     const audit = auditTradeExecution({
       stockText: editingLog.stock,
       code: editingLog.code,
@@ -999,6 +1038,15 @@ export default function LedgerSection({
 
   return (
     <div className="ledger-wrap" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+      {pendingBuys.length > 0 && (
+        <aside role="alert" style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center',
+          justifyContent: 'space-between', padding: '6px 12px', borderRadius: 8, color: 'var(--warn)',
+          background: 'var(--warn-bg)', border: '1px solid var(--warn-b)' }}>
+          <strong>今日有 {pendingBuys.length} 笔买入尚未核对风险，新增风险已暂停</strong>
+          <button type="button" className="mini" style={{ minHeight: 44 }}
+            onClick={() => openEditLogModal(pendingBuys[0], true)}>逐笔核对</button>
+        </aside>
+      )}
       {/* 🛡️ 本地磁盘自动双写金库防丢保护提示横幅 */}
       {vaultStatus?.guarded && !vaultStatus.conflict && vaultStatus?.remoteSummary && (
         <div className="ledger-vault-guard">
@@ -1835,7 +1883,7 @@ export default function LedgerSection({
         <div className="modal-mask" onClick={() => setEditingLog(null)}>
           <div className="modal-box ledger-modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: '540px' }}>
             <div className="modal-hd">
-              <h3 style={{ margin: 0 }}>✏️ 复盘归因与心得编辑 · {editingLog.stock}</h3>
+              <h3 style={{ margin: 0 }}>{editRisk ? '买入风险核对' : '复盘归因与心得编辑'} · {editingLog.stock}</h3>
               <button className="modal-close" onClick={() => setEditingLog(null)}>×</button>
             </div>
             <form onSubmit={handleSaveEditLog} style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
@@ -1845,6 +1893,12 @@ export default function LedgerSection({
                   <span>买 ¥{f2(editingLog.buy)} / 卖 {editingLog.sell > 0 ? `¥${f2(editingLog.sell)}` : '—'} ｜ 净额 <b>{editingLog.net >= 0 ? '+' : ''}¥{money(editingLog.net)}</b></span>
                 </div>
 
+                {editRisk ? (
+                  <BuyRiskFields row={{ ...editingLog, code: extractLogCode6(editingLog) }} draft={editRisk}
+                    setDraft={setEditRisk} preview={editPreview} />
+                ) : <>
+                {isPureBuy(editingLog) && <button type="button" className="mini" style={{ minHeight: 44 }}
+                  onClick={() => openEditLogModal(editingLog, true)}>风险预算核对</button>}
                 <div className="ledger-form-grid-2">
                   <div className="fld">
                     <label style={{ fontWeight: 600 }}>交易轨制归属</label>
@@ -1879,6 +1933,7 @@ export default function LedgerSection({
                         type="number"
                         step="0.01"
                         placeholder="如 18.50"
+                        readOnly={isPureBuy(editingLog)}
                         value={editingLog.stopPrice ?? ''}
                         onChange={e => setEditingLog(prev => ({ ...prev, stopPrice: e.target.value }))}
                       />
@@ -1976,10 +2031,11 @@ export default function LedgerSection({
                     className="ledger-textarea"
                   />
                 </div>
+                </>}
               </div>
               <div className="modal-ft ledger-modal-ft">
                 <button type="button" className="btn-cancel" onClick={() => setEditingLog(null)}>取消</button>
-                <button type="submit" className="primary">保存复盘归因</button>
+                <button type="submit" className="primary">{editRisk ? '确认风险占用' : '保存复盘归因'}</button>
               </div>
             </form>
           </div>
@@ -2232,7 +2288,7 @@ export default function LedgerSection({
                       style={{
                         padding: '8px 10px',
                         borderRadius: '6px',
-                        border: form.track === 'long_t' ? '2px solid #0369a1' : '1px solid var(--line)',
+                        border: form.track === 'long_t' ? '2px solid var(--info)' : '1px solid var(--line)',
                         background: form.track === 'long_t' ? 'var(--info-bg)' : 'var(--surface)',
                         color: form.track === 'long_t' ? 'var(--accent-d)' : 'var(--text)',
                         fontWeight: form.track === 'long_t' ? 700 : 500,
@@ -2247,7 +2303,7 @@ export default function LedgerSection({
                       style={{
                         padding: '8px 10px',
                         borderRadius: '6px',
-                        border: form.track === 'short_swing' ? '2px solid #7c3aed' : '1px solid var(--line)',
+                        border: form.track === 'short_swing' ? '2px solid var(--accent)' : '1px solid var(--line)',
                         background: form.track === 'short_swing' ? 'var(--accent-bg)' : 'var(--surface)',
                         color: form.track === 'short_swing' ? 'var(--accent-d)' : 'var(--text)',
                         fontWeight: form.track === 'short_swing' ? 700 : 500,
@@ -2290,6 +2346,8 @@ export default function LedgerSection({
                   </div>
                 )}
 
+                {addPreview && <BuyRiskFields row={addRow} draft={addRisk} setDraft={setAddRisk}
+                  onCodeChange={e => handleFormChange('code', e.target.value)} preview={addPreview} />}
                 {matchedSysBenchmark && (
                   <div style={{ gridColumn: '1 / -1', padding: '7px 10px', borderRadius: '6px', background: 'var(--down-bg)', border: '1px solid var(--down-b)', color: 'var(--down-d)', fontSize: '11.5px', lineHeight: 1.45 }}>
                     🎯 <b>已匹配【{matchedSysBenchmark.source}】量化点位</b>：

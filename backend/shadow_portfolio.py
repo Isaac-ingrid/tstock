@@ -17,6 +17,8 @@ L2 影子标准账户仿真、五态环境分层归因与四级可信度准入�
 
 import math
 import statistics
+from . import execution_costs as costs
+from .contract_versioning import IGNITION_TYPES, eligible, ignition_subtype
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .market_breadth import FIVE_STATE_META, FIVE_STATE_ORDER
@@ -243,13 +245,17 @@ def _agg_contract_metrics(items: Sequence[Dict[str, Any]], big_loss_thresh: floa
     }
 
 
-def _extract_closed_evals(records: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _extract_closed_evals(records: Sequence[Dict[str, Any]], *, include_open=False) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for r in records or []:
         ce = r.get("contractEval")
         if not isinstance(ce, dict):
             continue
-        if ce.get("fillStatus") == "FILLED" and ce.get("closed") and ce.get("netReturnPct") is not None:
+        if r.get("track") != "historical" and (r.get("strategyVersion") or r.get("action")) and not eligible(r):
+            continue
+        if r.get("legacyMissingMeta") or (r.get("executablePlan") is False and r.get("track") != "historical"):
+            continue
+        if ce.get("fillStatus") == "FILLED" and (include_open or (ce.get("closed") and ce.get("netReturnPct") is not None)):
             is_proxy = bool(
                 r.get("isDailyProxy")
                 or "日线" in str(r.get("fidelityNote") or "")
@@ -257,6 +263,7 @@ def _extract_closed_evals(records: Sequence[Dict[str, Any]]) -> List[Dict[str, A
             )
             out.append({
                 "id": r.get("id"),
+                "ignitionSubtype": ignition_subtype(r),
                 "code": str(r.get("code") or "").zfill(6),
                 "name": r.get("name") or "",
                 "strategy": r.get("strategy") or "short",
@@ -267,6 +274,8 @@ def _extract_closed_evals(records: Sequence[Dict[str, Any]]) -> List[Dict[str, A
                 "isDailyProxy": is_proxy,
                 "signalDate": str(r.get("signalDate") or "")[:10],
                 **ce,
+                "decisionState": ce.get("decisionState") or r.get("decisionState") or ce.get("signalMarketState") or ce.get("entryState"),
+                "eodState": ce.get("eodState") or ce.get("entryState"),
             })
     return out
 
@@ -286,7 +295,7 @@ def build_five_state_breakdown(
     for st_key in FIVE_STATE_ORDER:
         meta = FIVE_STATE_META[st_key]
         def _norm_state(x: Dict[str, Any]) -> str:
-            es = x.get("entryState")
+            es = x.get("decisionState")
             if es in FIVE_STATE_ORDER:
                 return es
             ss = x.get("signalMarketState")
@@ -346,7 +355,7 @@ def build_regime_transition_matrix(records: Sequence[Dict[str, Any]]) -> Dict[st
     closed_exec = [x for x in _extract_closed_evals(records) if not x.get("gateBlocked")]
     cells: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     for item in closed_exec:
-        es = str(item.get("entryState") or "STRUCTURAL_ROTATION")
+        es = str(item.get("decisionState") or "STRUCTURAL_ROTATION")
         ws = str(item.get("worstHoldState") or es)
         if es not in FIVE_STATE_META:
             es = "STRUCTURAL_ROTATION"
@@ -402,6 +411,16 @@ def simulate_shadow_portfolio(
     rolling_l0_min_avg_r: float = DEFAULT_CAUSAL_EWMA_FREEZE_R,
     rolling_l0_min_net_pct: float = DEFAULT_CAUSAL_EWMA_FREEZE_NET,
     return_full_curve: bool = False,
+    warmup_mode: str = "strict_l0",
+    real_lots: bool = True,
+    production_gates: bool = True,
+    use_atr: bool = True,
+    audit: bool = False,
+    daily_strategy_max_r: float = 1.5,
+    daily_total_max_r: float = 2.0,
+    subtype_gates: bool = True,
+    legacy_live_records=None,
+    candidate_subtype=None,
 ) -> Dict[str, Any]:
     """
     L2 影子标准账户逐日仿真：
@@ -410,11 +429,15 @@ def simulate_shadow_portfolio(
     days_list = (breadth_ledger or {}).get("days") or []
     by_date = (breadth_ledger or {}).get("byDate") or {d["date"]: d for d in days_list if d.get("date")}
 
+    if any(math.isnan(v) or v < 0 for v in (daily_strategy_max_r, daily_total_max_r)):
+        raise ValueError("invalid daily risk budget")
     allowed_strats = set(include_strategies)
-    closed_all = [x for x in _extract_closed_evals(records) if x["strategy"] in allowed_strats]
+    if warmup_mode not in ("strict_l0", "legacy_paper_1r"):
+        raise ValueError("invalid warmup_mode")
+    filled = [x for x in _extract_closed_evals(records, include_open=True) if x["strategy"] in allowed_strats]
 
-    if not days_list and closed_all:
-        all_ds = sorted({x["entryDate"] for x in closed_all if x.get("entryDate")} | {x["exitDate"] for x in closed_all if x.get("exitDate")})
+    if not days_list and filled:
+        all_ds = sorted({x["entryDate"] for x in filled if x.get("entryDate")} | {x["exitDate"] for x in filled if x.get("exitDate")})
         days_list = [
             {
                 "date": ds,
@@ -452,16 +475,22 @@ def simulate_shadow_portfolio(
     entries_by_date: Dict[str, List[Dict[str, Any]]] = {}
     gate_blocked_list: List[Dict[str, Any]] = []
     paper_exits_by_date: Dict[str, List[Dict[str, Any]]] = {}
-    for tr in closed_all:
+    for tr in filled:
         ed = tr.get("entryDate")
         if not ed or ed < cal_first or ed > cal_last:
             continue
+        if not tr.get("closed") or not tr.get("exitDate") or tr["exitDate"] > cal_last or tr.get("netReturnPct") is None:
+            tr.update(exitDate=None, exitPrice=None, finalFillPrice=None, closed=False,
+                      rMultiple=None, netReturnPct=None, exitReason="OPEN")
+        if tr.get("tp1Date") and tr["tp1Date"] > cal_last:
+            tr.update(tp1Date=None, tp1NetPct=None, tp1FillPrice=None)
         if tr.get("gateBlocked"):
             gate_blocked_list.append(tr)
             continue
-        entries_by_date.setdefault(ed, []).append(tr)
-        ex_d = tr.get("exitDate") or ed
-        paper_exits_by_date.setdefault(ex_d, []).append(tr)
+        if not candidate_subtype or tr.get("ignitionSubtype") == candidate_subtype:
+            entries_by_date.setdefault(ed, []).append(tr)
+        if tr["closed"]:
+            paper_exits_by_date.setdefault(tr["exitDate"], []).append(tr)
 
     for ed, bucket in entries_by_date.items():
         bucket.sort(
@@ -490,6 +519,23 @@ def simulate_shadow_portfolio(
     causal_ewma_r: Dict[str, float] = {sk: 0.0 for sk in STRATEGY_KEYS}
     causal_ewma_net: Dict[str, float] = {sk: 0.0 for sk in STRATEGY_KEYS}
     prior_seeded_cnt = 0
+    paper = {sk: [] for sk in STRATEGY_KEYS}
+    seeds = {sk: [] for sk in STRATEGY_KEYS}
+
+    def _observe(p_tr):
+        psk = p_tr["strategy"]
+        p_r = float(p_tr.get("rMultiple") or 0.0)
+        p_net = float(p_tr.get("netReturnPct") or 0.0)
+        prev_c = causal_paper_cnt.get(psk, 0)
+        if prev_c == 0:
+            causal_ewma_r[psk] = p_r
+            causal_ewma_net[psk] = p_net
+        elif ewma_alpha > 0.0:
+            causal_ewma_r[psk] = ewma_alpha * p_r + (1.0 - ewma_alpha) * causal_ewma_r[psk]
+            causal_ewma_net[psk] = ewma_alpha * p_net + (1.0 - ewma_alpha) * causal_ewma_net[psk]
+        causal_paper_cnt[psk] = prev_c + 1
+        causal_paper_sum_r[psk] = causal_paper_sum_r.get(psk, 0.0) + p_r
+        causal_paper_sum_net[psk] = causal_paper_sum_net.get(psk, 0.0) + p_net
 
     if prior_records:
         prior_closed = [
@@ -509,18 +555,8 @@ def simulate_shadow_portfolio(
         )
         for p_tr in prior_closed:
             psk = p_tr["strategy"]
-            p_r = float(p_tr.get("rMultiple") or 0.0)
-            p_net = float(p_tr.get("netReturnPct") or 0.0)
-            prev_c = causal_paper_cnt.get(psk, 0)
-            if prev_c == 0:
-                causal_ewma_r[psk] = p_r
-                causal_ewma_net[psk] = p_net
-            elif ewma_alpha > 0.0:
-                causal_ewma_r[psk] = ewma_alpha * p_r + (1.0 - ewma_alpha) * causal_ewma_r[psk]
-                causal_ewma_net[psk] = ewma_alpha * p_net + (1.0 - ewma_alpha) * causal_ewma_net[psk]
-            causal_paper_cnt[psk] = prev_c + 1
-            causal_paper_sum_r[psk] = causal_paper_sum_r.get(psk, 0.0) + p_r
-            causal_paper_sum_net[psk] = causal_paper_sum_net.get(psk, 0.0) + p_net
+            _observe(p_tr)
+            seeds[psk].append({"strategy": psk, "ignitionSubtype": p_tr["ignitionSubtype"], "contractEval": p_tr})
             prior_seeded_cnt += 1
     l0_frozen_list: List[Dict[str, Any]] = []
     l0_rolling_frozen_cnt = 0
@@ -533,6 +569,26 @@ def simulate_shadow_portfolio(
             return {"action": "ACTIVE", "mode": None, "sizeMultiplier": 1.0}
         sk = cand_item["strategy"]
         cnt = causal_paper_cnt.get(sk, 0)
+        if warmup_mode == "strict_l0" and cnt < min_l0_freeze_samples:
+            return dict(action="FREEZE", mode="warmup", sizeMultiplier=0.0)
+        if production_gates and warmup_mode == "strict_l0":
+            history = seeds[sk] or paper[sk]
+            live = paper[sk]
+            known_day = by_date.get(cand_item.get("signalDate")) if cand_item.get("signalDate", "") < ds else None
+            regime = {**(known_day or prev_day_obj or {}), "marketState": cand_item.get("decisionState")}
+            key = (sk, regime["marketState"], regime.get("date"))
+            if key not in gate_cache:
+                gate_cache[key] = compute_strategy_trust_gates(
+                    history, live, regime, ewma_span=rolling_win, min_samples=min_l0_freeze_samples,
+                    strategies=(sk,), legacy_live_records=known_legacy, split_subtypes=subtype_gates)[sk]
+            gate = gate_cache[key]
+            child = gate.get("subTypeGates", {}).get(cand_item["ignitionSubtype"])
+            mult = min(gate["recR"], gate["todayRecR"])
+            if child and min(child["recR"], child["todayRecR"]) < mult:
+                gate = child
+                mult = min(child["recR"], child["todayRecR"])
+            return dict(action="FREEZE" if not mult else "THROTTLE" if mult < 1 else "ACTIVE",
+                        mode=gate["code"], sizeMultiplier=mult)
         avg_r_so_far = (causal_paper_sum_r.get(sk, 0.0) / cnt) if cnt > 0 else 0.0
         mean_net_so_far = (causal_paper_sum_net.get(sk, 0.0) / cnt) if cnt > 0 else 0.0
         return evaluate_causal_strategy_health(
@@ -555,6 +611,7 @@ def simulate_shadow_portfolio(
     open_positions: List[Dict[str, Any]] = []
     executed_trades: List[Dict[str, Any]] = []
     skipped_cash_or_cap = 0
+    slot_conflicts = funding_conflicts = 0
     skipped_sector_dup = 0
 
     peak_equity = float(initial_capital)
@@ -571,13 +628,22 @@ def simulate_shadow_portfolio(
 
     for day_obj in days_list:
         ds = day_obj["date"]
+        gate_cache = {}
+        orders, decisions = [], []
+        used_total, used = 0., {}
+        known_legacy = [r for r in legacy_live_records or () if r.get("legacyMissingMeta")
+                        and (r.get("contractEval") or {}).get("exitDate")
+                        and r["contractEval"]["exitDate"] < ds] if ds in entries_by_date else []
 
         # 1. 先处理早盘兑现平仓的隔夜尾盘单 (释放现金供当日后续使用)
         still_open: List[Dict[str, Any]] = []
         late_exits_today: List[Dict[str, Any]] = []
         for pos in open_positions:
-            if pos["exitDate"] <= ds:
-                if pos["strategy"] == "tail" or pos["exitDate"] < ds:
+            if pos["exitDate"] and pos["exitDate"] <= ds:
+                if real_lots and pos["exitDate"] < ds:
+                    cash = costs.cents(cash + costs.settle(pos, ds, orders))
+                    executed_trades.append(pos)
+                elif not real_lots and (pos["strategy"] == "tail" or pos["exitDate"] < ds):
                     cash += pos["finalProceeds"]
                     executed_trades.append(pos)
                 else:
@@ -589,6 +655,8 @@ def simulate_shadow_portfolio(
         # 严格因果：盘前/早盘开仓估值仅使用前一日已知收盘价 lastClosePx；已触发 TP1 半仓锁盈后按剩余权重盯市
         def _pos_prev_mtm(p: Dict[str, Any], *, exposure_only: bool = False) -> float:
             px_prev = float(p.get("lastClosePx") or 0.0)
+            if real_lots:
+                return p["remainingShares"] * px_prev
             tp1_d = p.get("tp1Date")
             after_tp1 = bool(tp1_d and ds > tp1_d)
             rem_w = max(0.0, 1.0 - float(p.get("tp1Weight") or 0.5)) if after_tp1 else 1.0
@@ -606,6 +674,8 @@ def simulate_shadow_portfolio(
             if px_d and px_d > 0:
                 p["lastClosePx"] = px_d
             px_eff = float(p.get("lastClosePx") or 0.0)
+            if real_lots:
+                return p["remainingShares"] * px_eff
             tp1_d = p.get("tp1Date")
             after_tp1 = bool(tp1_d and d_str >= tp1_d)
             rem_w = max(0.0, 1.0 - float(p.get("tp1Weight") or 0.5)) if after_tp1 else 1.0
@@ -624,6 +694,7 @@ def simulate_shadow_portfolio(
         cands = entries_by_date.get(ds) or []
         for cand in cands:
             l0_gate = _evaluate_causal_l0_gate(cand)
+            decisions.append(dict(code=cand["code"], strategy=cand["strategy"], **l0_gate))
             if l0_gate["action"] == "FREEZE":
                 frz_mode = l0_gate["mode"]
                 l0_frozen_list.append(cand)
@@ -643,6 +714,7 @@ def simulate_shadow_portfolio(
             # 严格因果：当日收盘才平仓的 late_exits_today 在早盘开新仓时仍占用持仓槽位、同股/同板块与仓位上限
             active_morning = open_positions + late_exits_today
             if len(active_morning) >= max_positions:
+                slot_conflicts += 1
                 skipped_cash_or_cap += 1
                 continue
             if any(p["code"] == cand["code"] for p in active_morning):
@@ -655,9 +727,9 @@ def simulate_shadow_portfolio(
             # 因果天时门禁：T+1 入场信号仅读取信号日/前一日已知收盘天时 (prev_day_obj)，严禁窥视 ds 收盘宽度
             sig_d = str(cand.get("signalDate") or "")[:10]
             if sig_d and sig_d < ds:
-                causal_day = prev_day_obj if prev_day_obj is not None else day_obj
-            elif cand["strategy"] == "tail":
-                causal_day = day_obj
+                causal_day = by_date.get(sig_d) or prev_day_obj or {}
+            elif cand["strategy"] in ("tail", "board"):
+                causal_day = prev_day_obj or {}
             else:
                 causal_day = prev_day_obj if prev_day_obj is not None else day_obj
 
@@ -680,28 +752,54 @@ def simulate_shadow_portfolio(
             cap_rem = max(0.0, est_equity * (eff_cap_pct / 100.0) - cur_invested_val)
             single_cap = est_equity * (single_max_pct / 100.0)
             entry_px = float(cand["entryPrice"] or 0.0)
-            if entry_px <= 0 or cap_rem < entry_px * 100 or cash < entry_px * 100 * 1.002:
+            if entry_px <= 0 or cap_rem < entry_px * 100 or cash < entry_px * 100 * (1 if real_lots else 1.002):
+                funding_conflicts += 1
                 skipped_cash_or_cap += 1
                 continue
 
             base_one_r_amt = est_equity * (risk_per_trade_pct / 100.0)
-            one_r_amt = base_one_r_amt * size_mult
+            base_one_r_amt = costs.cents(base_one_r_amt) if real_lots else base_one_r_amt
+            sk = cand["strategy"]
+            remaining = max(0., min(daily_total_max_r - used_total, daily_strategy_max_r - used.get(sk, 0.)))
+            one_r_amt = base_one_r_amt * min(remaining, size_mult)
             eff_risk_pct = max(float(cand.get("riskPct") or 3.0), 2.0 if cand["strategy"] == "tail" else 3.0)
+            if use_atr:
+                eff_risk_pct = costs.risk_distance(cand, (bars_by_code or {}).get(cand["code"], []))
             risk_per_share = max(0.01, entry_px * (eff_risk_pct / 100.0))
             one_r_shares = math.floor((one_r_amt / risk_per_share) / 100.0) * 100
+            if cand.get("fillCapShares") is not None:
+                one_r_shares = min(one_r_shares, cand["fillCapShares"])
             max_afford_shares = math.floor((min(single_cap, cap_rem, cash * 0.998) / entry_px) / 100.0) * 100
             shares = int(max(0, min(one_r_shares, max_afford_shares)))
+            slip = cand.get("slippageSide", 0.0)
+            if real_lots:
+                shares = costs.affordable(min(one_r_shares, math.floor(min(single_cap, cap_rem) / entry_px / 100) * 100),
+                                          entry_px, cash, slip)
+            if remaining < size_mult and one_r_shares < math.floor(base_one_r_amt * size_mult / risk_per_share / 100) * 100:
+                decisions[-1]["budgetLimited"] = True
             if shares < 100:
+                if one_r_shares >= 100:
+                    funding_conflicts += 1
                 skipped_cash_or_cap += 1
                 continue
 
+            actual_r = shares * risk_per_share / base_one_r_amt
+            used_total += actual_r
+            used[sk] = used.get(sk, 0.) + actual_r
+            decisions[-1]["usedR"] = actual_r
             invested_amt = round(shares * entry_px, 2)
-            net_ret_ratio = float(cand["netReturnPct"]) / 100.0
+            net_ret_ratio = float(cand.get("netReturnPct") or 0) / 100.0
             net_pnl = round(invested_amt * net_ret_ratio, 2)
             final_proceeds = round(invested_amt + net_pnl, 2)
-            cash -= invested_amt
+            debit = invested_amt
+            if real_lots:
+                leg = costs.order("BUY", entry_px, shares, slip)
+                debit = -leg["cashDelta"]
+                orders.append(dict(code=cand["code"], signalId=cand["id"], strategy=sk, usedR=actual_r, **leg))
+            cash = costs.cents(cash - debit)
 
             pos_record = {
+                "signalId": cand["id"], "signalDate": cand.get("signalDate"), "usedR": actual_r,
                 "code": cand["code"],
                 "name": cand["name"],
                 "strategy": cand["strategy"],
@@ -710,8 +808,12 @@ def simulate_shadow_portfolio(
                 "exitDate": cand["exitDate"],
                 "entryPrice": entry_px,
                 "lastClosePx": entry_px,
-                "exitPrice": cand["exitPrice"],
-                "exitReason": cand["exitReason"],
+                "exitPrice": cand.get("exitPrice"),
+                "exitReason": cand.get("exitReason"),
+                "decisionState": cand.get("decisionState"), "eodState": cand.get("eodState"),
+                "remainingShares": shares, "slip": slip, "oneR": max(base_one_r_amt, 1),
+                "debit": debit, "tp1FillPrice": cand.get("tp1FillPrice") or cand.get("tp1Price") or cand.get("exitPrice") or entry_px,
+                "finalFillPrice": cand.get("finalFillPrice") or cand.get("exitPrice") or cand.get("lastClosePx") or entry_px,
                 "shares": shares,
                 "investedAmt": invested_amt,
                 "netPnl": net_pnl,
@@ -725,33 +827,25 @@ def simulate_shadow_portfolio(
                 "tp1Weight": cand.get("tp1Weight"),
                 "tp1NetPct": cand.get("tp1NetPct"),
             }
-            if cand["exitDate"] <= ds:
-                # 极端同日结算兜底
-                cash += final_proceeds
-                executed_trades.append(pos_record)
+            if cand["exitDate"] and cand["exitDate"] == ds:
+                late_exits_today.append(pos_record)
             else:
                 open_positions.append(pos_record)
 
         # 3. 收盘结算今日尾盘/收盘平仓单（资金次日可用）
+        if real_lots:
+            for pos in open_positions + late_exits_today:
+                cash = costs.cents(cash + costs.settle(pos, ds, orders))
         for pos in late_exits_today:
-            cash += pos["finalProceeds"]
+            if not real_lots:
+                cash += pos["finalProceeds"]
             executed_trades.append(pos)
 
         # 4. 收盘后将今日已结清纸面信号纳入因果历史池与平滑 EWMA（仅供次日及之后判断 L0/L3 准入，严防前视偏差）
         for p_tr in paper_exits_by_date.get(ds) or []:
             psk = p_tr["strategy"]
-            p_r = float(p_tr.get("rMultiple") or 0.0)
-            p_net = float(p_tr.get("netReturnPct") or 0.0)
-            prev_cnt = causal_paper_cnt.get(psk, 0)
-            if prev_cnt == 0:
-                causal_ewma_r[psk] = p_r
-                causal_ewma_net[psk] = p_net
-            elif ewma_alpha > 0.0:
-                causal_ewma_r[psk] = ewma_alpha * p_r + (1.0 - ewma_alpha) * causal_ewma_r[psk]
-                causal_ewma_net[psk] = ewma_alpha * p_net + (1.0 - ewma_alpha) * causal_ewma_net[psk]
-            causal_paper_cnt[psk] = prev_cnt + 1
-            causal_paper_sum_r[psk] = causal_paper_sum_r.get(psk, 0.0) + p_r
-            causal_paper_sum_net[psk] = causal_paper_sum_net.get(psk, 0.0) + p_net
+            paper[psk].append({"strategy": psk, "ignitionSubtype": p_tr["ignitionSubtype"], "contractEval": p_tr})
+            _observe(p_tr)
 
         # 5. 收盘总净值、回撤与基准同步推进
         eod_pos_val = sum(_pos_eod_mtm(p, ds) for p in open_positions)
@@ -779,6 +873,10 @@ def simulate_shadow_portfolio(
         raw_curve.append({
             "date": ds,
             "equity": eod_equity,
+            "cash": round(cash, 2),
+            **({"positions": costs.visible_positions(open_positions), "orders": orders, "decisions": decisions,
+                "paperCount": causal_paper_cnt.copy(), "ewmaR": causal_ewma_r.copy(),
+                "ewmaNet": causal_ewma_net.copy()} if audit else {}),
             "equityNorm": round(eod_equity / initial_capital, 4),
             "csi1000Norm": round(csi_norm, 4),
             "allAMedianNorm": round(med_norm, 4),
@@ -811,7 +909,7 @@ def simulate_shadow_portfolio(
     l0_frozen_saved_r = round(-sum(float(b.get("rMultiple") or 0.0) for b in l0_frozen_list), 2) if l0_frozen_list else 0.0
 
     # 抽样压缩前端图表点至最多 260 点（保留首尾与最大回撤极值点），保证静态包与 API 轻快响应
-    compact_curve = raw_curve if return_full_curve else compress_equity_curve(raw_curve, max_points=260)
+    compact_curve = raw_curve if return_full_curve or audit else compress_equity_curve(raw_curve, max_points=260)
 
     bench_csi_ret = round((csi_norm - 1.0) * 100.0, 2)
     bench_med_ret = round((med_norm - 1.0) * 100.0, 2)
@@ -834,6 +932,8 @@ def simulate_shadow_portfolio(
         "sharpeRatio": sharpe,
         "calmarRatio": calmar,
         "totalTrades": len(executed_trades),
+        "openPositions": costs.visible_positions(open_positions),
+        "warmupMode": warmup_mode, "realLots": real_lots,
         "openPositionsCount": len(open_positions),
         "winRate": round((len(wins) / len(executed_trades)) * 100.0, 1) if executed_trades else None,
         "profitFactor": pf,
@@ -859,11 +959,41 @@ def simulate_shadow_portfolio(
             for sk, v in sorted(frozen_by_strat.items())
         },
         "skippedByCapOrCash": skipped_cash_or_cap,
+        "slotConflicts": slot_conflicts, "fundingConflicts": funding_conflicts,
         "skippedBySectorGuard": skipped_sector_dup,
         "avgPosRatePct": round(sum(c["posRatePct"] for c in raw_curve) / max(1, len(raw_curve)), 1),
+        **({"closedTrades": executed_trades} if audit else {}),
         "recentTrades": executed_trades[-25:][::-1],
         "curve": compact_curve,
     }
+
+
+def _legacy_losses(records, span, minimum):
+    """Isolated negative evidence. Never feed these rows into performance or warmup."""
+    grouped = {}
+    for row in records or ():
+        ce = row.get("contractEval") or {}
+        if (not row.get("legacyMissingMeta") or row.get("executablePlan") is False
+                or ce.get("gateBlocked") or ce.get("fillStatus") != "FILLED"
+                or not ce.get("closed") or ce.get("netReturnPct") is None):
+            continue
+        sk = row.get("strategy")
+        if sk == "short" and not str(row.get("action") or "").startswith("按计划挂单"):
+            continue
+        grouped.setdefault(sk, []).append(dict(ce, signalDate=row.get("signalDate"),
+                                                code=row.get("code"), id=row.get("id")))
+    evidence = {}
+    for sk, items in grouped.items():
+        items.sort(key=lambda x: (x.get("exitDate") or "", x.get("signalDate") or "", x.get("code") or ""))
+        stats = compute_causal_ewma_stats(items, span=span)
+        health = evaluate_causal_strategy_health(
+            count=len(items), cum_avg_r=stats["cumAvgR"], cum_mean_net=stats["cumMeanNetPct"],
+            ewma_r=stats["ewmaR"], ewma_net=stats["ewmaNetPct"], is_daily_proxy=False,
+            ewma_span=span, min_samples=minimum)
+        acute = len(items) >= 10 and (stats["cumAvgR"] <= -0.50 or stats["ewmaR"] <= -0.55)
+        recent = len(items) >= 6 and _agg_contract_metrics(items[-8:])["avgR"] <= -0.25
+        evidence[sk] = (len(items), acute or recent or health["action"] == "FREEZE")
+    return evidence
 
 
 def compute_strategy_trust_gates(
@@ -872,6 +1002,10 @@ def compute_strategy_trust_gates(
     latest_regime: Optional[Dict[str, Any]] = None,
     *,
     ewma_span: int = DEFAULT_CAUSAL_EWMA_SPAN,
+    min_samples: int = DEFAULT_CAUSAL_MIN_SAMPLES,
+    strategies: Sequence[str] = STRATEGY_KEYS,
+    legacy_live_records: Optional[Sequence[Dict[str, Any]]] = None,
+    split_subtypes: bool = True,
 ) -> Dict[str, Dict[str, Any]]:
     """
     综合「近2.5~3年跨周期历史回溯」与「实盘前向样本外账本」，
@@ -879,15 +1013,16 @@ def compute_strategy_trust_gates(
     1. 历史长周期库存在时，histStats 始终以长周期为准（绝不被短期多笔实盘爆发样本反向覆盖）；
     2. 双轨从严（Fail-Closed）：历史长周期为负直接锁死 L0；历史合格但实盘前向或平滑 EWMA 触发衰减时自动降档 L3 (0.5R) 或熔断 L0 (0R)。
     """
+    legacy = _legacy_losses(legacy_live_records, ewma_span, min_samples)
     hist_closed = [x for x in _extract_closed_evals(hist_records) if not x.get("gateBlocked")]
     live_closed = [x for x in _extract_closed_evals(live_records) if not x.get("gateBlocked")]
 
-    today_state = str((latest_regime or {}).get("marketState") or "STRUCTURAL_ROTATION")
-    today_label = FIVE_STATE_META.get(today_state, FIVE_STATE_META["STRUCTURAL_ROTATION"])["shortLabel"]
+    today_state = str((latest_regime or {}).get("marketState") or "UNKNOWN")
+    today_label = FIVE_STATE_META.get(today_state, {}).get("shortLabel", "未知")
     today_valve = str((latest_regime or {}).get("riskValve") or "GREEN")
 
     out: Dict[str, Dict[str, Any]] = {}
-    for sk in STRATEGY_KEYS:
+    for sk in strategies:
         h_items = sorted(
             [x for x in hist_closed if x["strategy"] == sk],
             key=lambda r: (r.get("exitDate") or "", r.get("signalDate") or ""),
@@ -897,8 +1032,8 @@ def compute_strategy_trust_gates(
             key=lambda r: (r.get("exitDate") or "", r.get("signalDate") or ""),
         )
 
-        # 只要跨周期历史回溯库存在，主基准严格锚定长周期（防止 10 天高密度实盘幸存样本覆盖 680 日历史负期望）
-        primary = h_items if len(h_items) > 0 else l_items
+        # 无种子时两轨共用同一组前向记录，不能重复计数。
+        primary = h_items if len(h_items) >= min_samples or hist_records is live_records else h_items + l_items
         p_stats = _agg_contract_metrics(primary)
         l_stats = _agg_contract_metrics(l_items)
 
@@ -908,13 +1043,13 @@ def compute_strategy_trust_gates(
         pf = float(p_stats["profitFactor"] or 0.0)
 
         # 检查是否跨越普涨、结构分化与逆风/拐点多阶段
-        covered_states = {x.get("entryState") for x in primary if x.get("entryState")}
+        covered_states = {x.get("decisionState") for x in primary if x.get("decisionState")}
         spans_full_cycle = bool(
             "BROAD_RALLY" in covered_states
             and "STRUCTURAL_ROTATION" in covered_states
             and bool(covered_states & {"CLIMAX_TRANSITION", "BROAD_SELLOFF", "WASHOUT_BOUNCE"})
         )
-        rot_items = [x for x in primary if x.get("entryState") == "STRUCTURAL_ROTATION"]
+        rot_items = [x for x in primary if x.get("decisionState") == "STRUCTURAL_ROTATION"]
         rot_stats = _agg_contract_metrics(rot_items)
         rot_alpha = float(rot_stats.get("alphaVsMedianPct") or 0.0) if rot_stats["count"] > 0 else 0.0
 
@@ -930,7 +1065,7 @@ def compute_strategy_trust_gates(
             ewma_r=hist_ewma["ewmaR"],
             ewma_net=hist_ewma["ewmaNetPct"],
             is_daily_proxy=is_proxy_strat,
-            ewma_span=ewma_span,
+            ewma_span=ewma_span, min_samples=min_samples,
         )
         live_health = evaluate_causal_strategy_health(
             count=live_ewma["count"],
@@ -939,7 +1074,7 @@ def compute_strategy_trust_gates(
             ewma_r=live_ewma["ewmaR"],
             ewma_net=live_ewma["ewmaNetPct"],
             is_daily_proxy=False,
-            ewma_span=ewma_span,
+            ewma_span=ewma_span, min_samples=min_samples,
         )
 
         # 近期 8 笔急挫哨兵（仅实盘满 6 笔才切换，避免 5 笔时 len(recent_live)<6 绕过熔断检查）
@@ -952,13 +1087,13 @@ def compute_strategy_trust_gates(
 
         # L0~L3 四级可信度双轨从严判定（与 simulate_shadow_portfolio 共享 DEFAULT_CAUSAL_CUM_FREEZE_* 阈值）
         hist_falsified = bool(
-            len(h_items) >= DEFAULT_CAUSAL_MIN_SAMPLES
+            len(h_items) >= min_samples
             and (avg_r <= DEFAULT_CAUSAL_CUM_FREEZE_R or mean_net <= DEFAULT_CAUSAL_CUM_FREEZE_NET)
         )
         allow_proxy_trial = bool(
             sk in ("tail", "board")
             and not hist_falsified
-            and len(l_items) < DEFAULT_CAUSAL_MIN_SAMPLES
+            and len(l_items) < min_samples
             and not (len(l_items) >= 8 and float(l_stats["avgR"] or 0.0) <= -0.25)
         )
 
@@ -972,13 +1107,23 @@ def compute_strategy_trust_gates(
             )
         )
 
-        if n_cnt < DEFAULT_CAUSAL_MIN_SAMPLES:
+        old_count, old_loss = legacy.get(sk, (0, False))
+        recovered = (len(l_items) >= min_samples and live_health["action"] == "ACTIVE"
+                     and live_ewma["cumAvgR"] > 0 and live_ewma["cumMeanNetPct"] > 0
+                     and live_ewma["ewmaR"] > 0 and live_ewma["ewmaNetPct"] > 0)
+        legacy_veto = old_loss and not recovered
+        if legacy_veto:
             code = "L0_FREEZE"
-            reason = f"跨周期闭环样本仅 {n_cnt}/{DEFAULT_CAUSAL_MIN_SAMPLES} 笔，统计置信度不足，仅作影子观察"
+            allow_proxy_trial = False
+            reason = ("旧版实盘前向亏损尚未被足够新版正期望样本证伪，维持 L0 冻结防版本洗白"
+                      f"（旧版 {old_count} 笔，新版 {len(l_items)}/{min_samples} 笔，需累计及 EWMA 均转正）")
+        elif n_cnt < min_samples:
+            code = "L0_FREEZE"
+            reason = f"跨周期闭环样本仅 {n_cnt}/{min_samples} 笔，统计置信度不足，仅作影子观察"
         elif avg_r <= DEFAULT_CAUSAL_CUM_FREEZE_R or mean_net <= DEFAULT_CAUSAL_CUM_FREEZE_NET:
             code = "L0_FREEZE"
             reason = f"跨周期扣费滑点后闭环净期望为负 (E[R]={avg_r:+.2f}R, 均值{mean_net:+.2f}%)，禁止实盘上仓"
-        elif len(l_items) >= DEFAULT_CAUSAL_MIN_SAMPLES and live_health["action"] == "FREEZE":
+        elif len(l_items) >= min_samples and live_health["action"] == "FREEZE":
             code = "L0_FREEZE"
             reason = (
                 f"实盘前向样本外({len(l_items)}笔)触发统一因果熔断 "
@@ -1029,7 +1174,7 @@ def compute_strategy_trust_gates(
                 code = "L0_FREEZE"
                 reason = f"近期滚动 {len(recent_live)} 笔平均 {recent_avg_r:+.2f}R 连续受挫，触发熔断冷静期"
             elif (
-                len(l_items) < DEFAULT_CAUSAL_MIN_SAMPLES
+                len(l_items) < min_samples
                 and hist_health["action"] == "FREEZE"
                 and (len(l_items) < 6 or live_ewma["ewmaR"] <= 0.0)
             ):
@@ -1047,11 +1192,14 @@ def compute_strategy_trust_gates(
                 )
 
         # 结合今日五态环境计算该策略在「今日当前环境」下的历史专项胜率与今日建议仓位
-        today_env_items = [x for x in primary if x.get("entryState") == today_state]
+        today_env_items = [x for x in primary if x.get("decisionState") == today_state]
         today_env_stats = _agg_contract_metrics(today_env_items)
         base_rec_r = TRUST_TIER_META[code]["recR"]
 
-        if today_valve == "RED" and not (sk == "bottom" and today_state == "WASHOUT_BOUNCE"):
+        if today_state not in FIVE_STATE_ORDER or (today_state == "BROAD_SELLOFF" and sk != "steady"):
+            today_rec_r = 0.0
+            today_advice = "环境未知或普跌禁入，锁仓 0R"
+        elif today_valve == "RED" and not (sk == "bottom" and today_state == "WASHOUT_BOUNCE"):
             today_rec_r = 0.0
             today_advice = f"🛑 今日处于「{today_label}·红灯门禁」，系统锁仓 0R 观望避险"
         elif today_env_stats["count"] >= 8 and float(today_env_stats["avgR"] or 0.0) < -0.05:
@@ -1060,7 +1208,7 @@ def compute_strategy_trust_gates(
                 f"⚠️ 该策略在「{today_label}」历史 {today_env_stats['count']} 笔期望为负 "
                 f"({today_env_stats['avgR']:+.2f}R)，今日暂停该赛道"
             )
-        elif today_state == "CLIMAX_TRANSITION" and sk in ("board", "short"):
+        elif today_state == "BROAD_SELLOFF" or (today_state == "CLIMAX_TRANSITION" and sk in ("board", "short")):
             today_rec_r = min(base_rec_r, 0.5) if base_rec_r > 0 else 0.0
             today_advice = f"🟠 今日「{today_label}」追高易吃面，最高限 {today_rec_r}R 严选活口"
         else:
@@ -1079,6 +1227,8 @@ def compute_strategy_trust_gates(
             "reason": reason,
             "closedCount": n_cnt,
             "liveClosedCount": l_stats["count"],
+            "legacyClosedCount": old_count,
+            "legacyVeto": legacy_veto,
             "histFalsified": hist_falsified,
             "allowProxyTrial": allow_proxy_trial,
             "spansFullCycle": spans_full_cycle,
@@ -1101,4 +1251,28 @@ def compute_strategy_trust_gates(
             "todayAdvice": today_advice,
         }
 
+    if split_subtypes and "ignition" in out:
+        parent = out["ignition"]
+        parent["subTypeGates"] = {}
+        for subtype in IGNITION_TYPES:
+            def subset(rows):
+                return [r for r in rows or () if r.get("strategy") == "ignition"
+                        and ignition_subtype(r) == subtype]
+            child_history = subset(hist_records)
+            child_live = child_history if hist_records is live_records else subset(live_records)
+            child = compute_strategy_trust_gates(
+                child_history, child_live, latest_regime,
+                strategies=("ignition",), ewma_span=ewma_span, min_samples=min_samples,
+                legacy_live_records=subset(legacy_live_records), split_subtypes=False)["ignition"]
+            # Keep the child's own evidence separate from the parent-imposed risk ceiling.
+            child["inheritedLegacyVeto"] = parent["legacyVeto"]
+            if parent["code"] == "L0_FREEZE" or parent["recR"] == 0:
+                child.update(TRUST_TIER_META["L0_FREEZE"], todayRecR=0.,
+                             reason="继承父策略冻结：" + parent["reason"], todayAdvice=parent["todayAdvice"])
+            else:
+                if parent["recR"] < child["recR"]:
+                    child.update(TRUST_TIER_META[parent["code"]], reason="父策略限仓：" + parent["reason"])
+                if parent["todayRecR"] < child["todayRecR"]:
+                    child.update(todayRecR=parent["todayRecR"], todayAdvice=parent["todayAdvice"])
+            parent["subTypeGates"][subtype] = child
     return out

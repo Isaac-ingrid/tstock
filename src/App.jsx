@@ -1,12 +1,14 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { applyLogUpdate } from './services/buyRiskReview.js';
 import { useRiskFeeds } from './services/useRiskFeeds.js';
 import { useVaultSync } from './services/useVaultSync.js';
 import { newEventId, uniqueEvents } from './services/vaultSync.js';
 import { tailInventory, saleProtection, resetTP1 } from './services/inventory.js';
 import { resolveStockTradePlan } from './services/positionPlan.js';
-import { checkPreTrade } from './services/preTradeGuard.js';
+import { computeOneRSizing, oneRBudget } from './services/positionSizing.js';
+import { dailyRiskContext, checkPreTrade, orderAccount, entryCapPct, code6 as riskCode } from './services/preTradeGuard.js';
 import SafetyStatus from './components/SafetyStatus.jsx';
 import SideRail from './components/SideRail.jsx';
 import TopNav from './components/TopNav.jsx';
@@ -76,7 +78,7 @@ import {
 import {
   loadPosRules,
   savePosRules,
-  getAllowedPosCap,
+  stockRiskSector,
   loadTiltOverride,
   saveTiltOverride,
   computeDailyTiltState,
@@ -528,9 +530,9 @@ export default function App() {
   }, []);
   const refreshVault = useCallback(() => setTimeout(() => handleRefreshRef.current?.(true), 200), []);
   const signature = useMemo(() => JSON.stringify({
-    pool: pool.map(({ code, name, shares, cost, stopPrice, tier, memo, strategyTag, unclosedTQty,
+    pool: pool.map(({ code, name, shares, cost, stopPrice, tier, memo, strategyTag, hybk, planStrategy, unclosedTQty,
       entryDate, initialCost, tp1FilledQty, tp1FilledAt, effectiveStop }) =>
-      [code, name, shares, cost, stopPrice, tier, memo, strategyTag, unclosedTQty, entryDate, initialCost, tp1FilledQty, tp1FilledAt, effectiveStop]),
+      [code, name, shares, cost, stopPrice, tier, memo, strategyTag, hybk, planStrategy, unclosedTQty, entryDate, initialCost, tp1FilledQty, tp1FilledAt, effectiveStop]),
     tradeLogs, tails: tailActives.map(t => [t.id, t.shares, t.cost, t.buyDate]), snapshots,
     eodArchives, posRules, initialCapital, availableCash,
   }), [pool, tradeLogs, tailActives, snapshots, eodArchives, posRules, initialCapital, availableCash]);
@@ -709,7 +711,7 @@ export default function App() {
   const cash = Math.max(0, Math.round(availableCash * 100) / 100);
   const totalAssets = Math.round((cash + marketValue) * 100) / 100;
   const posRate = totalAssets > 0 ? (marketValue / totalAssets) * 100 : 0;
-  const { capPct: appAllowedCapPct } = getAllowedPosCap(liveSentiment, posRules);
+  const appAllowedCapPct = entryCapPct(liveSentiment, posRules, sentimentMeta);
 
   /* 统一账户资金直输更新通道（总资产 / 可用现金 / 初始本金） */
   const handleUpdateTotalAssets = useCallback(
@@ -1468,17 +1470,18 @@ export default function App() {
       }
 
       const cand = resolved.candidate;
-      const code6 = String(cand.code || '').padStart(6, '0');
+      const code6 = riskCode(cand.code);
+      const hybk = stockRiskSector(meta) || stockRiskSector(cand);
       const curList = poolRef.current || [];
       const nextStopPx = meta?.stopPrice > 0 ? Number((+meta.stopPrice).toFixed(2)) : 0;
       if (curList.some(s => String(s.code).padStart(6, '0') === code6)) {
-        if (nextStopPx > 0 || meta?.strategyTag) {
+        if (nextStopPx > 0 || meta?.strategyTag || hybk) {
           setPool(prev => {
             const updated = prev.map(st => {
               if (String(st.code).padStart(6, '0') !== code6) return st;
               return {
-                ...st,
-                ...(nextStopPx > 0 ? { stopPrice: nextStopPx } : {}),
+                ...st, hybk: hybk || stockRiskSector(st),
+                ...(nextStopPx > 0 ? { stopPrice: +st.shares > 0 ? Math.max(+st.stopPrice || 0, nextStopPx) : nextStopPx } : {}),
                 ...(meta?.targetPrice > 0 ? { tp1: Number((+meta.targetPrice).toFixed(2)) } : {}),
                 ...(meta?.targetPrice2 > 0 ? { tp2: Number((+meta.targetPrice2).toFixed(2)) } : {}),
                 ...(meta?.strategyTag ? { strategyTag: meta.strategyTag } : {}),
@@ -1515,7 +1518,7 @@ export default function App() {
           ? { ...meta, ...(resolvedSigDate ? { signalDate: resolvedSigDate } : {}) }
           : null;
       const newStock = {
-        name: cand.name || meta?.name || code6,
+        name: cand.name || meta?.name || code6, hybk,
         code: code6,
         tcode: cand.tcode || tcodeFromCode(code6),
         prevClose: seedPx,
@@ -1571,7 +1574,7 @@ export default function App() {
             const merged = prev.map(st => {
               if (String(st.code).padStart(6, '0') !== code6) return st;
               return {
-                ...working,
+                ...working, hybk: stockRiskSector(st) || stockRiskSector(working),
                 tp1Triggered: st.tp1Triggered,
                 tp1FilledQty: st.tp1FilledQty,
                 tp1FilledAt: st.tp1FilledAt,
@@ -1613,19 +1616,19 @@ export default function App() {
 
   const handleBatchAdd = (list, poolTag) => {
     const curList = poolRef.current || [];
-    const currentCodes = new Set(curList.map(s => String(s?.code || '').padStart(6, '0')));
-    const toAdd = (list || []).filter(r => r && !currentCodes.has(String(r.code).padStart(6, '0')));
+    const currentCodes = new Set(curList.map(s => riskCode(s?.code)));
+    const toAdd = (list || []).filter(r => r && !currentCodes.has(riskCode(r.code)));
     if (!toAdd.length) {
       toastWarn('所选标的均已在自选池中');
       return;
     }
 
     const newItems = toAdd.map(r => {
-      const code6 = String(r.code).padStart(6, '0');
+      const code6 = riskCode(r.code);
       const tcode = r.tcode || tcodeFromCode(code6);
       const px = +(r.price || 10);
       return {
-        name: r.name || code6,
+        name: r.name || code6, hybk: stockRiskSector(r),
         code: code6,
         tcode,
         prevClose: px,
@@ -1650,7 +1653,7 @@ export default function App() {
     const nextPool = [...curList, ...newItems];
     poolRef.current = nextPool;
     setPool(prev => {
-      const seen = new Set(prev.map(s => String(s?.code || '').padStart(6, '0')));
+      const seen = new Set(prev.map(s => riskCode(s?.code)));
       const filtered = newItems.filter(it => !seen.has(it.code));
       return [...prev, ...filtered];
     });
@@ -1671,8 +1674,40 @@ export default function App() {
     tradeLogsRef.current = next;
     setTradeLogs(next);
   };
+  const handleUpdateLog = (updatedLog, riskOnly = false) => {
+    const next = applyLogUpdate(tradeLogsRef.current, updatedLog, riskOnly);
+    if (!next) {
+      toastErr('流水已变更，请重新打开核对');
+      return false;
+    }
+    tradeLogsRef.current = next;
+    setTradeLogs(next);
+    toastOk(riskOnly ? '已核对本笔风险占用' : '已保存该笔成交的复盘归因与纪律评分');
+    return true;
+  };
+  const currentAccount = (stock, price) => orderAccount(cashRef.current, poolRef.current,
+    tailActivesRef.current, stock?.code, price);
+  const dailyOrderRisk = (stock, entryPrice, qty, stopPrice) => {
+    const account = currentAccount(stock, entryPrice);
+    const limited = sentimentMeta.degradationLevel === 'LIMITED_SENTIMENT';
+    const sizing = computeOneRSizing({ stock, entryPrice, stopPrice, totalAssets: account.totalAssets, posRules,
+      availableCash: account.cash, currentMktVal: account.marketValue, allowedCapPct: appAllowedCapPct,
+      sentiment: liveSentiment, trustGates: strategyTrustGates, wbLatest, isTailBuy: stock.isTailActive });
+    const usedRiskR = qty * sizing.effRiskPerShare / sizing.oneRAmount;
+    const riskStrategy = sizing.plan.strategyKey;
+    const riskSector = stockRiskSector(stock);
+    const dailyRisk = dailyRiskContext(tradeLogsRef.current, todayStr(), riskStrategy, riskSector, usedRiskR,
+      account.openHoldings, stock.code);
+    return { account, log: { usedRiskR, riskStrategy, riskSector, oneRAmount: sizing.oneRAmount, stopPrice },
+      guard: { dailyRisk, stopPrice, enforceSingleCap: true,
+        sizedShares: limited ? Math.min(sizing.recommendedShares, sizing.halfRShares) : sizing.recommendedShares } };
+  };
   const permitted = (order) => {
-    const result = checkPreTrade({ ...order, now: Date.now(), cash: cashRef.current, totalAssets, marketValue,
+    const account = currentAccount(order.stock, order.price);
+    const dailyRisk = order.dailyRisk ?? (order.kind === 'sell' ? null :
+      dailyRiskContext(tradeLogsRef.current, todayStr(), '', '', 0));
+    const result = checkPreTrade({ ...order, ...account, dailyRisk, now: Date.now(),
+      pilotMode: posRules?.pilotMode === true,
       quoteStale: isStale, conflict: vaultStatus.conflict || !vaultStatus.ready || Boolean(vaultStatus.error),
       sentiment: liveSentiment, trustGates: strategyTrustGates, wbLatest, trustGateMeta, sentimentMeta, posRules });
     if (!result.ok) toastErr(result.reason);
@@ -1692,8 +1727,8 @@ export default function App() {
   }) => {
     if (!stock) return false;
 
-    const code6 = String(stock.code || '').padStart(6, '0');
-    const liveStock = (poolRef.current || []).find((s) => String(s.code || '').padStart(6, '0') === code6) || stock;
+    const code6 = riskCode(stock.code);
+    const liveStock = (poolRef.current || []).find((s) => riskCode(s.code) === code6) || stock;
 
     if (isCalibration) {
       const sVal = parseInt(newSharesOverride, 10);
@@ -1720,7 +1755,7 @@ export default function App() {
       toastErr('持仓已变更，请重新核对');
       return false;
     }
-    const oldShares = liveStock.shares || 0;
+    const oldShares = +liveStock.shares || 0;
     const oldCost = liveStock.cost || 0;
     const buyQty = Math.max(0, parseInt(qty, 10) || 0);
     const buyPx = Math.max(0, parseFloat(buy) || 0);
@@ -1737,17 +1772,20 @@ export default function App() {
     const buyAmt = Math.round((buyQty * buyPx) * 100) / 100;
     const fee = calculateAShareFees({ side: 'buy', buyAmt }).buyFee;
     const totalOutflow = Math.round((buyAmt + fee) * 100) / 100;
-    if (totalOutflow > cash + 0.01) {
-      toastErr(`❌ 可用现金不足（硬拦截）：本次含费需 ¥${money(totalOutflow)}，当前可用现金 ¥${money(cash)}。请先在现金栏校准银证转入资金后再下单`);
+    if (totalOutflow > cashRef.current + 0.01) {
+      toastErr(`❌ 可用现金不足（硬拦截）：本次含费需 ¥${money(totalOutflow)}，当前可用现金 ¥${money(cashRef.current)}。请先在现金栏校准银证转入资金后再下单`);
       return false;
     }
 
-    if (!permitted({ kind: 'buy', stock: liveStock, price: buyPx, qty: buyQty, outflow: totalOutflow })) return false;
     let calcStop = 0;
     try { calcStop = calc(liveStock)?.slA || 0; } catch (_) {}
     const lockedStopPx = Math.round(
-      (+(stopPriceOverride || liveStock.stopPrice || liveStock.manual?.stop || liveStock.ignitionMeta?.stopPrice || calcStop || 0)) * 100
+      (+(stopPriceOverride || liveStock.stopPrice || liveStock.manual?.stop || liveStock.ignitionMeta?.stopPrice || liveStock.stop || calcStop ||
+        resolveStockTradePlan(liveStock).stopPrice || 0)) * 100
     ) / 100;
+    const daily = dailyOrderRisk(liveStock, buyPx, buyQty, lockedStopPx);
+    if (!permitted({ kind: 'buy', stock: liveStock, price: buyPx, qty: buyQty, outflow: totalOutflow, ...daily.guard })) return false;
+    const { totalAssets, marketValue } = daily.account;
     const discGuard = evaluatePreTradeDisciplineGuard({
       stock: liveStock,
       buyAmt,
@@ -1784,7 +1822,7 @@ export default function App() {
       prevLogs: tradeLogsRef.current,
       wbLatest,
       poolList: poolRef.current,
-      tailActives,
+      tailActives: tailActivesRef.current,
       currentMktVal: marketValue,
       allowedCapPct: appAllowedCapPct,
       totalAssets,
@@ -1795,7 +1833,6 @@ export default function App() {
         ? ` [🏮节前超限: 买后仓位 ${audit.postBuyPosPct}% > 上限 ${audit.holidayCapPct}%]`
         : '';
 
-    const frozenOneR = Math.round(Math.max(100, (Number(totalAssets) || 100000) * ((posRules?.riskPerTradePct || 1.5) / 100)) * 100) / 100;
     const newLog = {
       eventId: newEventId(), id: Date.now(),
       date: todayStr(),
@@ -1803,6 +1840,7 @@ export default function App() {
       code: code6,
       stock: `${liveStock.name} (${liveStock.code})`,
       track: audit.track,
+      ...daily.log,
       dir: dirName,
       buy: buyPx,
       sell: 0,
@@ -1810,7 +1848,6 @@ export default function App() {
       gross: 0,
       fee,
       net: -fee,
-      oneRAmount: frozenOneR,
       plan: audit.plan,
       basis: audit.basis,
       mistakeTags: audit.mistakeTags,
@@ -1885,8 +1922,8 @@ export default function App() {
       return;
     }
 
-    const code6 = String(stock.code || '').padStart(6, '0');
-    const liveStock = (poolRef.current || []).find((s) => String(s.code || '').padStart(6, '0') === code6) || stock;
+    const code6 = riskCode(stock.code);
+    const liveStock = (poolRef.current || []).find((s) => riskCode(s.code) === code6) || stock;
     const todayTCheck = getTodayTStatus(liveStock, tradeLogsRef.current);
 
     if (!poolRef.current.includes(liveStock)) return toastErr('持仓不存在，请重新核对');
@@ -1913,6 +1950,7 @@ export default function App() {
       ? Math.round((((liveStock.cost * liveStock.shares) - finalNet) / liveStock.shares) * 100) / 100
       : 0;
 
+    const { totalAssets } = currentAccount(liveStock, sellPx);
     const audit = auditTradeExecution({
       stock: liveStock,
       code: liveStock.code,
@@ -1926,10 +1964,10 @@ export default function App() {
       prevLogs: tradeLogsRef.current,
       wbLatest,
       poolList: poolRef.current,
+      tailActives: tailActivesRef.current,
       totalAssets,
     });
 
-    const frozenOneR = Math.round(Math.max(100, (Number(totalAssets) || 100000) * ((posRules?.riskPerTradePct || 1.5) / 100)) * 100) / 100;
     const newLog = {
       eventId: newEventId(), id: Date.now(),
       date: todayStr(),
@@ -1945,7 +1983,7 @@ export default function App() {
       gross,
       fee: finalFee,
       net: finalNet,
-      oneRAmount: frozenOneR,
+      oneRAmount: oneRBudget(totalAssets, posRules).oneRAmount,
       plan: audit.plan,
       basis: audit.basis,
       mistakeTags: audit.mistakeTags,
@@ -2008,11 +2046,14 @@ export default function App() {
     const tailBuyAmt = Math.round((px * qty) * 100) / 100;
     const buyFee = calculateAShareFees({ side: 'buy', buyAmt: tailBuyAmt }).buyFee;
     const totalOutflow = Math.round((tailBuyAmt + buyFee) * 100) / 100;
-    if (totalOutflow > cash + 0.01) {
-      toastErr(`❌ 可用现金不足（硬拦截）：尾盘建仓含费需 ¥${money(totalOutflow)}，当前可用现金仅 ¥${money(cash)}。请先校准现金或缩小仓位`);
+    if (totalOutflow > cashRef.current + 0.01) {
+      toastErr(`❌ 可用现金不足（硬拦截）：尾盘建仓含费需 ¥${money(totalOutflow)}，当前可用现金仅 ¥${money(cashRef.current)}。请先校准现金或缩小仓位`);
       return;
     }
-    if (!permitted({ kind: 'buy', stock: { ...cand, isTailActive: true }, price: px, qty, outflow: totalOutflow })) return;
+    const tailStock = { ...cand, isTailActive: true };
+    const daily = dailyOrderRisk(tailStock, px, qty, cand.stop ?? resolveStockTradePlan(tailStock).stopPrice);
+    if (!permitted({ kind: 'buy', stock: tailStock, price: px, qty, outflow: totalOutflow, ...daily.guard })) return;
+    const { totalAssets, marketValue } = daily.account;
     const tailDiscGuard = evaluatePreTradeDisciplineGuard({
       stock: { code: cand.code, name: cand.name, shares: 0, price: px, stop: cand.stop },
       buyAmt: tailBuyAmt,
@@ -2020,7 +2061,7 @@ export default function App() {
       currentMktVal: marketValue,
       allowedCapPct: appAllowedCapPct,
       posRules,
-      stopPrice: cand.stop || 0,
+      stopPrice: daily.log.stopPrice,
     });
     if (tailDiscGuard.needsConfirm) {
       if (!window.confirm(tailDiscGuard.confirmText)) {
@@ -2028,12 +2069,13 @@ export default function App() {
       }
     }
 
-    const code6 = String(cand.code || '').padStart(6, '0');
+    const code6 = riskCode(cand.code);
     const eventId = newEventId();
     const activeItem = {
       id: eventId, eventId, buyDate: todayStr(), entryDate: todayStr(),
       code: code6,
       name: cand.name,
+      hybk: daily.log.riskSector,
       tcode: cand.tcode || tcodeFromCode(code6),
       cost: px,
       price: +cand.price || px,
@@ -2043,7 +2085,7 @@ export default function App() {
       date: todayStr(),
       tp1: cand.tp1,
       tp2: cand.tp2,
-      stop: cand.stop
+      stop: daily.log.stopPrice
     };
 
     const audit = auditTradeExecution({
@@ -2065,7 +2107,7 @@ export default function App() {
       prevLogs: tradeLogsRef.current,
       wbLatest,
       poolList: poolRef.current,
-      tailActives,
+      tailActives: tailActivesRef.current,
       currentMktVal: marketValue,
       allowedCapPct: appAllowedCapPct,
       totalAssets,
@@ -2076,7 +2118,6 @@ export default function App() {
         ? ` [🏮节前超限: 买后仓位 ${audit.postBuyPosPct}% > 上限 ${audit.holidayCapPct}%]`
         : '';
 
-    const tailFrozenOneR = Math.round(Math.max(100, (Number(totalAssets) || 100000) * ((posRules?.riskPerTradePct || 1.5) / 100)) * 100) / 100;
     const newLog = {
       eventId, tailActiveId: activeItem.id, id: Date.now(),
       date: todayStr(),
@@ -2091,7 +2132,7 @@ export default function App() {
       gross: 0,
       fee: buyFee,
       net: -buyFee,
-      oneRAmount: tailFrozenOneR,
+      ...daily.log,
       plan: audit.plan,
       basis: audit.plan === '计划外' && audit.mistakeTags?.includes('pre_holiday_overcap') ? '节前尾盘博弈' : '尾盘SOP信号',
       mistakeTags: audit.mistakeTags,
@@ -2117,7 +2158,7 @@ export default function App() {
   const handleExecTailExit = (requested, sellPx, sellQty = null) => {
     const act = tailActivesRef.current.find(t => t.id === requested?.id);
     if (!act) { toastErr('尾盘持仓不存在，请核对'); return false; }
-    const code6 = String(act.code || '').padStart(6, '0');
+    const code6 = riskCode(act.code);
     const inventory = tailInventory(act, tradeLogsRef.current, todayStr());
     const px = Number(sellPx);
     const totalSh = Math.max(0, parseInt(act.shares, 10) || 0);
@@ -2138,6 +2179,7 @@ export default function App() {
     const totalFee = Math.round((buyFee + sellFee) * 100) / 100;
     const net = Math.round((pnl - totalFee) * 100) / 100;
 
+    const { totalAssets } = currentAccount(act, px);
     const audit = auditTradeExecution({
       stock: { ...act, code: code6, tier: 'short' },
       code: code6,
@@ -2151,10 +2193,10 @@ export default function App() {
       prevLogs: tradeLogsRef.current,
       wbLatest,
       poolList: poolRef.current,
+      tailActives: tailActivesRef.current,
       totalAssets,
     });
 
-    const tailExitOneR = Math.round(Math.max(100, (Number(totalAssets) || 100000) * ((posRules?.riskPerTradePct || 1.5) / 100)) * 100) / 100;
     const newLog = {
       eventId: newEventId(), tailActiveId: act.id, id: Date.now(),
       date: todayStr(),
@@ -2169,7 +2211,7 @@ export default function App() {
       gross: pnl,
       fee: totalFee,
       net,
-      oneRAmount: tailExitOneR,
+      oneRAmount: oneRBudget(totalAssets, posRules).oneRAmount,
       plan: audit.plan,
       basis: '尾盘次日交割',
       mistakeTags: audit.mistakeTags,
@@ -2229,7 +2271,7 @@ export default function App() {
             ? { ...resetTP1, entryDate: todayStr(), initialCost: hit.cost }
             : {};
         return {
-          ...s,
+          ...s, hybk: stockRiskSector(hit) || stockRiskSector(s),
           name: hit.name && hit.name !== c6 ? hit.name : s.name,
           shares: hit.shares,
           cost: hit.cost,
@@ -2252,7 +2294,7 @@ export default function App() {
       nextPool.push({
         code: c6,
         tcode: tcodeFromCode(c6),
-        name: it.name || c6,
+        name: it.name || c6, hybk: stockRiskSector(it),
         price: px,
         prevClose: px,
         open: px,
@@ -2277,7 +2319,8 @@ export default function App() {
     setPool(nextPool);
     poolRef.current = nextPool;
     if (syncCashValue !== null && Number.isFinite(Number(syncCashValue)) && Number(syncCashValue) >= 0) {
-      setAvailableCash(Math.round(Number(syncCashValue) * 100) / 100);
+      cashRef.current = Math.round(Number(syncCashValue) * 100) / 100;
+      setAvailableCash(cashRef.current);
     }
     toastOk(
       `✅ 券商持仓对齐完成：校准 ${updatedCnt} 只，新增 ${addedCnt} 只${zeroedCnt ? `，归零 ${zeroedCnt} 只` : ''}${syncCashValue !== null ? `，可用现金同步为 ¥${money(syncCashValue)}` : ''}`
@@ -2308,11 +2351,12 @@ export default function App() {
         wbLatest,
         poolList: poolRef.current || [],
         tailActives: tailActivesRef.current || [],
-        totalAssets,
+        totalAssets: currentAccount(matched, r.buy).totalAssets,
         date: r.date,
       });
       return {
         eventId: r.eventId || newEventId(), source: 'broker_import', id: baseId + idx,
+        brokerLegs: r.brokerLegs, rawTime: r.rawTime,
         date: r.date,
         time: r.time || '10:00',
         code: code6,
@@ -2386,7 +2430,7 @@ export default function App() {
       try {
         const d = JSON.parse(evt.target.result);
         if (Array.isArray(d.pool)) setPool(d.pool);
-        if (Array.isArray(d.logs)) setTradeLogs(d.logs);
+        if (Array.isArray(d.logs)) { tradeLogsRef.current = d.logs; setTradeLogs(d.logs); }
         if (Array.isArray(d.tailActives)) setTailActives(d.tailActives);
         if (Array.isArray(d.snapshots)) setSnapshots(d.snapshots);
         if (Array.isArray(d.eodArchives)) setEodArchives(d.eodArchives);
@@ -2879,15 +2923,13 @@ export default function App() {
               if (!tradeLogsRef.current.some(l => l.eventId === event.eventId)) recordFill(event);
               toastOk('✓ 交易记录已成功录入台账！');
             }}
-            onUpdateLog={(updatedLog) => {
-              setTradeLogs(prev => prev.map(x => (x.id === updatedLog.id ? { ...updatedLog, eventId: x.eventId || updatedLog.eventId } : x)));
-              toastOk('✓ 已保存该笔成交的复盘归因与纪律评分！');
-            }}
+            onUpdateLog={handleUpdateLog}
             onDeleteLog={(id) => {
               if (!window.confirm('删除流水记录不会自动回滚当前现金与持仓股数，删后请核对账户现金/底仓是否一致。确定删除该条流水吗？')) {
                 return;
               }
-              setTradeLogs(prev => prev.filter(x => x.id !== id));
+              tradeLogsRef.current = tradeLogsRef.current.filter(x => x.id !== id);
+              setTradeLogs(tradeLogsRef.current);
               toast('流水记录已删除（如涉及持仓/现金变动请及时校准）', 'info');
             }}
             pool={pool}

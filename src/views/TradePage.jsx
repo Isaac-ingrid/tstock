@@ -60,9 +60,10 @@ export default function TradePage({
   const handleSelectStock = externalSelectStock || setInternalActiveCode;
 
   const handleSentimentChange = useCallback(
-    (s) => {
-      setSentiment(s);
-      if (onSentimentChange) onSentimentChange(s);
+    (res) => {
+      const accepted = onSentimentChange?.(res);
+      setSentiment(accepted === false ? null : res?.sentiment || null);
+      return accepted;
     },
     [onSentimentChange]
   );

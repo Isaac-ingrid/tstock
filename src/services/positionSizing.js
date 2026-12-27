@@ -38,6 +38,22 @@ function estimateAtr14Pct(stock) {
   return cnt > 0 ? sum / cnt : 0;
 }
 
+export function oneRBudget(totalAssets, posRules, riskPctOverride = null) {
+  const riskPct = Math.max(0.25, Math.min(5, resolveFiniteNum(riskPctOverride,
+    resolveFiniteNum(posRules?.riskPerTradePct, DEFAULT_POS_RULES.riskPerTradePct))));
+  return { riskPct, oneRAmount: round2(totalAssets * riskPct / 100) };
+}
+
+export function computeBackfilledBuyRisk({ price, qty, stopPrice, totalAssets, posRules, stock, isTailBuy } = {}) {
+  const [entry, quantity, stop, assets] = [price, qty, stopPrice, totalAssets].map(Number);
+  if (![entry, quantity, stop, assets].every(n => Number.isFinite(n) && n > 0) ||
+      !Number.isInteger(quantity) || stop >= entry) return { ok: false };
+  const sizing = computeOneRSizing({ stock, entryPrice: entry, stopPrice: stop, totalAssets: assets, posRules, isTailBuy });
+  const usedRiskR = quantity * sizing.effRiskPerShare / sizing.oneRAmount;
+  if (!Number.isFinite(usedRiskR) || usedRiskR <= 0) return { ok: false };
+  return { ok: true, usedRiskR, stopPrice: stop, oneRAmount: sizing.oneRAmount };
+}
+
 export function maxAffordableLotsByCash(entryPx, cashLimit) {
   if (!(entryPx > 0) || !(cashLimit > 0)) return 0;
   let lots = Math.floor(cashLimit / (entryPx * 100));
@@ -94,11 +110,7 @@ export function computeOneRSizing({
       ? plan.stopPrice
       : round2(ePx * fallbackRatio);
 
-  const riskPct = Math.max(
-    0.3,
-    Math.min(5, resolveFiniteNum(riskPctOverride, resolveFiniteNum(rules.riskPerTradePct, 1.5)))
-  );
-  const oneRAmount = round2((assets * riskPct) / 100);
+  const { riskPct, oneRAmount } = oneRBudget(assets, rules, riskPctOverride);
 
   const rawStopDistPct = Math.max(0, ((ePx - resolvedStop) / ePx) * 100);
   const atrPct = estimateAtr14Pct(stock);
@@ -211,6 +223,7 @@ export function computeOneRSizing({
     stopPrice: resolvedStop,
     explicitStopInvalid,
     stopDistPct: round2(rawStopDistPct),
+    effRiskPerShare,
     effRiskDistPct: round2(effRiskDistPct),
     riskPct,
     oneRAmount,

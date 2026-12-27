@@ -2,19 +2,37 @@ import { useCallback, useEffect, useState } from 'react';
 import { fetchLimitUpPool, fetchStrategyPerf } from './api.js';
 import { feedMeta, FEED_TTL } from './preTradeGuard.js';
 
-const empty = { loaded: false, lastUpdatedAt: 0, error: '', value: null };
+const empty = { degradationLevel: 'BLOCKED', loaded: false, lastUpdatedAt: 0, error: '', value: null };
 const validSentiment = value => ['GREEN', 'YELLOW', 'RED'].includes(value?.riskValve);
 const validTrust = value => value && Object.values(value).some(item => Number.isFinite(item?.recR));
 
+function validateResponse(res, field, validate) {
+  const proof = res?.dataProvenance;
+  const level = proof?.degradationLevel;
+  const limited = field === 'sentiment' && level === 'LIMITED_SENTIMENT' && proof.breadthVerified === true;
+  if (!limited && (proof?.degraded === true || (level != null && level !== 'NORMAL') ||
+      (field === 'sentiment' && proof?.breadthVerified === false))) {
+    throw new Error('数据源降级，暂停新增风险');
+  }
+  if (res?.ok !== true || !validate(res[field])) throw new Error('数据缺失或无效');
+  return { value: res[field], degradationLevel: limited ? 'LIMITED_SENTIMENT' : 'NORMAL' };
+}
+
 function useFeed(enabled, fetcher, field, validate) {
   const [state, set] = useState(empty);
-  const accept = useCallback(value => {
-    if (!validate(value)) {
-      set(prev => ({ ...prev, error: '数据缺失或无效' }));
-      return;
+  const fail = useCallback(err => {
+    set(prev => ({ ...prev, degradationLevel: 'BLOCKED', error: err?.message || '拉取失败' }));
+  }, []);
+  const accept = useCallback(res => {
+    try {
+      const result = validateResponse(res, field, validate);
+      set({ ...result, loaded: true, lastUpdatedAt: Date.now(), error: '' });
+      return true;
+    } catch (err) {
+      fail(err);
+      return false;
     }
-    set({ loaded: true, lastUpdatedAt: Date.now(), error: '', value });
-  }, [validate]);
+  }, [field, validate, fail]);
 
   useEffect(() => {
     if (!enabled) { set(empty); return; }
@@ -26,14 +44,13 @@ function useFeed(enabled, fetcher, field, validate) {
       pending = true;
       try {
         const result = await fetcher();
-        if (!result?.ok || !validate(result[field])) throw new Error('数据缺失或无效');
         if (!cancelled) {
           clearTimeout(retry);
-          accept(result[field]);
+          if (!accept(result)) retry = setTimeout(refresh, 30000);
         }
       } catch (err) {
         if (!cancelled) {
-          set(prev => ({ ...prev, error: err.message || '拉取失败' }));
+          fail(err);
           clearTimeout(retry);
           retry = setTimeout(refresh, 30000);
         }
@@ -48,7 +65,7 @@ function useFeed(enabled, fetcher, field, validate) {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [enabled, fetcher, field, validate, accept]);
+  }, [enabled, fetcher, accept, fail]);
   useEffect(() => {
     if (!enabled || !state.loaded || state.error || !state.value) return;
     const deadline = state.lastUpdatedAt + FEED_TTL;

@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Set, Tuple
 
 import httpx
 
+from .contract_versioning import IGNITION_VERSION, evaluate_ignition_rotation_gate
 from .ignition_session import (
     HYSTERESIS_RULES,
     get_macro_fallback,
@@ -37,6 +38,8 @@ async def fetch_macro_context(
         sent_obj = (lu_res or {}).get("sentiment") or {}
         risk_valve = str(sent_obj.get("riskValve") or "GREEN")
         macro_timing = (lu_res or {}).get("macroTiming") or sent_obj.get("macroTiming") or {}
+        if state := (sent_obj.get("rotationGate") or {}).get("fiveState"):
+            macro_timing = {**macro_timing, "marketState": state}
         for th in (((lu_res or {}).get("mainThemes") or {}).get("themes") or []):
             t_info = {
                 "name": th.get("name", ""),
@@ -110,6 +113,7 @@ def resolve_market_regime(macro_timing: Dict[str, Any], risk_valve: str) -> Dict
         "label": label,
         "advice": advice,
         "rotationRuleHint": rotation_rule_hint,
+        "marketState": macro_timing.get("marketState"),
         "indexStructure": macro_struct,
         "indexStructureLabel": macro_struct_lbl,
         "riskValve": risk_valve,
@@ -268,30 +272,11 @@ def apply_regime_hysteresis_filter(
         is_main_th = bool(item.get("isMainTheme"))
         ig_sc = float(item.get("ignitionScore") or 0.0)
         is_shk_ready = str(item.get("stage") or "") == "SHAKEOUT_READY" or bool(item.get("isIntradayIgniting"))
-        is_climax_or_def = bool(
-            str(item.get("marketState") or "") in ("CLIMAX_TRANSITION", "WASHOUT_BOUNCE")
-            or regime_mode == "BEAR_STRICT"
-        )
-        if is_climax_or_def:
-            rot_qualified = bool(
-                (is_main_th and rs_5d >= 1.2 and ig_sc >= 82.0)
-                or (is_shk_ready and rs_5d >= 1.5 and ig_sc >= 82.0)
-            )
-        else:
-            rot_qualified = bool((is_main_th or rs_5d >= 1.5) and ig_sc >= 80.0 and (is_shk_ready or rs_5d >= 0.8))
-        item["rotationStrictQualified"] = rot_qualified
-        if rot_qualified:
-            item["rotationGateTag"] = "🎯 分化严选达标"
-            item["rotationGateReason"] = (
-                f"命中 680 日验证分化期正期望准入：{'主线共振' if is_main_th else f'强抗跌 RS5d {rs_5d:+.1f}%'} + "
-                f"评分 {ig_sc:.0f}≥80 + {'震仓点火' if is_shk_ready else '跑赢大盘拒绝跟跌'}"
-            )
-        else:
-            item["rotationGateTag"] = "⚠️ 分化慎入·防时间止损" if regime_mode != "BULL_NORMAL" else "顺势观察"
-            item["rotationGateReason"] = (
-                f"未达分化期严选门槛（需主线或RS5d≥+1.5% [当前{rs_5d:+.1f}%]、评分≥80 [当前{ig_sc:.0f}] 且RS5d≥+0.8%/震仓），"
-                "震荡分化市易陷入5日时间止损磨损，建议等放量点火右侧确认"
-            )
+        passed, reason = evaluate_ignition_rotation_gate(
+            item.get("marketState"), ig_sc, is_main_th, rs_5d, is_shk_ready, regime_mode)
+        item.update(strategyVersion=IGNITION_VERSION, rotationStrictQualified=passed, rotationGateReason=reason,
+                    rotationGateTag=reason if reason == "BROAD_RALLY_EXEMPT" else
+                    ("🎯 分化严选达标" if passed else "⚠️ 分化慎入"))
 
         item["retainedByHysteresis"] = used_hyst
         filtered_qual.append(item)

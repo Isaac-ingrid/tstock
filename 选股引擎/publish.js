@@ -178,8 +178,11 @@ const shortList = (plan?.rows || []).map((r) => {
     vwapOnline: r.vwapOnline,
     turnover: r.turnover,
     buy,                                             // 以预期开盘价为锚（次日平均低开 0.63%）
-    buyLo: buy != null ? +(buy * 0.995).toFixed(2) : null,
-    buyHi: buy != null ? +(buy * 1.005).toFixed(2) : null,
+    buyLo: r.buyLo ?? null,
+    buyHi: r.buyHi ?? null,
+    strategyVersion: r.strategyVersion,
+    executablePlan: r.executablePlan === true,
+    eligibilityReasons: r.eligibilityReasons,
     sell1: r.sell1,
     sell2: r.sell2,
     stop: r.stop,
@@ -227,6 +230,8 @@ const steadyRows = (arr) => (arr || []).map((r) => {
     score: r.score,
     div: r.div != null ? +r.div.toFixed(2) : null,
     roe: r.roe != null ? +r.roe.toFixed(1) : null,
+    strategyVersion: r.strategyVersion, passedHardGate: r.passedHardGate,
+    eligibilityReasons: r.eligibilityReasons, ma20: r.ma20, ma60: r.ma60,
     mv: r.mv,
     price: r.close,
     amp20: r.amp20,
@@ -250,7 +255,7 @@ const steadyRows = (arr) => (arr || []).map((r) => {
     totalReturnWithT: rec?.totalReturnWithT ?? null,
   };
 });
-const steadyList = steadyRows(steady?.top?.length ? steady.top : steady?.rows);
+const steadyList = steadyRows(steady?.top ?? []);
 const steadyAll = steadyRows(steady?.rows);
 
 function todayStr() {
