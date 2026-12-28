@@ -420,7 +420,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
       side,
       price: Math.round(price * 1000) / 1000,
       qty,
-      fee,
+      fee, feeEstimated: !hasExplicitFee,
     });
   });
 
@@ -504,7 +504,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
             sell: s.price,
             qty: matchQty,
             gross,
-            fee: totalFee,
+            fee: totalFee, feeEstimated: b.feeEstimated || s.feeEstimated,
             net,
             note: `券商交割单自动配对${dir}（买¥${b.price.toFixed(2)} / 卖¥${s.price.toFixed(2)} × ${matchQty}股）`,
           });
@@ -531,7 +531,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
           sell: 0,
           qty: b.rem,
           gross: 0,
-          fee: feeShare,
+          fee: feeShare, feeEstimated: b.feeEstimated,
           net: -feeShare,
           note: `券商交割单导入买入 ${b.rem} 股 @ ¥${b.price.toFixed(2)}`,
         });
@@ -551,7 +551,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
           sell: s.price,
           qty: s.rem,
           gross: 0,
-          fee: feeShare,
+          fee: feeShare, feeEstimated: s.feeEstimated,
           net: -feeShare,
           note: `券商交割单导入卖出 ${s.rem} 股 @ ¥${s.price.toFixed(2)}`,
         });
@@ -572,7 +572,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
         sell: isBuy ? 0 : ex.price,
         qty: ex.qty,
         gross: 0,
-        fee: ex.fee,
+        fee: ex.fee, feeEstimated: ex.feeEstimated,
         net: -ex.fee,
         note: `券商交割单导入${isBuy ? '买入' : '卖出'} ${ex.qty} 股 @ ¥${ex.price.toFixed(2)}`,
       });
@@ -587,7 +587,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
       const fp = buildTradeFingerprint(rec);
       const isDuplicate = imported || take(existingSet, fp);
       if (isDuplicate) skippedDuplicates += 1;
-      return { ...rec, fingerprint: fp, isDuplicate };
+      return { ...rec, source: 'broker_import', fingerprint: fp, isDuplicate };
     });
 
   return {

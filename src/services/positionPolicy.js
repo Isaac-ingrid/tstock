@@ -219,6 +219,11 @@ export function evaluateIgnitionAuctionGate(
   };
 }
 
+export function resolveIgnitionSubtype(stock) {
+  return stock?.ignitionSubtype || stock?.subType || stock?.ignitionMeta?.ignitionSubtype ||
+    stock?.ignitionMeta?.subType || stock?.stage || stock?.ignitionMeta?.stage;
+}
+
 /**
  * 解析「五态市场分化期严选门禁 × L0~L3 策略可信度 × 起爆09:25竞价红开门禁」三因子仓位系数 (1.0R / 0.5R / 0R)
  * 缺少信任门控时暂停新增风险。
@@ -249,8 +254,7 @@ export function resolvePositionRMultiplier({
     nowMins,
   });
   const parent = trustGates?.[strategyKey];
-  const subtype = stock?.ignitionSubtype || stock?.subType || stock?.ignitionMeta?.ignitionSubtype ||
-    stock?.ignitionMeta?.subType || stock?.stage || stock?.ignitionMeta?.stage;
+  const subtype = resolveIgnitionSubtype(stock);
   const child = strategyKey === 'ignition' && subtype && Object.hasOwn(parent?.subTypeGates || {}, subtype)
     ? parent.subTypeGates[subtype] : null;
   const limit = gate => gate?.tier === 'L0' || gate?.code === 'L0_FREEZE' || !Number.isFinite(gate?.recR)

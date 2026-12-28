@@ -12,11 +12,31 @@ import { computeOneRSizing } from '../src/services/positionSizing.js';
 import { decodeBrokerFileBuffer, parseBrokerTrades } from '../src/services/brokerImport.js';
 import { inventoryStatus } from '../src/services/inventory.js';
 
+import { fetchPaperAttribution } from '../src/services/backendApi.js';
+
+test('反代 HTML 错误有可读提示，归因缺失时对账卡仍可渲染', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response('<html>Bad gateway</html>', { status: 502 }));
+  await assert.rejects(fetchPaperAttribution, /账户核验失败/);
+  const card = createReactComponentHarness('src/components/ReconciliationCard.jsx', {
+    '../services/api.js': { fetchPaperAttribution: async () => ({ BrokerActual: {}, qualified: false }) },
+  });
+  t.after(() => card.unmount());
+  card.render({ totalAssets: 50000 });
+  await new Promise(resolve => setImmediate(resolve));
+  const tree = card.render({ totalAssets: 50000 });
+  assert.equal(tree.props.style.fontVariantNumeric, 'tabular-nums');
+  assert.match(JSON.stringify(tree), /—/);
+});
+
 const now = Date.now();
 const meta = { loaded: true, lastUpdatedAt: now };
 const sentiment = { riskValve: 'GREEN', rotationGate: { fiveState: 'BROAD_RALLY' } };
-const stock = { code: '600001', planStrategy: 'steady' };
+const stock = { code: '600001', planStrategy: 'steady', strategyVersion: 'steady-v2' };
 const trustGates = { steady: { tier: 'L3', recR: .5 } };
+const readinessAudit = { evaluatedAt: new Date(now).toISOString(), ttlSeconds: 300,
+  overallVerdict: 'READY_FOR_LIMITED_PILOT', authorizedCandidates: [{ candidate: 'steady', strategyVersion: 'steady-v2' }],
+  forwardSampleGate: { todayAllowedCandidates: ['steady'], checks: { slippageFloor: true } } };
+const admission = { readinessAudit, readinessMeta: meta, pilotMode: true, openHoldings: [] };
 const order = { kind: 'buy', now, stock, sentiment, trustGates, sentimentMeta: meta, trustGateMeta: meta,
   totalAssets: 50000, cash: 50000, marketValue: 0, price: 10, qty: 100, outflow: 1005.01,
   inventory: { sellableShares: 1000 } };
@@ -31,6 +51,7 @@ test('真实轮询超时、坏包、TTL 到期均只允许减仓', async () => {
   let mode = 'healthy';
   const harness = createReactComponentHarness('src/services/useRiskFeeds.js', {
     './preTradeGuard.js': guard, './api.js': {
+      fetchReadinessAudit: async () => { if (mode === 'timeout') throw new Error(mode); return readinessAudit; },
       fetchLimitUpPool: async () => ({ ok: true, sentiment }),
       fetchStrategyPerf: async () => {
         if (mode === 'timeout') throw new Error(mode);
@@ -47,6 +68,12 @@ test('真实轮询超时、坏包、TTL 到期均只允许减仓', async () => {
   try {
     feeds();
     await new Promise(resolve => setImmediate(resolve));
+    assert.ok(feeds().readinessAudit);
+    mode = 'timeout';
+    await timers[2]();
+    assert.equal(feeds().readinessAudit, null);
+    assert.ok(feeds().readinessMeta.isStale);
+    mode = 'healthy';
     for (const fault of ['timeout', 'bad', 'degraded']) {
       assert.equal(check(feeds()).ok, true);
       mode = fault;
@@ -62,6 +89,7 @@ test('真实轮询超时、坏包、TTL 到期均只允许减仓', async () => {
       '../services/calendar.js': {}, '../services/positionSizing.js': {},
     });
     const perf = createReactComponentHarness('src/views/PerfPage.jsx', {
+      '../components/ReconciliationCard.jsx': {},
       '../services/api.js': { fetchStrategyPerf: async () => bad, loadLocalTrackedCodes: () => [] },
       '../services/risk.js': {}, '../services/utils.js': {}, '../components/board/boardShared.jsx': {},
     });
@@ -95,7 +123,23 @@ test('真实轮询超时、坏包、TTL 到期均只允许减仓', async () => {
 
 test('试运行资金、参数、持仓去重、单票及总仓、红灯、纸面和冻结边界', () => {
   assert.ok(Object.isFrozen(PILOT_POS_RULES) && Object.isFrozen(PILOT_POS_RULES.paperOnlyStrategies));
-  const pilot = { pilotMode: true, openHoldings: [] };
+  const pilot = admission;
+  for (const override of [null, ...['PAPER_ONLY', 'BLOCKED'].map(overallVerdict => ({ ...readinessAudit, overallVerdict })),
+    { ...readinessAudit, authorizedCandidates: [] },
+    { ...readinessAudit, forwardSampleGate: { ...readinessAudit.forwardSampleGate, checks: { slippageFloor: false } } }])
+    reductionsOnly({ ...pilot, readinessAudit: override });
+  reductionsOnly({ ...pilot, readinessMeta: { ...meta, lastUpdatedAt: now - guard.FEED_TTL } });
+  reductionsOnly({ ...pilot, stock: { ...stock, strategyVersion: 'steady-v1' } });
+  reductionsOnly({ ...pilot, stock: { ...stock, strategyVersion: undefined } });
+  const candidate = 'ignition.CONVERGED_WAIT';
+  const ignition = { ...pilot, trustGates: { ignition: trustGates.steady },
+    stock: { ...stock, planStrategy: 'ignition', strategyVersion: 'ignition-v3', ignitionSubtype: 'CONVERGED_WAIT',
+      prevClose: 10, open: 10.1 },
+    readinessAudit: { ...readinessAudit, authorizedCandidates: [{ candidate, strategyVersion: 'ignition-v3' }],
+      forwardSampleGate: { ...readinessAudit.forwardSampleGate, todayAllowedCandidates: [candidate] } } };
+  assert.ok(check(ignition).ok);
+  for (const ignitionSubtype of [undefined, 'OTHER', 'SHAKEOUT_READY'])
+    reductionsOnly({ ...ignition, stock: { ...ignition.stock, ignitionSubtype } });
   reductionsOnly({ pilotMode: true });
   for (const pct of [.25, .35, .5]) {
     const posRules = { ...PILOT_POS_RULES, riskPerTradePct: pct };
@@ -137,6 +181,8 @@ test('交割单乱序、重复及重叠批次、GBK 和 BOM、缺费、跨日库
   const first = parse([sell, buy]);
   assert.equal(first.records[0].dir, '正T');
   assert.ok(first.records[0].fee >= 10);
+  assert.equal(first.records[0].feeEstimated, true);
+  assert.equal(first.records[0].source, 'broker_import');
   assert.equal(parse([buy, sell], first.records).newCount, 0);
   assert.equal(parse([sell], first.records).newCount, 0);
   const split = parse([sell, buy], parse([buy]).records);
@@ -277,7 +323,7 @@ test('持久化保留试运行边界，同日同票加仓不可降低止损或�
   assert.ok(check(add).ok);
   assert.match(check({ ...add, dailyRisk: { ...add.dailyRisk, requestedR: .251 } }).reason, /同票/);
   for (const stopPrice of [0, 8.99, 10]) assert.match(check({ ...add, stopPrice }).reason, /止损/);
-  assert.match(check({ ...add, openHoldings: [holding], pilotMode: true }).reason, /水下/);
+  assert.match(check({ ...add, ...admission, openHoldings: [holding] }).reason, /水下/);
   assert.ok(ctx('600002').sectorOccupied);
   assert.ok(ctx('600002','银行',[]).sectorOccupied);
   assert.equal(ctx('600002','银行',[],[{ ...holding, status: 'closed' }]).sectorOccupied, false);

@@ -1,3 +1,4 @@
+import { resolveIgnitionSubtype } from './positionPolicy.js';
 import { isValidAShareLot } from './utils.js';
 import { getAllowedPosCap, evaluatePilotEligibility, PILOT_POS_RULES, DEFAULT_POS_RULES, resolveRiskSector, stockRiskSector } from './risk.js';
 import { resolvePositionRMultiplier, computeOneRSizing, resolveStockTradePlan } from './positionSizing.js';
@@ -69,7 +70,7 @@ export function checkPreTrade({ kind, qty, price, cash, outflow, inventory, conf
   sentiment, trustGates, stock, wbLatest, trustGateMeta, sentimentMeta, now,
   totalAssets, marketValue, posRules, dailyRisk, sizedShares, openHoldings, existingStockValue,
   existingShares = 0, existingCost = 0, prevStopPrice, stopPrice,
-  enforceSingleCap = false, pilotMode = false, strategy }) {
+  enforceSingleCap = false, pilotMode = false, readinessAudit, readinessMeta, strategy }) {
   const deny = reason => ({ ok: false, reason });
   const sell = kind === 'sell';
   const paired = kind === '正T' || kind === '倒T';
@@ -112,6 +113,30 @@ export function checkPreTrade({ kind, qty, price, cash, outflow, inventory, conf
   if (pilotMode && (stock?.isTailActive || [strategy, stock?.strategy, stock?.planStrategy, policy.strategyKey]
     .some(key => PILOT_POS_RULES.paperOnlyStrategies.includes(key))))
     return deny('tail / board 仅限 Paper');
+  if (pilotMode) {
+    const audit = readinessAudit;
+    const age = now - Date.parse(audit?.evaluatedAt);
+    if (!audit || feedMeta(readinessMeta, now).degradationLevel !== 'NORMAL' ||
+        audit.ttlSeconds !== 300 || !(age >= 0 && age < FEED_TTL))
+      return deny('试运行准入审计缺失或已过期，暂停新增风险');
+    const gate = audit.forwardSampleGate;
+    if (audit.overallVerdict !== 'READY_FOR_LIMITED_PILOT')
+      return deny('试运行未获准入 · ' + (audit.overallVerdict || '无结论'));
+    if (gate?.checks?.slippageFloor !== true) return deny('单边 0.25% 滑点压测未过线');
+    const key = policy.strategyKey;
+    const declared = [strategy, stock?.strategy, stock?.planStrategy, stock?.ignitionMeta?.strategy].filter(Boolean);
+    if (!declared.length || declared.some(k => k !== key)) return deny('试运行策略缺失或不一致');
+    const subtype = resolveIgnitionSubtype(stock);
+    if (key === 'ignition' && !['CONVERGED_WAIT', 'SHAKEOUT_READY'].includes(subtype))
+      return deny('点火子类型缺失或不符合准入要求');
+    const candidate = key === 'ignition' ? key + '.' + subtype : key;
+    const version = stock?.strategyVersion ?? stock?.ignitionMeta?.strategyVersion;
+    if (typeof version !== 'string' || !version.trim()) return deny('试运行缺少策略版本');
+    if (!Array.isArray(gate.todayAllowedCandidates) || !gate.todayAllowedCandidates.includes(candidate) ||
+        !Array.isArray(audit.authorizedCandidates) ||
+        !audit.authorizedCandidates.some(x => x?.candidate === candidate && x.strategyVersion === version))
+      return deny('今日未授权该策略或版本 · ' + candidate);
+  }
   if (!(policy.effectiveR > 0)) return deny(policy.reason || '策略禁止新增风险');
   if (sizedShares != null && !(Number.isFinite(sizedShares) && sizedShares >= 100))
     return deny('计算合理股数不足 1 手(100 股)，按纪律跳过，禁止强买 1 手');

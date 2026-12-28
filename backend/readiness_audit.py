@@ -1,25 +1,27 @@
 """Read-only admission review. No snapshot, network, or access to private vaults."""
 import asyncio
+from functools import lru_cache
+from threading import Lock
+from time import monotonic
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
 import subprocess
-from datetime import date
 from pathlib import Path
 from statistics import mean
 
 from .contract_versioning import EXECUTION_VERSION, IGNITION_VERSION, IGNITION_TYPES, ignition_subtype
 from .historical_replay import load_saved_historical_replay
-from .paper_ledger import _compare
+from .reconciliation_store import REQUIRED, _finite, _valid_fill, _reconciled_days
 from .storage import resolve_data_dir
 from .strategy_ledger import _get_strategy_performance_locked, has_global_data_gap
 from .strategy_validation import closed
-from .trade_calendar import is_trade_day
+from .trade_calendar import cn_now
 
 ROOT = Path(__file__).resolve().parents[1]
 THRESHOLDS = dict(liveVersionedClosedCount=20, liveSignalDays=15, liveSymbols=10,
-                  positiveMeanNetAndR=True, nonL0=True, paperVsBrokerReconciledDays=10,
+                  positiveMeanNetAndR=True, nonL0=True, paperVsBrokerReconciledDays=REQUIRED,
                   minCapitalForPilot=50000)
 STRATEGIES = {"steady", "short", "ignition", "bottom", "tail", "board"}
 
@@ -28,6 +30,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest().upper()
 
 
+@lru_cache(maxsize=1)
 def _pilot():
     source = """
       import { PILOT_POS_RULES as r, evaluatePilotEligibility as eligible } from './src/services/risk.js';
@@ -36,10 +39,19 @@ def _pilot():
       import { inventoryStatus } from './src/services/inventory.js';
       import { mergeVault } from './src/services/vaultSync.js';
       import { parseBrokerTrades } from './src/services/brokerImport.js';
+      const now = Date.now(), meta = {loaded:true,lastUpdatedAt:now};
+      const pilot = {pilotMode:true, now, openHoldings:[], kind:'buy', qty:100, price:10, cash:50000,
+        totalAssets:50000,marketValue:0,outflow:1006,stock:{planStrategy:'steady',strategyVersion:'steady-v2'},
+        trustGates:{steady:{tier:'L3',recR:.5}},trustGateMeta:meta,sentimentMeta:meta,
+        sentiment:{riskValve:'GREEN',rotationGate:{fiveState:'BROAD_RALLY'}},readinessMeta:meta,
+        readinessAudit:{evaluatedAt:new Date(now).toISOString(),ttlSeconds:300,overallVerdict:'READY_FOR_LIMITED_PILOT',
+          authorizedCandidates:[{candidate:'steady',strategyVersion:'steady-v2'}],
+          forwardSampleGate:{checks:{slippageFloor:true},todayAllowedCandidates:['steady']}}};
       console.log(JSON.stringify({rules:r, immutable:Object.isFrozen(r) && Object.isFrozen(r.paperOnlyStrategies),
         accepted:eligible({totalAssets:50000,posRules:r}).ok, rejected:!eligible({totalAssets:49999}).ok,
         guards:[inventoryStatus,mergeVault,parseBrokerTrades].every(x=>typeof x==='function')
           && computeOneRSizing({riskPctOverride:0.25}).riskPct===0.25
+          && checkPreTrade(pilot).ok && !checkPreTrade({...pilot,readinessAudit:null}).ok
           && checkPreTrade({kind:'sell',inventory:{sellableShares:100},price:10,qty:100,pilotMode:true}).ok}));
     """
     result = subprocess.run(["node", "--input-type=module", "-e", source], cwd=ROOT,
@@ -76,53 +88,6 @@ def _samples(rows, gate):
                 legacyVeto=gate["legacyVeto"], inheritedLegacyVeto=gate.get("inheritedLegacyVeto", False),
                 trustTier=gate["tier"], code=gate["code"], recR=gate["recR"], todayRecR=gate["todayRecR"],
                 paperOnly=gate.get("paperOnly", False), passed=passed)
-
-
-def _finite(value):
-    return type(value) in (int, float) and math.isfinite(value)
-
-
-def _valid_fill(fill, day):
-    if (fill.get("date") != day or not _finite(fill.get("fee")) or fill["fee"] < 0
-            or not _finite(fill.get("qty")) or fill["qty"] <= 0):
-        return False
-    if fill.get("side") == "PAIR":
-        return (fill.get("dir") in ("正T", "倒T")
-                and all(_finite(fill.get(k)) and fill[k] > 0 for k in ("buy", "sell")))
-    return fill.get("side") in ("BUY", "SELL") and _finite(fill.get("price")) and fill["price"] > 0
-
-
-def _reconciled_days(root, as_of):
-    """Optional single-account reviewed daily attribution exports. Never infer evidence from replay."""
-    path = root / "paper_broker_reconciliation.json"
-    if not path.exists():
-        return 0, None
-    evidence = json.loads(path.read_text(encoding="utf8"))
-    account = evidence["accountId"]
-    dates = set()
-    for report in evidence["reports"]:
-        day = report["date"]
-        if date.fromisoformat(day).isoformat() != day:
-            continue
-        if (not account or report.get("accountId") != account or report.get("reviewed") is not True
-                or not is_trade_day(day) or day > as_of or report["BrokerActual"]["authenticated"] is not True):
-            continue
-        attr = report["attribution"]
-        parts = [attr[k] for k in ("selection", "gate", "execution", "sizingAndExits", "manual")]
-        if (not all(v is not None and math.isfinite(v) for v in parts + [attr["brokerNet"]])
-                or abs(sum(parts) - attr["brokerNet"]) > .01):
-            continue
-        fills = report["BrokerActual"]["fills"]
-        if (any(o.get("date", day) != day for o in report["execution"]["orders"])
-                or not fills or not all(_valid_fill(x, day) for x in fills)
-                or list(_compare(report["execution"], fills)) != report["comparison"]):
-            continue
-        actual = report["comparison"]
-        if actual and all(all(_finite(x.get(k)) and x[k] > 0 for k in ("actualQty", "portfolioQty", "actualPrice"))
-                          and all(_finite(x.get(k)) for k in ("actualFee", "vsPaperSlipPct", "vsPaperFee"))
-                          for x in actual):
-            dates.add(day)
-    return len(dates), evidence.get("totalAssets")
 
 
 def _trust_locks(gates):
@@ -176,7 +141,64 @@ def _candidates(samples):
     return passed, [name for name in passed if samples[name]["todayRecR"] > 0]
 
 
-def evaluate_live_readiness(data_dir=None):
+def _slippage_floor(replay, allowed):
+    def passes(rows):
+        if not isinstance(rows, list):
+            return False
+        tier = [r for r in rows if isinstance(r, dict) and r.get("slippageSidePct") == .25]
+        if len(tier) != 1 or tier[0].get("passLiveFloor") is not True:
+            return False
+        row = tier[0]
+        return (all(_finite(row.get(k)) for k in ("totalReturnPct", "sharpeRatio", "profitFactor"))
+                and row["totalReturnPct"] > 0 and row["sharpeRatio"] >= .5 and row["profitFactor"] >= 1.15)
+
+    if not passes(replay.get("core2SlippageStressTest")):
+        return False
+    for key in ("candidateSlippageStressTest", "candidateSlippageStressTests", "slippageStressByCandidate",
+                "slippageStressTestByCandidate", "strategySlippageStressTest"):
+        tests = replay.get(key, {})
+        if not isinstance(tests, dict):
+            return False
+        for name in allowed:
+            for candidate in {name, name.split(".")[0]}:
+                if candidate in tests and not passes(tests[candidate]):
+                    return False
+    for name in allowed:
+        key = name + "SlippageStressTest"
+        if key in replay and not passes(replay[key]):
+            return False
+    return True
+
+
+_audit_lock = Lock()
+_audit_cache = {}
+
+
+def invalidate_readiness_cache():
+    with _audit_lock:
+        _audit_cache.clear()
+
+
+def cached_readiness(account):
+    root = resolve_data_dir()
+    with _audit_lock:
+        if _audit_cache.get("key") != (root, account) or monotonic() >= _audit_cache.get("expires", 0):
+            _audit_cache.update(key=(root, account), result=evaluate_live_readiness(root, account=account),
+                                expires=monotonic()+60)
+        return _audit_cache["result"]
+
+
+def evaluate_live_readiness(data_dir=None, *, account=None):
+    result = _evaluate(data_dir, account)
+    gate = result["forwardSampleGate"]
+    authorized = []
+    if result["overallVerdict"] == "READY_FOR_LIMITED_PILOT":
+        authorized = [dict(candidate=k, strategyVersion=gate["strategies"][k]["strategyVersion"])
+                      for k in gate["todayAllowedCandidates"]]
+    return dict(result, evaluatedAt=cn_now().isoformat(), ttlSeconds=300, authorizedCandidates=authorized)
+
+
+def _evaluate(data_dir, account):
     root = Path(resolve_data_dir(data_dir))
     checks = {}
     try:
@@ -218,13 +240,14 @@ def evaluate_live_readiness(data_dir=None):
         checks["capitalStudy"] = {x["initialCapital"] for x in capital} >= {10000, 20000, 50000}
         reconciliation_error = None
         try:
-            days, assets = _reconciled_days(root, prov["as_of"])
+            days, assets = _reconciled_days(root, prov["as_of"], account)
             if assets is not None and not _finite(assets):
                 raise ValueError("invalid totalAssets")
         except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, ArithmeticError, RecursionError) as exc:
             days, assets, reconciliation_error = 0, None, str(exc)
         passed, allowed = _candidates(samples)
         requirements = dict(
+            slippageFloor=_slippage_floor(replay, allowed),
             independentSamples=bool(passed),
             reconciliation=days >= THRESHOLDS["paperVsBrokerReconciledDays"],
             capital=assets is not None and math.isfinite(assets) and assets >= THRESHOLDS["minCapitalForPilot"]
@@ -243,5 +266,5 @@ def evaluate_live_readiness(data_dir=None):
                     overallVerdict=verdict(engineering["passed"], forward["passed"]))
     except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
         return dict(engineeringGate=dict(passed=False, checks=checks, error=str(exc)),
-                    forwardSampleGate=dict(passed=False, thresholds=THRESHOLDS),
+                    forwardSampleGate=dict(passed=False, thresholds=THRESHOLDS, checks=dict(slippageFloor=False)),
                     overallVerdict="BLOCKED")

@@ -1,5 +1,6 @@
 'use client';
 
+import ReconciliationCard from '../components/ReconciliationCard.jsx';
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   fetchStrategyPerf,
@@ -288,6 +289,7 @@ function ShadowEquitySvgChart({ curve = [], trackMode = 'historical' }) {
 }
 
 export default function PerfPage({
+  totalAssets,
   initialData = null,
   tradeLogs = [],
   pool = [],
@@ -473,6 +475,9 @@ export default function PerfPage({
       {
         tier: r?.strategy === 'steady' ? 'long' : 'short',
         strategy: r?.strategy || 'short',
+        strategyVersion: r?.strategyVersion,
+        ignitionSubtype: r?.ignitionSubtype,
+        subType: r?.subType,
         strategyTag: sm.label,
         refPrice: refPx > 0 ? refPx : undefined,
       },
@@ -796,6 +801,8 @@ export default function PerfPage({
           </span>
         </div>
       </div>
+
+      {evalTrack === 'live' && <ReconciliationCard totalAssets={totalAssets} />}
 
       {error && (
         <div role="alert" style={{ padding: '14px', marginBottom: '12px', background: 'var(--risk-bg)', border: '1px solid var(--risk-b)', borderRadius: '8px', color: 'var(--risk-d)', fontSize: '13px' }}>

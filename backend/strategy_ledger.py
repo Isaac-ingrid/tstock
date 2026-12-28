@@ -9,11 +9,12 @@ import statistics
 import time
 import threading
 import weakref
+from copy import deepcopy
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-from .contract_versioning import eligible, short_zone, upsert, ignition_subtype, legacy_forward
+from .contract_versioning import EXECUTION_VERSION, eligible, short_zone, upsert, ignition_subtype, legacy_forward
 from .paper_ledger import build_four_ledgers, daily_book
 from .contract_matcher import evaluate_signal_contract
 from .data_contract import build_data_provenance
@@ -59,6 +60,8 @@ def invalidate_strategy_perf_cache() -> None:
     with _CACHE_GUARD:
         _PERF_CACHE_EPOCH += 1
         _PERF_CACHE.clear()
+    from .readiness_audit import invalidate_readiness_cache
+    invalidate_readiness_cache()
 
 
 def _ledger_lock() -> asyncio.Lock:
@@ -652,6 +655,52 @@ async def _ingest_ignition_signals(
     return {"ignitionAdded": ig_added, "bottomAdded": bot_added}
 
 
+_FINAL_NO_FILL = {"MISSED", "SKIPPED_GAP", "SKIPPED_GAP_DOWN", "SKIPPED_WEAK_AUCTION",
+                  "BLOCKED_LIMIT_UP", "UNFILLED_POST_AUCTION"}
+
+
+def freeze_closed_signals(signals, bars_by_code, breadth_by_date, *, as_of):
+    """Freeze only first definitive outcomes in the caller's in-memory snapshot."""
+    changed = 0
+    for sig in signals.values() if isinstance(signals, dict) else signals:
+        if legacy_forward(sig) or "frozenContractEval" in sig or sig.get("track") == "historical":
+            continue
+        bars = bars_by_code.get(sig["code"], [])
+        if _find_anchor_idx(bars, sig["signalDate"])[1] != "exact":
+            continue
+        ce = _evaluate_signal_record(sig, bars, breadth_by_date=breadth_by_date)["contractEval"]
+        if ce.get("closed") is not True or ce.get("windowSlidOut"):
+            continue
+        if breadth_by_date and any(day and day not in breadth_by_date
+                                   for day in (sig["signalDate"], ce.get("entryDate"), ce.get("exitDate"))):
+            continue
+        status = ce.get("fillStatus")
+        if not ((status == "FILLED" and ce.get("exitDate")) or status in _FINAL_NO_FILL):
+            continue
+        sig.update(frozenContractEval=deepcopy(ce), frozenAt=as_of,
+                   frozenContractVersion=EXECUTION_VERSION, frozenDataAsOf=bars[-1]["date"])
+        changed += 1
+    return changed
+
+
+def _freeze_cached(signals):
+    codes = {s["code"] for s in signals.values() if not legacy_forward(s) and "frozenContractEval" not in s}
+    if not codes:
+        return 0
+    breadth = load_saved_market_breadth() or {}
+    by_date = breadth.get("byDate") or {d["date"]: d for d in breadth.get("days", [])}
+    if not by_date:
+        return 0
+    breadth_end = max(by_date)
+    now = cn_now_str()
+    # A cached daily candle can still be forming at the intraday snapshot.
+    bars = {c: [b for b in load_cached_symbol_bars(_to_tcode(c))[-200:]
+                if b["date"] <= breadth_end and
+                (b["date"] < now[:10] or (b["date"] == now[:10] and now[11:16] >= "15:05"))]
+            for c in codes}
+    return freeze_closed_signals(signals, bars, by_date, as_of=now)
+
+
 async def snapshot_strategies(
     http_client: Optional[httpx.AsyncClient] = None,
     *,
@@ -696,8 +745,9 @@ async def snapshot_strategies(
             "excludedLocked": board_info["excludedLocked"],
             "excludedLate": board_info["excludedLate"],
         }
+        frozen = await asyncio.to_thread(_freeze_cached, signals) if persist else 0
         dirty = bool(
-            not file_existed
+            frozen or not file_existed
             or pruned > 0
             or healed_steady > 0
             or eng_added > 0
@@ -951,6 +1001,11 @@ def _evaluate_signal_record(
         slippage_side=LIVE_CONTRACT_SLIPPAGE_SIDE,
         simulate_steady_t=simulate_steady_t,
     )
+    # The matcher tracks closed positions. A definitive rejection also ends a forward
+    # order contract, but never contributes a FILLED trade to the sample.
+    if (not locked and not legacy_forward(sig) and contract_eval.get("fillStatus") in _FINAL_NO_FILL
+            and contract_eval.get("exitReason") == contract_eval["fillStatus"] and anchor_kind == "exact"):
+        contract_eval["closed"] = True
     if slid:
         contract_eval.update(windowSlidOut=True, fillStatus="WINDOW_SLID_OUT")
     if not locked and not eligible(sig) and not sig.get("legacyMissingMeta"):

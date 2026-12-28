@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
-import { fetchLimitUpPool, fetchStrategyPerf } from './api.js';
+import { fetchLimitUpPool, fetchStrategyPerf, fetchReadinessAudit } from './api.js';
 import { feedMeta, FEED_TTL } from './preTradeGuard.js';
 
 const empty = { degradationLevel: 'BLOCKED', loaded: false, lastUpdatedAt: 0, error: '', value: null };
 const validSentiment = value => ['GREEN', 'YELLOW', 'RED'].includes(value?.riskValve);
 const validTrust = value => value && Object.values(value).some(item => Number.isFinite(item?.recR));
+
+const loadAudit = async () => ({ ok: true, audit: await fetchReadinessAudit() });
+const validAudit = audit => ['READY_FOR_LIMITED_PILOT', 'PAPER_ONLY', 'BLOCKED'].includes(audit?.overallVerdict)
+  && audit.ttlSeconds === 300 && Number.isFinite(Date.parse(audit.evaluatedAt));
 
 function validateResponse(res, field, validate) {
   const proof = res?.dataProvenance;
@@ -26,13 +30,13 @@ function useFeed(enabled, fetcher, field, validate) {
   const accept = useCallback(res => {
     try {
       const result = validateResponse(res, field, validate);
-      set({ ...result, loaded: true, lastUpdatedAt: Date.now(), error: '' });
+      set({ ...result, scope: enabled, loaded: true, lastUpdatedAt: field === 'audit' ? Date.parse(result.value.evaluatedAt) : Date.now(), error: '' });
       return true;
     } catch (err) {
       fail(err);
       return false;
     }
-  }, [field, validate, fail]);
+  }, [field, validate, fail, enabled]);
 
   useEffect(() => {
     if (!enabled) { set(empty); return; }
@@ -79,20 +83,21 @@ function useFeed(enabled, fetcher, field, validate) {
       document.removeEventListener('visibilitychange', expire);
     };
   }, [enabled, state]);
-  const meta = feedMeta(state, Date.now());
+  const meta = feedMeta(enabled && state.scope === enabled ? state : empty, Date.now());
   return [meta.isStale ? null : state.value, accept, meta];
 }
 
-export function useRiskFeeds(enabled, fetchContract) {
+export function useRiskFeeds(enabled, fetchContract, account = enabled) {
   const [liveSentiment, setLiveSentiment, sentimentMeta] =
     useFeed(enabled, fetchLimitUpPool, 'sentiment', validSentiment);
   const [strategyTrustGates, setStrategyTrustGates, trustGateMeta] =
     useFeed(enabled, fetchStrategyPerf, 'trustGates', validTrust);
+  const [readinessAudit, , readinessMeta] = useFeed(enabled && account, loadAudit, 'audit', validAudit);
   useEffect(() => {
     if (!enabled) return;
     fetchContract();
     const timer = setInterval(() => { if (!document.hidden) fetchContract(); }, 180000);
     return () => clearInterval(timer);
   }, [enabled, fetchContract]);
-  return { liveSentiment, setLiveSentiment, sentimentMeta, strategyTrustGates, setStrategyTrustGates, trustGateMeta };
+  return { readinessAudit, readinessMeta, liveSentiment, setLiveSentiment, sentimentMeta, strategyTrustGates, setStrategyTrustGates, trustGateMeta };
 }

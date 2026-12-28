@@ -152,6 +152,29 @@ import { readFileSync } from 'node:fs';
 import { calculateAShareFees, isValidAShareLot } from '../src/services/utils.js';
 import { resolveStockTradePlan } from '../src/services/positionPlan.js';
 
+test('从战绩加入自选时保留版本与点火子型，单独更新任一字段均触发签名变化', () => {
+  const perf = readFileSync(new URL('../src/views/PerfPage.jsx', import.meta.url), 'utf8');
+  const segment = perf.slice(perf.indexOf('const handleAddSingleToPool ='), perf.indexOf('const inPoolCodes ='));
+  const row = { strategy: 'ignition', strategyVersion: 'ignition-v3',
+    ignitionSubtype: 'CONVERGED_WAIT', subType: 'CONVERGED_WAIT' };
+  let meta;
+  const handler = vm.runInNewContext(segment + 'handleAddSingleToPool', {
+    useCallback: fn => fn, STRAT_META: { ignition: { label: '点火' } }, onAddStock: (_, value) => { meta = value; },
+  });
+  handler(stock.code, '测试', row);
+  for (const key of Object.keys(row)) assert.equal(meta[key], row[key]);
+  const app = readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
+  const expr = app.slice(app.indexOf('const signature = useMemo'), app.indexOf('const { vaultReadyRef'));
+  const signature = change => vm.runInNewContext(expr + 'signature', {
+    useMemo: fn => fn(), pool: [{ ...stock, ...change }], tradeLogs: [], tailActives: [], snapshots: [],
+    eodArchives: [], posRules: {}, initialCapital: 50000, availableCash: 50000,
+  });
+  const base = signature({});
+  for (const change of [{ strategyVersion: row.strategyVersion }, { ignitionSubtype: row.ignitionSubtype },
+    ...['stage', 'subType', 'ignitionSubtype'].map(k => ({ ignitionMeta: { [k]: row.ignitionSubtype } }))])
+    assert.notEqual(signature(change), base);
+});
+
 // Run the actual App event handlers without a broker, browser or network. Replace only React state and I/O.
 function executionHarness() {
   const app = readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
@@ -167,7 +190,7 @@ function executionHarness() {
   const state = { ...refs, uniqueEvents, saleProtection, resolveStockTradePlan, resetTP1, tailInventory, newEventId,
     riskCode, applyLogUpdate, oneRBudget, stockRiskSector, orderAccount, dailyRiskContext, computeOneRSizing, checkPreTrade, calculateAShareFees, isValidAShareLot, cash: 20000, totalAssets: 100000, marketValue: 3000,
     isStale: false, vaultStatus: { ready: true }, liveSentiment: sentiment,
-    strategyTrustGates: { ...trustGates, tail: { recR: 1 } }, wbLatest: null, trustGateMeta: fresh, sentimentMeta: fresh,
+    strategyTrustGates: { ...trustGates, tail: { recR: 1 } }, wbLatest: null, trustGateMeta: fresh, sentimentMeta: fresh, readinessAudit: null, readinessMeta: null,
     posRules: { greenMaxPct: 80 }, tiltState: {}, appAllowedCapPct: 80, todayStr: () => day, nowTimeHHMM: () => '14:45',
     getTodayTStatus: (s, logs) => inventoryStatus(s, logs, day), calc: () => ({}), money: String, f2: String,
     toastErr: msg => errors.push(msg), toastOk: noop, setAvailableCash: noop, setTradeLogs: noop,

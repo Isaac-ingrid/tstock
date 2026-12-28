@@ -124,7 +124,7 @@ class ExecutionRegression(unittest.TestCase):
         day = DATES[1]
         book = daily_book([row], portfolio([row], freeze_l0_daily_proxy=False),
                           {row["code"]: [dict(date=day, close=11)]}, DAYS[:2])
-        buy = dict(code="sh600001", date=day, qty=100, buy=10, fee=5)
+        buy = dict(source="broker_import", code="sh600001", date=day, qty=100, buy=10, fee=5)
         self.assertEqual([r["code"] for r in _actual([dict(buy, code=c) for c in
             ("sh600001", "000001.SZ", "bj920001", "bad", "60001", "x600001")], day)],
             ["600001", "000001", "920001"])

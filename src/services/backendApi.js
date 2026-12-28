@@ -4,6 +4,22 @@
 
 import { STOCK_API_BASE, authHeaders } from './authApi.js';
 
+async function privateStockRequest(endpoint, body) {
+  const res = await fetch(STOCK_API_BASE + '/api/stock/' + endpoint, {
+    credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(20000),
+    method: body ? 'POST' : 'GET', headers: authHeaders(body ? { 'Content-Type': 'application/json' } : {}),
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(result.detail || '账户核验失败');
+  return result;
+}
+
+export const fetchReadinessAudit = () => privateStockRequest('readiness_audit');
+export const fetchPaperAttribution = () => privateStockRequest('paper_attribution');
+export const submitPaperReconciliation = ({ reviewed, totalAssets }) =>
+  privateStockRequest('paper_reconciliation', { reviewed, totalAssets });
+
 export function resolveUrl(url) {
   return STOCK_API_BASE + '/api/proxy?url=' + encodeURIComponent(url);
 }

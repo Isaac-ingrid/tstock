@@ -65,5 +65,5 @@ if (isDaemon) {
   process.exit(0);
 } else {
   // 前台执行
-  require('./scheduler.js');
+  require('./scheduler.js').startSchedulerLoop();
 }

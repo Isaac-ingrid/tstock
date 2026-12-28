@@ -531,17 +531,18 @@ test('损坏 outbox 隔离并显式拉取，云端 ACK 先释放 outbox，修订
   } finally { harness.unmount(); }
 });
 
-test('风控轮询挂起时 TTL 定时器主动唤醒两路状态并撤下有效值', async () => {
+test('风控轮询挂起时 TTL 定时器主动唤醒三路状态并撤下有效值', async () => {
   let now = 1000000;
   const timers = [], intervals = [], updates = [];
   const fetch = value => async () => now === 1000000 ? { ok: true, ...value } : new Promise(() => {});
   const harness = createReactComponentHarness('src/services/useRiskFeeds.js', {
     './api.js': { fetchLimitUpPool: fetch({ sentiment: { riskValve: 'GREEN' } }),
+      fetchReadinessAudit: fetch({ overallVerdict: 'PAPER_ONLY', evaluatedAt: new Date(now).toISOString(), ttlSeconds: 300 }),
       fetchStrategyPerf: fetch({ trustGates: { short: { recR: 1 } } }) },
     './preTradeGuard.js': { feedMeta, FEED_TTL },
   }, { entry: 'useRiskFeeds', onUpdate: v => updates.push(v), globals: {
     document: { hidden: false, addEventListener() {}, removeEventListener() {} },
-    Date: { now: () => now }, setInterval: fn => intervals.push(fn),
+    Date: { now: () => now, parse: Date.parse }, setInterval: fn => intervals.push(fn),
     setTimeout: (fn, ms) => timers.push({ fn, ms }), clearTimeout() {},
   } });
   const args = [true, () => {}];
@@ -549,19 +550,22 @@ test('风控轮询挂起时 TTL 定时器主动唤醒两路状态并撤下有效
     harness.render(args);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(harness.render(args).liveSentiment.riskValve, 'GREEN');
-    assert.deepEqual(timers.map(t => t.ms), [FEED_TTL, FEED_TTL]);
+    assert.deepEqual(timers.map(t => t.ms), [FEED_TTL, FEED_TTL, FEED_TTL]);
     now += FEED_TTL - 1;
     intervals[0]();
     intervals[1]();
+    intervals[2]();
     assert.equal(harness.render(args).trustGateMeta.isStale, false);
     updates.length = 0;
     now++;
     timers.forEach(t => t.fn());
-    assert.deepEqual(updates.map(v => v.value), [null, null]);
+    assert.deepEqual(updates.map(v => v.value), [null, null, null]);
     const expired = harness.render(args);
     assert.ok(expired.sentimentMeta.isStale && expired.trustGateMeta.isStale);
     assert.equal(expired.liveSentiment, null);
     assert.equal(expired.strategyTrustGates, null);
+    assert.equal(expired.readinessAudit, null);
+    assert.ok(expired.readinessMeta.isStale);
   } finally { harness.unmount(); }
 });
 

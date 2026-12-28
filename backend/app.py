@@ -689,10 +689,39 @@ async def stock_herd_action(request: Request, payload: HerdActionReq) -> dict[st
         raise HTTPException(status_code=500, detail=f"抱团池更新失败: {exc}") from exc
 
 
+@app.get("/api/stock/readiness_audit")
+async def stock_readiness_audit(request: Request) -> JSONResponse:
+    from backend.readiness_audit import cached_readiness
+    user = await _require_user(request)
+    account = str(user.get("username") or "").strip().lower()
+    return JSONResponse(await asyncio.to_thread(cached_readiness, account),
+                        headers={"Cache-Control": "private, no-store"})
+
+
 @app.get("/api/stock/paper_attribution")
 async def stock_paper_attribution(request: Request) -> JSONResponse:
-    from backend.paper_ledger import build_daily_paper_attribution
     user = await _require_user(request)
+    return await _paper_report(user)
+
+
+@app.post("/api/stock/paper_reconciliation")
+async def stock_paper_reconciliation(request: Request) -> JSONResponse:
+    from backend.reconciliation_store import _finite
+    user = await _require_user(request)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if (not isinstance(body, dict) or body.get("reviewed") is not True
+            or not _finite(body.get("totalAssets")) or body["totalAssets"] <= 0):
+        raise HTTPException(status_code=400, detail="须确认复核并提供有效账户总资产")
+    return await _paper_report(user, body["totalAssets"])
+
+
+async def _paper_report(user, total_assets=None):
+    from backend.paper_ledger import build_daily_paper_attribution
+    from backend.reconciliation_store import reconciliation
+    from backend.readiness_audit import invalidate_readiness_cache
     username = str(user.get("username") or "").strip().lower()
     if not username:
         raise HTTPException(status_code=401, detail="缺少登录账号")
@@ -708,6 +737,12 @@ async def stock_paper_attribution(request: Request) -> JSONResponse:
         raise HTTPException(status_code=503, detail="账户金库交易记录损坏")
     book = await read_daily_paper()
     payload = build_daily_paper_attribution(book, vault_logs=logs)
+    try:
+        payload.update(await asyncio.to_thread(reconciliation, username, payload, total_assets=total_assets))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise HTTPException(status_code=503, detail="无法核验对账归档文件")
+    if total_assets is not None and payload["qualified"]:
+        invalidate_readiness_cache()
     return JSONResponse(payload, headers={"Cache-Control": "private, no-store", "Vary": "Cookie, Authorization"})
 
 

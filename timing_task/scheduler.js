@@ -37,6 +37,10 @@ const STATE_FILE = path.join(LOGS_DIR, 'scheduler_state.json');
 
 // 定时任务配置表 (北京时间 HH:mm)
 const SCHEDULE = [
+  ...['09:25', '09:30', '09:35', '10:00', '14:30', '14:40', '14:50'].map(time => ({
+    id: 'capture_' + time.replace(':', ''), time, name: '盘中微结构 ' + time,
+    script: 'tasks/task_intraday_capture.js', args: ['--point', time], noBackoffRetry: true,
+  })),
   { id: 'auction', time: '09:26', name: '集合竞价存档与校准', script: 'tasks/task_auction.js' },
   { id: 'tail',    time: '14:30', name: '尾盘黑马实时精选', script: 'tasks/task_tail.js' },
   { id: 'daily',   time: '15:10', name: '收盘选股回算流水线', script: 'tasks/task_daily.js' }
@@ -126,14 +130,15 @@ async function executeTask(task, force = false) {
   }
   IN_FLIGHT_TASKS.add(task.id);
   const today = todayStr();
-  const state = loadState();
+  let state;
 
   log(`⏰ 触发调度任务: [${task.time}] ${task.name}`);
   const scriptPath = path.join(TIMING_ROOT, task.script);
 
-  const args = force ? ['--force'] : [];
+  const args = task.args || (force ? ['--force'] : []);
   try {
     await runScriptAsync(scriptPath, args, { cwd: path.join(TIMING_ROOT, '..', '选股引擎') });
+    state = loadState();
     state.lastRun = state.lastRun || {};
     state.lastStatus = state.lastStatus || {};
     state.lastRunTime = state.lastRunTime || {};
@@ -150,6 +155,7 @@ async function executeTask(task, force = false) {
     log(`✅ [${task.id}] 任务执行完成并已记录状态。`);
     return true;
   } catch (err) {
+    state = loadState();
     state.lastRun = state.lastRun || {};
     state.lastStatus = state.lastStatus || {};
     state.lastRunTime = state.lastRunTime || {};
@@ -163,7 +169,10 @@ async function executeTask(task, force = false) {
     state.lastRunTime[task.id] = timeStr();
     state.retryDate[task.id] = today;
     state.retryCount[task.id] = nextCount;
-    if (!force && nextCount < MAX_AUTO_RETRIES) {
+    if (task.noBackoffRetry) {
+      delete state.nextRetryAt[task.id];
+      log(`[${task.id}] 采集失败，不延迟重试 ${err.message}`, 'ERROR');
+    } else if (!force && nextCount < MAX_AUTO_RETRIES) {
       const waitMin = BACKOFF_MINUTES[Math.min(nextCount - 1, BACKOFF_MINUTES.length - 1)];
       state.nextRetryAt[task.id] = Date.now() + waitMin * 60 * 1000;
       log(`❌ [${task.id}] 任务运行失败 (第 ${nextCount}/${MAX_AUTO_RETRIES} 次): ${err.message}，将在 ${waitMin} 分钟后退避重试`, 'ERROR');
@@ -183,7 +192,7 @@ async function executeTask(task, force = false) {
 // 调度主循环
 function startSchedulerLoop() {
   log(`🚀 定时任务调度服务已启动 (PID: ${process.pid})`);
-  log(`已注册 3 个定时任务（支持周末与法定节假日双重休市守卫）：`);
+  log(`已注册 ${SCHEDULE.length} 个定时任务（支持周末与法定节假日双重休市守卫）：`);
   SCHEDULE.forEach(s => log(`  · [${s.time}] ${s.name}`));
 
   // 写入 PID 文件
@@ -230,6 +239,7 @@ function startSchedulerLoop() {
       const dueTasks = [];
 
       SCHEDULE.forEach(task => {
+        if (IN_FLIGHT_TASKS.has(task.id)) return;
         // 允许当前时刻命中，或若已过调度时刻但今天尚未成功执行（支持开机追赶补跑，失败带指数退避与上限）
         let shouldRun = false;
         const hasRunToday = state.lastRun?.[task.id] === today && state.lastStatus?.[task.id] === 'success';
@@ -237,7 +247,9 @@ function startSchedulerLoop() {
         const nextRetryAt = state.retryDate?.[task.id] === today ? (state.nextRetryAt?.[task.id] || 0) : 0;
 
         if (!hasRunToday && todayAttempts < MAX_AUTO_RETRIES && Date.now() >= nextRetryAt) {
-          if (task.id === 'auction') {
+          if (task.noBackoffRetry) {
+            shouldRun = captureDue(task, state, today, curTime);
+          } else if (task.id === 'auction') {
             // 09:26 任务：09:26 ~ 14:30 之间均可补跑
             shouldRun = curTime >= task.time && curTime <= '14:30';
           } else if (task.id === 'tail') {
@@ -258,8 +270,8 @@ function startSchedulerLoop() {
 
       if (dueTasks.length === 0) return;
 
-      // 第二重守卫：09:25 后首次准备拉起任务前，探测上证指数行情日期，自动拦截跨年未录入节假日或临时休市
-      if (liveOpenVerifiedDate !== today && curTime >= '09:25') {
+      // 集合竞价时指数可能仍显示昨日日期，连续竞价开始后再学习休市日。
+      if (shouldProbeExchange(curTime, liveOpenVerifiedDate, today)) {
         const probe = await probeLiveExchangeTradeDay(today);
         if (probe.verified && !probe.open) {
           lastClosedNoticeDate = today;
@@ -273,7 +285,9 @@ function startSchedulerLoop() {
 
       for (const { task, todayAttempts } of dueTasks) {
         log(`命中调度触发窗口 (计划: ${task.time}, 当前: ${curTime}, 今日尝试: ${todayAttempts + 1}/${MAX_AUTO_RETRIES})，开始执行 ${task.name}...`);
-        await executeTask(task, false);
+        // Preserve serialization of legacy scans while leaving point capture independent.
+        if (!task.noBackoffRetry && SCHEDULE.some(t => !t.noBackoffRetry && IN_FLIGHT_TASKS.has(t.id))) continue;
+        void executeTask(task, false).catch(err => log(err.message, 'ERROR'));
       }
     } finally {
       tickBusy = false;
@@ -282,8 +296,23 @@ function startSchedulerLoop() {
 
   // 立即检查一次并开启定时器
   checkTick();
-  setInterval(checkTick, 15000);
+  // Align the first tick of each minute to the observation boundary.
+  setTimeout(() => {
+    checkTick();
+    setInterval(checkTick, 15000);
+  }, 15000 - Date.now() % 15000);
 }
+
+function shouldProbeExchange(curTime, verifiedDate, today) {
+  return curTime >= '09:31' && verifiedDate !== today;
+}
+
+function captureDue(task, state, today, curTime) {
+  return task.noBackoffRetry && curTime >= task.time && state.lastRun?.[task.id] !== today;
+}
+
+module.exports = { SCHEDULE, captureDue, shouldProbeExchange, executeTask, startSchedulerLoop, showStatus };
+if (require.main !== module) return;
 
 // 命令行参数处理
 const args = process.argv.slice(2);

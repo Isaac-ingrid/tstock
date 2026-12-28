@@ -92,18 +92,23 @@ def _actual(logs, day):
             qty = float(x["qty"])
             sell = float(x.get("sell") or 0)
             price = sell if sell > 0 else float(x.get("buy") or 0)
-            fee = float(x["fee"]) if x.get("fee") is not None else None
+            fee = None
+            if not x.get("feeEstimated") and not isinstance(x.get("fee"), bool):
+                try:
+                    fee = float(x["fee"])
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    pass
         except (ValueError, TypeError, KeyError):
             continue
         if not (qty.is_integer() and qty > 0 and isfinite(price) and price > 0):
             continue
         if fee is not None and (fee < 0 or not isfinite(fee)):
-            continue
+            fee = None
         side = "PAIR" if x.get("dir") in ("正T", "倒T") else "SELL" if sell > 0 else "BUY"
         symbol = re.fullmatch(r"(?:(sh|sz|bj))?([0-9]{6})(?:\.(sh|sz|bj))?", str(x["code"]).strip().lower())
         if not symbol or (symbol[1] and symbol[3] and symbol[1] != symbol[3]):
             continue
-        yield dict(code=symbol[2], side=side, qty=int(qty), price=price, fee=fee,
+        yield dict(source=str(x.get("source") or "unknown"), code=symbol[2], side=side, qty=int(qty), price=price, fee=fee,
                    dir=x.get("dir"), buy=x.get("buy"), sell=x.get("sell"), date=day,
                    buyDate=x.get("buyDate", day), sellDate=x.get("sellDate", day))
 
@@ -141,6 +146,7 @@ def _compare(book, actual):
 def build_daily_paper_attribution(book, *, vault_logs=None):
     authenticated = vault_logs is not None
     actual = list(_actual(vault_logs or [], book["date"]))
+    imported = sum(x["source"] == "broker_import" for x in actual)
     comparisons = list(_compare(book, actual)) if authenticated else []
     t = inventory_t(actual)
     marks = book["marks"]
@@ -167,7 +173,9 @@ def build_daily_paper_attribution(book, *, vault_logs=None):
         return round(a-b, 2) if a is not None and b is not None else None
     return dict(date=book["date"], rawSignals=book["raw"], allowed=book["passed"],
                 execution={k: book[k] for k in ("attempts", "denied", "statuses", "rejectionReasons", "orders")},
-                BrokerActual=dict(authenticated=authenticated, fills=actual, inventory_T=t),
+                BrokerActual=dict(authenticated=authenticated, fills=actual, inventory_T=t,
+                                  brokerImportedCount=imported, manualCount=len(actual)-imported,
+                                  brokerVerified=bool(actual) and imported == len(actual)),
                 comparison=comparisons, attribution=dict(
                     basis="CNY trades marked to close vs unchanged inventory; raw would-fill buys 100 shares each",
                     selection=selection, gate=delta(allowed, selection), gateRejected=len(book["denied"]),

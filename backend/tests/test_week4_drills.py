@@ -155,6 +155,67 @@ class Drills(unittest.TestCase):
                     self.assertEqual(flags["fallbackDiskBars"], int(flag == "fallbackDiskBars"))
                     self.assertIs(flags["staleBreadth"], flag == "staleBreadth")
 
+    def test_freeze_terminal_rejections_and_legacy(self):
+        signals = {"old": dict(BASE_SIG), "new": dict(SIG)}
+        bars = [BARS[0], dict(BARS[1], open=9.95)]
+        self.assertEqual(ledger.freeze_closed_signals(signals, {"600001": bars}, {}, as_of=DATES[1]), 1)
+        self.assertNotIn("frozenContractEval", signals["old"])
+        ce = signals["new"]["frozenContractEval"]
+        self.assertEqual(ce["fillStatus"], "SKIPPED_WEAK_AUCTION")
+        self.assertEqual(ledger.freeze_closed_signals(signals, {"600001": BARS}, {}, as_of=DATES[5]), 0)
+        self.assertIs(signals["new"]["frozenContractEval"], ce)
+
+    def test_freeze_requires_exact_anchor(self):
+        signals = {"new": dict(SIG, signalDate=BARS[1]["date"])}
+        bars = [BARS[0], *BARS[2:]]
+        self.assertEqual(ledger._find_anchor_idx(bars, BARS[1]["date"])[1], "prev_bar")
+        with patch.object(ledger, "_evaluate_signal_record") as evaluate:
+            self.assertEqual(ledger.freeze_closed_signals(signals, {"600001": bars}, {}, as_of=DATES[5]), 0)
+            evaluate.assert_not_called()
+        self.assertNotIn("frozenContractEval", signals["new"])
+
+    def test_freeze_waits_for_breadth_and_final_candle(self):
+        signals = {"s": dict(SIG)}
+        save_cached_symbol_bars("sh600001", BARS)
+        exit_date = evaluate_signal_contract(SIG, BARS)["exitDate"]
+        days = [day for day in DAYS if day["date"] <= exit_date]
+        with patch.object(ledger, "cn_now_str", return_value=exit_date + " 15:05:00") as clock, patch.object(
+                ledger, "load_saved_market_breadth") as breadth:
+            for partial in [[], days[:-1], days[:1] + days[2:]]:
+                breadth.return_value = {"days": partial}
+                self.assertEqual(ledger._freeze_cached(signals), 0)
+                self.assertNotIn("frozenContractEval", signals["s"])
+            breadth.return_value = {"days": days}
+            clock.return_value = exit_date + " 15:04:59"
+            self.assertEqual(ledger._freeze_cached(signals), 0)
+            clock.return_value = exit_date + " 15:05:00"
+            self.assertEqual(ledger._freeze_cached(signals), 1)
+            self.assertEqual(signals["s"]["frozenDataAsOf"], exit_date)
+
+    def test_snapshot_freezes_first_close(self):
+        self.save("strategy_ledger.json", dict(signals={"s": dict(SIG, ignitionSubtype="CONVERGED_WAIT")}))
+        self.save("market_breadth_ledger.json", dict(ok=True, days=DAYS, endDate=DAYS[-1]["date"]))
+        save_cached_symbol_bars("sh600001", BARS)
+        with patch.object(ledger, "STRATEGY_BASELINE_DATE", SIG["signalDate"]), patch.object(
+                ledger, "_ingest_node_engine_outputs_sync", return_value=0), patch.object(
+                ledger, "_ingest_ignition_signals", return_value=dict(ignitionAdded=0, bottomAdded=0)):
+            def snapshot():
+                asyncio.run(ledger.snapshot_strategies(fast_local_only=True, persist=True))
+                return json.loads((self.root / "strategy_ledger.json").read_text("utf8"))["signals"]["s"]
+
+            first = snapshot()
+            ce = first["frozenContractEval"]
+            self.assertTrue(ce["exitDate"])
+            save_cached_symbol_bars("sh600001", [dict(BARS[-1], date=str(date(2026, 7, 1)+timedelta(days=i)))
+                                                  for i in range(200)], replace=True)
+            self.assertEqual(snapshot(), first)
+            perf = asyncio.run(ledger._get_strategy_performance_locked(cache_only=True))
+            row = perf["records"][0]
+            self.assertEqual(row["contractEval"], ce)
+            sample = _samples([row], perf["trustGates"]["ignition"])
+            self.assertEqual((sample["liveVersionedClosedCount"], sample["meanNetPct"], sample["avgR"]),
+                             (1, ce["netReturnPct"], ce["rMultiple"]))
+
     def test_closed_contract_and_slid_window(self):
         ce = evaluate_signal_contract(SIG, BARS)
         self.assertTrue(ce["closed"])
@@ -230,6 +291,8 @@ class Drills(unittest.TestCase):
         self.save("historical_replay_ledger.json", dict(
             ok=True, actualTradingDays=681, dataProvenance=dict(point_in_time=True),
             records=[dict(signal(i, history), track="historical") for i in range(20)],
+            core2SlippageStressTest=[dict(slippageSidePct=.25, passLiveFloor=True, totalReturnPct=1,
+                                           sharpeRatio=.5, profitFactor=1.15)],
             capitalScaleTest=[dict(initialCapital=c, totalReturnPct=1, sharpeRatio=.5)
                               for c in (10000, 20000, 50000)]))
         self.save("latest.json", dict(tradeDate=target, dataProvenance=dict(degraded=False, as_of=target),
@@ -254,8 +317,8 @@ class Drills(unittest.TestCase):
         reports = []
         for i, row in enumerate(rows[:10]):
             book = daily_book(rows, paper, bars, days[:i+2])
-            fill = dict(date=live[i+1], code=row["code"], qty=100, buy=10.1, fee=5.01)
-            sells = [dict(date=live[i+1], code=o["code"], qty=o["shares"], sell=o["price"], fee=o["fee"])
+            fill = dict(source="broker_import", date=live[i+1], code=row["code"], qty=100, buy=10.1, fee=5.01)
+            sells = [dict(source="broker_import", date=live[i+1], code=o["code"], qty=o["shares"], sell=o["price"], fee=o["fee"])
                      for o in book["orders"] if o["side"] != "BUY"]
             report = build_daily_paper_attribution(book, vault_logs=[fill, *sells])
             reports.append(dict(report, accountId="alice", reviewed=True))
@@ -264,6 +327,15 @@ class Drills(unittest.TestCase):
         with patch.object(ledger, "cn_now_str", return_value=target + " 16:00:00"):
             result = evaluate_live_readiness(self.root)
             self.assertEqual(result["overallVerdict"], "READY_FOR_LIMITED_PILOT", result)
+            self.assertEqual(result["authorizedCandidates"],
+                             [dict(candidate="ignition.CONVERGED_WAIT", strategyVersion="ignition-v3")])
+            from backend.readiness_audit import _slippage_floor
+            tier = dict(slippageSidePct=.25, passLiveFloor=True, totalReturnPct=1, sharpeRatio=.5, profitFactor=1.15)
+            self.assertFalse(_slippage_floor({}, []))
+            self.assertFalse(_slippage_floor(dict(core2SlippageStressTest=[dict(tier, passLiveFloor=False)]), []))
+            self.assertFalse(_slippage_floor(dict(core2SlippageStressTest=[tier],
+                candidateSlippageStressTest={"ignition.CONVERGED_WAIT": [dict(tier, sharpeRatio=.49)]}),
+                ["ignition.CONVERGED_WAIT"]))
             eng, forward = result["engineeringGate"], result["forwardSampleGate"]
             self.assertEqual(eng["activeStrategies"], ["ignition"])
             self.assertTrue(eng["dataProvenance"]["degraded"])  # offline, yet current
@@ -333,12 +405,64 @@ class Drills(unittest.TestCase):
         self.assertEqual(sample["liveVersionedClosedCount"], 19)
         self.assertFalse(sample["passed"])
 
+    def test_review_route(self):
+        row = trade(1)
+        day = DATES[1]
+        book = daily_book([row], portfolio([row], freeze_l0_daily_proxy=False),
+                          {row["code"]: [dict(date=day, close=11)]}, PAPER_DAYS[:2])
+        fill = dict(date=day, code=row["code"], qty=100, buy=10.1, fee=5.01, source="manual")
+        path = self.root / "paper_broker_reconciliation.json"
+        user = dict(username="alice")
+        url = "/api/stock/paper_reconciliation"
+        audit = "/api/stock/readiness_audit"
+        body = dict(reviewed=True, totalAssets=50000)
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as c:
+                self.assertEqual((await c.get(audit)).status_code, 401)
+                self.assertEqual((await c.post(url, json=body)).status_code, 401)
+                with patch("backend.app._require_user", return_value=user), patch(
+                        "backend.app.load_user_vault", side_effect=lambda username: dict(
+                            ok=True, username=username, vault=dict(logs=[fill]))), patch(
+                        "backend.app.read_daily_paper", return_value=book), patch(
+                        "backend.reconciliation_store.cn_today_iso", return_value=day), patch(
+                        "backend.readiness_audit.evaluate_live_readiness", return_value={}) as evaluate:
+                    for invalid in (dict(body, reviewed=1), dict(body, totalAssets=True), dict(body, totalAssets=-1)):
+                        self.assertEqual((await c.post(url, json=invalid)).status_code, 400)
+                    self.assertFalse((await c.post(url, json=body)).json()["qualified"])
+                    self.assertFalse(path.exists())
+                    for _ in range(2):
+                        self.assertIn("no-store", (await c.get(audit)).headers["cache-control"])
+                    self.assertEqual(evaluate.call_count, 1)
+                    fill.update(source="broker_import", fee=None)
+                    self.assertFalse((await c.post(url, json=body)).json()["qualified"])
+                    self.assertFalse(path.exists())
+                    fill.update(fee=5, feeEstimated=True)
+                    self.assertFalse((await c.post(url, json=body)).json()["qualified"])
+                    fill.pop("feeEstimated")
+                    for fee in (5, 6):
+                        fill.update(fee=fee)
+                        res = await c.post(url, json=body)
+                        self.assertTrue(res.json()["qualified"], res.text)
+                        self.assertEqual(res.json()["reconciledDays"], 1)
+                    await c.get(audit)
+                    self.assertEqual(evaluate.call_count, 2)
+                    ledger.invalidate_strategy_perf_cache()
+                    await c.get(audit)
+                    self.assertEqual(evaluate.call_count, 3)
+                    before = path.read_bytes()
+                    user.update(username="bob")
+                    self.assertFalse((await c.post(url, json=body)).json()["qualified"])
+                    self.assertEqual(before, path.read_bytes())
+                    self.assertEqual(len(json.loads(before)["reports"]), 1)
+        asyncio.run(run())
+
     def test_broker_fees_and_account_isolation(self):
         row = trade(1)
         book = daily_book([row], portfolio([row], freeze_l0_daily_proxy=False),
                           {row["code"]: [dict(date=DATES[1], close=11)]}, PAPER_DAYS[:2])
         for px, net, slip in [(10.1, 84.99, 1.), (9.95, 99.99, -.5)]:
-            fill = dict(date=DATES[1], code=row["code"], qty=100, buy=px, fee=5.01)
+            fill = dict(source="broker_import", date=DATES[1], code=row["code"], qty=100, buy=px, fee=5.01)
             report = build_daily_paper_attribution(book, vault_logs=[fill])
             cmp, = report["comparison"]
             self.assertEqual([cmp[k] for k in ("vsPaperSlipPct", "vsEligibleSlipPct",
@@ -349,11 +473,14 @@ class Drills(unittest.TestCase):
                 "selection", "gate", "execution", "sizingAndExits", "manual")), net)
         self.assertFalse(build_daily_paper_attribution(book)["BrokerActual"]["fills"])
         report.update(accountId="alice", reviewed=True)
+        manual = build_daily_paper_attribution(book, vault_logs=[dict(fill, source="manual")])
+        manual.update(accountId="alice", reviewed=True)
+        self.assertFalse(manual["BrokerActual"]["brokerVerified"])
         other = dict(report, accountId="bob")
         missing = build_daily_paper_attribution(book, vault_logs=[dict(fill, fee=None)])
         missing.update(accountId="alice", reviewed=True)
         path = self.root / "paper_broker_reconciliation.json"
-        for reports, count in [([other, missing], 0), ([report, report, other, missing], 1)]:
+        for reports, count in [([manual], 0), ([other, missing], 0), ([report, report, other, missing], 1)]:
             path.write_text(json.dumps(dict(accountId="alice", reports=reports)), encoding="utf8")
             self.assertEqual(_reconciled_days(self.root, DATES[1])[0], count)
 

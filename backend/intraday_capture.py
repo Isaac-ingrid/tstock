@@ -3,14 +3,13 @@ Times are Shanghai offset-aware end-of-observation stamps. No daily OHLC accepte
 """
 import json
 import os
-from contextlib import contextmanager
+from .storage import file_lock as _stream_lock
 from .auction_execution import cents
 import math
 import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from threading import Lock
 from .storage import resolve_data_dir
 from .trade_calendar import is_trade_day, next_trade_day
 
@@ -20,7 +19,6 @@ CN = timezone(timedelta(hours=8))
 NUMERIC = {"price", "amount", "vwap", "bid1", "ask1", "netFlow30m"}
 LIMITS = {"limitUpPrice", "limitDownPrice"}
 FIELDS = NUMERIC | {"signalDate", "code", "point", "sourceAt", "flowStart", "flowEnd"}
-_LOCK = Lock()
 
 
 def _target(signal_date, code, point):
@@ -66,25 +64,6 @@ def validate_snapshot(row, *, now=None):
                 and cents(row["price"]) == cents(price) == cents(row[key]) > 0):
             return dict(row, limitSide=side, spread=None)
     raise ValueError("invalid or unverified limit quote")
-
-
-@contextmanager
-def _stream_lock(path):
-    with _LOCK, path.with_suffix(".lock").open("a+b") as handle:
-        handle.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def _file(day, code, data_dir):
@@ -136,4 +115,7 @@ def capture(row, *, data_dir=None, now=None):
 
 
 if __name__ == "__main__":
-    print(json.dumps(capture(json.load(sys.stdin))))
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--now", type=datetime.fromisoformat)
+    print(json.dumps(capture(json.load(sys.stdin), now=parser.parse_args().now)))

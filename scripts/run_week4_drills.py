@@ -42,6 +42,8 @@ def main():
     engineering["checks"].update(drills=all(runs.values()), unchanged=bool(before and before == after))
     engineering["passed"] = engineering["passed"] and all(engineering["checks"].values())
     report["overallVerdict"] = verdict(engineering["passed"], forward["passed"])
+    if report["overallVerdict"] != "READY_FOR_LIMITED_PILOT":
+        report["authorizedCandidates"] = []
     print(json.dumps(report, ensure_ascii=False, allow_nan=False))
     print("策略                   新闭环  日数  标的  遗留  否决  等级  建议R/今日R", file=sys.stderr)
     for name, s in forward.get("strategies", {}).items():

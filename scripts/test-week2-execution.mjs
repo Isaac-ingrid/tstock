@@ -69,6 +69,7 @@ test('PerfPage renders a new replay and an old payload with no extension fields'
   const deps = { react: React, '../services/api.js': { loadLocalTrackedCodes: () => [] },
     '../services/risk.js': { SYSTEM_VIOLATION_TAGS: new Set() },
     '../services/utils.js': { f2: n => Number(n).toFixed(2) },
+    '../components/ReconciliationCard.jsx': () => null,
     '../components/board/boardShared.jsx': { BoardStockActions: () => null } };
   new Function('exports', 'require', result.code)(exports, name => deps[name] ?? require(name));
   const file = new URL('../data/historical_replay_ledger.json', import.meta.url);

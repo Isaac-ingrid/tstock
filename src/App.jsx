@@ -530,9 +530,11 @@ export default function App() {
   }, []);
   const refreshVault = useCallback(() => setTimeout(() => handleRefreshRef.current?.(true), 200), []);
   const signature = useMemo(() => JSON.stringify({
-    pool: pool.map(({ code, name, shares, cost, stopPrice, tier, memo, strategyTag, hybk, planStrategy, unclosedTQty,
-      entryDate, initialCost, tp1FilledQty, tp1FilledAt, effectiveStop }) =>
-      [code, name, shares, cost, stopPrice, tier, memo, strategyTag, hybk, planStrategy, unclosedTQty, entryDate, initialCost, tp1FilledQty, tp1FilledAt, effectiveStop]),
+    pool: pool.map(({ code, name, shares, cost, stopPrice, tier, memo, strategyTag, hybk, planStrategy, strategyVersion,
+      ignitionMeta, ignitionSubtype, unclosedTQty, entryDate, initialCost, tp1FilledQty, tp1FilledAt, effectiveStop }) =>
+      [code, name, shares, cost, stopPrice, tier, memo, strategyTag, hybk, planStrategy, strategyVersion,
+        ignitionMeta?.stage, ignitionMeta?.subType, ignitionMeta?.ignitionSubtype, ignitionSubtype,
+        unclosedTQty, entryDate, initialCost, tp1FilledQty, tp1FilledAt, effectiveStop]),
     tradeLogs, tails: tailActives.map(t => [t.id, t.shares, t.cost, t.buyDate]), snapshots,
     eodArchives, posRules, initialCapital, availableCash,
   }), [pool, tradeLogs, tailActives, snapshots, eodArchives, posRules, initialCapital, availableCash]);
@@ -681,8 +683,8 @@ export default function App() {
     }
   }, []);
 
-  const { liveSentiment, setLiveSentiment, strategyTrustGates, setStrategyTrustGates, trustGateMeta, sentimentMeta } =
-    useRiskFeeds(canEnterWorkbench, fetchContract);
+  const { readinessAudit, readinessMeta, liveSentiment, setLiveSentiment, strategyTrustGates, setStrategyTrustGates, trustGateMeta, sentimentMeta } =
+    useRiskFeeds(canEnterWorkbench, fetchContract, authState.authenticated && (currentUser?.username || false));
 
   /* 注册全局图表自愈装载器与 Toast 分发器 */
   useEffect(() => {
@@ -1471,11 +1473,14 @@ export default function App() {
 
       const cand = resolved.candidate;
       const code6 = riskCode(cand.code);
+      // Stamp new plans at ingestion using contract_versioning.stamp's production revisions.
+      const strategyVersion = meta?.strategyVersion ??
+        (meta?.strategy === 'ignition' ? 'ignition-v3' : meta?.strategy + '-v2');
       const hybk = stockRiskSector(meta) || stockRiskSector(cand);
       const curList = poolRef.current || [];
       const nextStopPx = meta?.stopPrice > 0 ? Number((+meta.stopPrice).toFixed(2)) : 0;
       if (curList.some(s => String(s.code).padStart(6, '0') === code6)) {
-        if (nextStopPx > 0 || meta?.strategyTag || hybk) {
+        if (nextStopPx > 0 || meta?.strategyTag || meta?.strategy || hybk) {
           setPool(prev => {
             const updated = prev.map(st => {
               if (String(st.code).padStart(6, '0') !== code6) return st;
@@ -1485,7 +1490,7 @@ export default function App() {
                 ...(meta?.targetPrice > 0 ? { tp1: Number((+meta.targetPrice).toFixed(2)) } : {}),
                 ...(meta?.targetPrice2 > 0 ? { tp2: Number((+meta.targetPrice2).toFixed(2)) } : {}),
                 ...(meta?.strategyTag ? { strategyTag: meta.strategyTag } : {}),
-                ...(meta?.strategy ? { planStrategy: meta.strategy } : {}),
+                ...(meta?.strategy ? { planStrategy: meta.strategy, strategyVersion } : {}),
                 ignitionMeta: { ...(st.ignitionMeta || {}), ...(meta || {}) },
               };
             });
@@ -1541,7 +1546,7 @@ export default function App() {
         tier: meta?.tier || 'short',
         p: 'day',
         ...(meta?.strategyTag ? { strategyTag: meta.strategyTag } : {}),
-        ...(meta?.strategy ? { planStrategy: meta.strategy } : {}),
+        ...(meta?.strategy ? { planStrategy: meta.strategy, strategyVersion } : {}),
         ...(enrichedMeta ? { ignitionMeta: enrichedMeta } : {}),
       };
 
@@ -1592,6 +1597,7 @@ export default function App() {
                 poolTag: st.poolTag || working.poolTag,
                 strategyTag: st.strategyTag || working.strategyTag,
                 planStrategy: st.planStrategy || working.planStrategy,
+                strategyVersion: st.strategyVersion || working.strategyVersion,
                 ignitionMeta: st.ignitionMeta || working.ignitionMeta,
                 memo: st.memo || working.memo,
                 unclosedTQty: st.unclosedTQty ?? working.unclosedTQty,
@@ -1707,7 +1713,7 @@ export default function App() {
     const dailyRisk = order.dailyRisk ?? (order.kind === 'sell' ? null :
       dailyRiskContext(tradeLogsRef.current, todayStr(), '', '', 0));
     const result = checkPreTrade({ ...order, ...account, dailyRisk, now: Date.now(),
-      pilotMode: posRules?.pilotMode === true,
+      readinessAudit, readinessMeta, pilotMode: Boolean(posRules?.pilotMode),
       quoteStale: isStale, conflict: vaultStatus.conflict || !vaultStatus.ready || Boolean(vaultStatus.error),
       sentiment: liveSentiment, trustGates: strategyTrustGates, wbLatest, trustGateMeta, sentimentMeta, posRules });
     if (!result.ok) toastErr(result.reason);
@@ -2356,7 +2362,7 @@ export default function App() {
       });
       return {
         eventId: r.eventId || newEventId(), source: 'broker_import', id: baseId + idx,
-        brokerLegs: r.brokerLegs, rawTime: r.rawTime,
+        brokerLegs: r.brokerLegs, rawTime: r.rawTime, feeEstimated: r.feeEstimated || r.fee == null,
         date: r.date,
         time: r.time || '10:00',
         code: code6,
@@ -2857,6 +2863,7 @@ export default function App() {
         {activeTab === 'tabPerf' && (
           <div className="tab-panel-active">
           <PerfPage
+            totalAssets={totalAssets}
             tradeLogs={tradeLogs}
             pool={pool}
             onAddStock={handleAddStockByQuery}
