@@ -1,4 +1,5 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
+import ModalLayer from './ModalLayer.jsx';
 import StockCard from './StockCard.jsx';
 import BattleCardGrid from './BattleCardGrid.jsx';
 import PositionRiskBar, {
@@ -24,7 +25,19 @@ import { holidayReminderForRules } from '../services/risk.js';
 const balance = amount => money(amount).replace('+', '');
 const RECLAIM_POOL_KEY = 't-reclaim-watch-v1';
 
+function DetailLayer({ narrow, onClose, children }) {
+  if (narrow) {
+    return (
+      <ModalLayer className="battle-sheet" label="单票作战面板" onClose={onClose}>
+        {children}
+      </ModalLayer>
+    );
+  }
+  return children;
+}
+
 export default function ConsoleSection({
+  isActive = true,
   pool = [],
   entryLimit,
   tailActives = [],
@@ -70,6 +83,7 @@ export default function ConsoleSection({
   const [groupTab, setGroupTab] = useState('all'); // 'all' | 'holding' | 'watch'
   const [tierFilter, setTierFilter] = useState('all'); // 'all' | 'long' | 'short'
   const [expandedCode, setExpandedCode] = useState(''); // 点击卡片才展开对应完整做T详情面板
+  const [narrow, setNarrow] = useState(false);
   const [expandAll, setExpandAll] = useState(false);
   const [internalPosRules, setInternalPosRules] = useState(() => loadPosRules());
   const [calTick, setCalTick] = useState(0);
@@ -199,12 +213,17 @@ export default function ConsoleSection({
     }
   };
 
-  // 当外部（如 TopNav 胶囊、起爆/连板/战绩/账户/台账跳转）明确选中某只标的时，确保其不被当前分组过滤隐藏并同步展开面板
+  // 仅在定位标的时同步筛选，行情轮询刷新同一股票时保留手动筛选。
+  const lastSelection = useRef('');
   useEffect(() => {
-    if (!activeStockCode) return;
+    if (!activeStockCode || !isActive) {
+      lastSelection.current = '';
+      return;
+    }
     const code6 = String(activeStockCode).padStart(6, '0');
     const matched = pool.find((s) => String(s.code).padStart(6, '0') === code6);
-    if (!matched) return;
+    if (!matched || lastSelection.current === code6) return;
+    lastSelection.current = code6;
     const hasPos = posCalc(matched).hasPos;
     if ((groupTab === 'holding' && !hasPos) || (groupTab === 'watch' && hasPos)) {
       setGroupTab('all');
@@ -216,7 +235,7 @@ export default function ConsoleSection({
     if (expandedCode) {
       setExpandedCode(code6);
     }
-  }, [activeStockCode, pool]);
+  }, [activeStockCode, pool, isActive]);
 
   // 当前展开详情抽屉的标的被移除时，自动关闭详情抽屉
   useEffect(() => {
@@ -225,19 +244,26 @@ export default function ConsoleSection({
     if (!exists) setExpandedCode('');
   }, [pool, expandedCode]);
 
-  // 支持按 Escape 收起底部完整详情面板
+  // 窄屏交给原生对话框管理焦点和 Escape，宽屏保留网格交互。
   useEffect(() => {
-    if (!expandedCode || typeof window === 'undefined') return undefined;
-    const onKeyDown = (e) => {
-      if (e.key !== 'Escape') return;
-      const tag = (document.activeElement?.tagName || '').toLowerCase();
-      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
-      if (document.querySelector('[role="dialog"], dialog[open]')) return;
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const desktop = window.matchMedia('(min-width: 1080px)');
+    const syncWidth = () => setNarrow(!desktop.matches);
+    syncWidth();
+    desktop.addEventListener('change', syncWidth);
+    return () => desktop.removeEventListener('change', syncWidth);
+  }, []);
+
+  useEffect(() => {
+    if (!isActive || narrow || !expandedCode || expandAll) return;
+    const onKeyDown = e => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (document.querySelector('dialog[open], [role="dialog"], .modal-mask')) return;
       setExpandedCode('');
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [expandedCode]);
+  }, [isActive, narrow, expandedCode, expandAll]);
 
   // 资金隔离测算 (70% 长线底仓做T池 vs 30% 短线/尾盘机动池)
   const totalAssetsNum = Number(totalAssets);
@@ -358,15 +384,7 @@ export default function ConsoleSection({
     const next = expandedCode === code6 ? '' : code6;
     setExpandAll(false);
     setExpandedCode(next);
-    if (next && onSelectStock) {
-      onSelectStock(next);
-    }
-    if (next) {
-      setTimeout(() => {
-        const el = document.getElementById(`detailDrawer_${next}`);
-        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }, 80);
-    }
+    if (next) onSelectStock?.(next, { preserveScroll: true });
   };
 
   const expandedStock = useMemo(() => {
@@ -744,70 +762,72 @@ export default function ConsoleSection({
       )}
 
       {/* ===== 点击卡片后展开的完整做T执行面板 ===== */}
-      {!expandAll && expandedStock && (
-        <div id={`detailDrawer_${String(expandedStock.code).padStart(6, '0')}`} className="battle-detail-drawer">
-          <div className="bdd-bar">
-            <div className="bdd-title">
-              <span>📋 完整作战面板：</span>
-              <b>{expandedStock.name}</b>
-              <span className="bdd-code">{String(expandedStock.code).padStart(6, '0')}</span>
+      {isActive && !expandAll && expandedStock && (
+        <DetailLayer narrow={narrow} onClose={() => setExpandedCode('')}>
+          <aside id={`detailDrawer_${expandedCode}`} className="battle-detail-drawer" aria-label="单票作战面板">
+            <div className="bdd-bar">
+              <div className="bdd-title">
+                <b>{expandedStock.name}</b>
+                <span className="bdd-code">{String(expandedStock.code).padStart(6, '0')}</span>
+              </div>
+              <div className="bdd-acts">
+                <button
+                  type="button"
+                  className="mini"
+                  onClick={() => onJumpDiagnosis && onJumpDiagnosis(expandedStock.code)}
+                >
+                  个股快诊
+                </button>
+                <button
+                  type="button"
+                  className="mini"
+                  onClick={() => onJumpIgnition && onJumpIgnition(expandedStock.code)}
+                >
+                  起爆体检
+                </button>
+                <button
+                  type="button"
+                  className="mini primary"
+                  onClick={() => setExpandedCode('')}
+                >
+                  收起详情
+                </button>
+              </div>
             </div>
-            <div className="bdd-acts">
-              <button
-                type="button"
-                className="mini"
-                onClick={() => onJumpDiagnosis && onJumpDiagnosis(expandedStock.code)}
-              >
-                🩺 全景诊股
-              </button>
-              <button
-                type="button"
-                className="mini"
-                onClick={() => onJumpIgnition && onJumpIgnition(expandedStock.code)}
-              >
-                🚀 起爆体检
-              </button>
-              <button
-                type="button"
-                className="mini primary"
-                onClick={() => setExpandedCode('')}
-              >
-                ✕ 收起详情
-              </button>
-            </div>
-          </div>
 
-          <div id="pool" data-view="all">
-            <StockCard
-              key={expandedStock.code}
-              stock={expandedStock}
-              index={pool.indexOf(expandedStock)}
-              isCur={true}
-              tradeLogs={tradeLogs}
-              tiltState={tiltState}
-              sentiment={sentiment}
-              wbLatest={wbLatest}
-              trustGates={trustGates}
-              availableCash={cash}
-              posRules={posRules}
-              totalAssets={totalAssetsNum}
-              totalMktVal={totalMktVal}
-              allowedCapPct={allowedCapPct}
-              holidayReminder={holidayReminder}
-              isTailAlertTime={isTailAlertTime}
-              simTailAlert={simTailAlert}
-              onUpdateStock={onUpdateStock}
-              onBuyStock={onBuyStock}
-              onRemoveStock={onRemoveStock}
-              onOpenQuickT={onOpenQuickT}
-              onOpenReason={onOpenReason}
-              onRefreshSingle={onRefreshSingle}
-              onCopySinglePlan={onCopySinglePlan}
-              fastRefresh={fastRefresh}
-              onToggleFastRefresh={onToggleFastRefresh}
-            />
-          </div>
-        </div>
+            {/* ChartCanvas 已监听容器 ResizeObserver，切股时仅重建详情内容。 */}
+            <div key={expandedCode} id="pool" data-view="all">
+              <StockCard
+                key={expandedStock.code}
+                stock={expandedStock}
+                index={pool.indexOf(expandedStock)}
+                isCur={true}
+                tradeLogs={tradeLogs}
+                tiltState={tiltState}
+                sentiment={sentiment}
+                wbLatest={wbLatest}
+                trustGates={trustGates}
+                availableCash={cash}
+                posRules={posRules}
+                totalAssets={totalAssetsNum}
+                totalMktVal={totalMktVal}
+                allowedCapPct={allowedCapPct}
+                holidayReminder={holidayReminder}
+                isTailAlertTime={isTailAlertTime}
+                simTailAlert={simTailAlert}
+                onUpdateStock={onUpdateStock}
+                onBuyStock={onBuyStock}
+                onRemoveStock={onRemoveStock}
+                onOpenQuickT={onOpenQuickT}
+                onOpenReason={onOpenReason}
+                onRefreshSingle={onRefreshSingle}
+                onCopySinglePlan={onCopySinglePlan}
+                fastRefresh={fastRefresh}
+                onToggleFastRefresh={onToggleFastRefresh}
+              />
+            </div>
+          </aside>
+        </DetailLayer>
       )}
 
       {/* 全部展开模式 */}

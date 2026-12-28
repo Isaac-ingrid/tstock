@@ -438,6 +438,25 @@ function QuickTModalInner({
         : Math.max(100, Math.floor((baseTQty * sizing.effectiveR) / 100) * 100)
       : baseTQty;
 
+
+  const bodyRef = React.useRef(null);
+  useEffect(() => {
+    if (riskGate && bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [riskGate]);
+
+  const fee = isDirectBuy ? feeBuy : isDirectSell ? feeSell : feeT;
+  const amount = isDirectBuy ? buyAmt + feeBuy : isDirectSell ? netCash : netDiffT;
+  const netProfit = isDirectSell ? netProfitSell : netDiffT;
+  const lotBase = isDirectBuy ? sizing.recommendedShares : todayT.sellableShares;
+  const half = Math.floor(lotBase / 200) * 100;
+  const buyField = (
+    <label>
+      {isDirectSell ? '买入成本价' : '买入成交价'}（元）
+      <input type="number" inputMode="decimal" step="0.01" value={buyPx}
+        onChange={e => setBuyPx(e.target.value)} />
+    </label>
+  );
+
   return (
     <ModalLayer label="已成交记账" onClose={onClose}>
       <div className="modal-box quickt-modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: '470px' }}>
@@ -447,7 +466,20 @@ function QuickTModalInner({
           </h3>
           <button className="modal-close" aria-label="关闭已成交记账" onClick={onClose}>×</button>
         </div>
-        <div className="modal-bd">
+        <div className="modal-bd" ref={bodyRef}>
+          {riskGate && (
+            <RiskConfirmCard
+              title={`⚠️ 盘前纪律红线确认 · ${stock.name || stock.code}`}
+              hardErrors={riskGate.hardErrors}
+              warnings={riskGate.warnings}
+              onCancel={() => setRiskGate(null)}
+              onConfirmOverride={() => {
+                const p = riskGate.pendingPayload;
+                setRiskGate(null);
+                if (p) onConfirm(p);
+              }}
+            />
+          )}
           {isTiltLocked && (
             <div style={{
               padding: '8px 11px',
@@ -531,8 +563,67 @@ function QuickTModalInner({
             </div>
           )}
 
-          {/* 四向操作选项卡（窄屏下自动切换为 2×2 大拇指网格） */}
-          <div className="modal-dir-tabs qt-dir-tabs" style={{ display: 'flex', gap: '6px', marginBottom: '14px' }}>
+          {isDirectBuy && preBuyHolidayGuard.willExceedCap && (
+            <div
+              style={{
+                marginTop: '10px',
+                padding: '8px 11px',
+                borderRadius: '7px',
+                background: 'var(--warn-bg)',
+                border: '1px solid var(--warn)',
+                color: 'var(--warn-d)',
+                fontSize: '11.5px',
+                lineHeight: 1.55,
+              }}
+            >
+              <div>
+                🟨 <b>节前控仓黄牌：</b>距<b>{preBuyHolidayGuard.holidayName}</b>（连休
+                {preBuyHolidayGuard.closedDays}天）仅剩 <b>{preBuyHolidayGuard.remainingTradeDays}</b> 个交易日，
+                买后总仓将由 <b>{preBuyHolidayGuard.beforePosPct.toFixed(1)}%</b> 升至{' '}
+                <b>{preBuyHolidayGuard.afterPosPct.toFixed(1)}%</b>，超{preBuyHolidayGuard.capSourceLabel}{' '}
+                <b>{preBuyHolidayGuard.overPct}%</b>。
+              </div>
+              <div style={{ marginTop: '4px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', color: 'var(--warn-d)' }}>
+                <span>{preBuyHolidayGuard.safeCapHint}</span>
+                {preBuyHolidayGuard.maxSafeShares >= 100 && (
+                  <button
+                    type="button"
+                    className="qt-chip"
+                    style={{ background: 'var(--warn-bg)', borderColor: 'var(--warn)', color: 'var(--warn-d)', fontWeight: 700 }}
+                    onClick={() => setQty(preBuyHolidayGuard.maxSafeShares)}
+                  >
+                    按节前上限 ({preBuyHolidayGuard.maxSafeShares}股)
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {!isDirectBuy && (todayT.sellableShares <= 0 || q > todayT.sellableShares) && (
+            <div role="alert" className="qt-warning">
+              T+1 可卖不足 · 可卖 {todayT.sellableShares} 股，锁定 {todayT.t1LockedShares} 股。
+              {isDirectSell ? '请核对卖出数量。' : '无法完成当日做T闭环。'}
+            </div>
+          )}
+          {!isDirectBuy && todayT.t1LockedShares > 0 && q <= todayT.sellableShares && todayT.sellableShares > 0 && (
+            <div className="qt-warning">T+1 今日新买锁仓 {todayT.t1LockedShares} 股</div>
+          )}
+          {!isDirectBuy && b > 0 && s > 0 && q > 0 && netProfit < 0 && (
+            <div role="alert" className="qt-warning">扣费后亏损 ¥{f2(-netProfit)}，请核对成交价和股数。</div>
+          )}
+          {!isDirectSell && sizing.effectiveR <= 0 && (
+            <div role="alert" className="qt-warning">
+              0R 暂停新开仓和做T · {sizing.rPolicy?.reason || '仅可直接减仓'}
+              {isDirectBuy && <button type="button" className="qt-chip" onClick={() => setQty(0)}>归零</button>}
+            </div>
+          )}
+          {isDirectBuy && qtyRisk.exceedsEffectiveR && (
+            <div role="alert" className="qt-warning">本单风险 {qtyRisk.actualRiskR}R 超出准入上限 {sizing.effectiveR}R</div>
+          )}
+          {isDirectBuy && preBuyDisciplineGuard.needsConfirm && (
+            <div role="alert" className="qt-warning">{preBuyDisciplineGuard.violations.join('；')}</div>
+          )}
+          <div className="modal-dir-tabs qt-dir-tabs">
             <button
               type="button"
               disabled={isVirtualTailOnly}
@@ -552,7 +643,7 @@ function QuickTModalInner({
                 setSellPx(((+stock.price || 0) * 1.02).toFixed(2));
               }}
             >
-              {isVirtualTailOnly || isTiltLocked ? '🔒 正T' : '🟢 正T'}
+              {isVirtualTailOnly || isTiltLocked ? '🔒 正T' : '正T'}
             </button>
             <button
               type="button"
@@ -573,7 +664,7 @@ function QuickTModalInner({
                 setBuyPx(((+stock.price || 0) * 0.98).toFixed(2));
               }}
             >
-              {isVirtualTailOnly ? '🔒 倒T' : '🔴 倒T'}
+              {isVirtualTailOnly ? '🔒 倒T' : '倒T'}
             </button>
             <button
               type="button"
@@ -606,7 +697,7 @@ function QuickTModalInner({
                 }
               }}
             >
-              {isVirtualTailOnly || isTiltLocked ? '🔒 禁买' : '📥 买入 (建/加)'}
+              {isVirtualTailOnly || isTiltLocked ? '🔒 禁买' : '买入'}
             </button>
             <button
               type="button"
@@ -624,446 +715,297 @@ function QuickTModalInner({
                 if (stock.cost) setBuyPx(String(stock.cost));
               }}
             >
-              📤 卖出 (减/清)
+              卖出
             </button>
           </div>
 
-          {isDirectBuy ? (
-            /* ===== 直接买入 (建仓 / 加仓) 界面 ===== */
-            <div>
-              <div style={{
-                padding: '8px 12px', background: 'var(--surface2)', borderRadius: '7px',
-                fontSize: '12px', marginBottom: '12px', color: 'var(--sub)', lineHeight: 1.6
-              }}>
-                {totalHeld > 0 ? (
-                  <>
-                    💼 当前持仓: <b>{totalHeld} 股</b> ｜ 成本均价: <b>¥{f2(stock.cost || 0)}</b> ｜ 市值: <b>¥{money(totalHeld * (+stock.price || 0))}</b>
-                    <div style={{ fontSize: '11px', color: 'var(--mute)', marginTop: '2px' }}>
-                      💡 买入后系统将自动进行加权平均计算，扣减可用现金并实时更新持仓均价。
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    💼 当前持仓: <b>0 股（空仓待建仓）</b>
-                    <div style={{ fontSize: '11px', color: 'var(--mute)', marginTop: '2px' }}>
-                      🎯 录入首次买入成交价与买入股数，确认后直接生成该标的初始底仓并扣减现金。
-                    </div>
-                  </>
-                )}
-              </div>
+          <div className="qt-price-grid">
+            {dir === '正T' && buyField}
+            {!isDirectBuy && (
+              <label>卖出成交价（元）
+                <input type="number" inputMode="decimal" step="0.01" value={sellPx}
+                  onChange={e => setSellPx(e.target.value)} />
+              </label>
+            )}
+            {dir !== '正T' && buyField}
+            <label>成交股数
+              <input type="number" inputMode="numeric" step="100" value={qty}
+                onChange={e => setQty(e.target.value)} />
+            </label>
+          </div>
+          <div className="qt-quick-chips qt-lots">
+            {[100, 200].map(n => (
+              <button key={n} type="button" className="qt-chip" onClick={() => setQty(n)}>{n}股</button>
+            ))}
+            {half > 0 && (
+              <button type="button" className="qt-chip" onClick={() => setQty(half)}>
+                {isDirectBuy ? '建议半仓' : '半仓'}
+              </button>
+            )}
+            {lotBase > 0 && (
+              <button type="button" className="qt-chip" onClick={() => setQty(lotBase)}>
+                {isDirectBuy ? '建议全仓' : '全仓'}
+              </button>
+            )}
+            {!isDirectSell && !isDirectBuy && (
+              <button type="button" className="qt-chip accent" onClick={() => setQty(suggestTQty)}>
+                建议T仓 {suggestTQty}
+              </button>
+            )}
+          </div>
+          <div className="qt-summary" aria-live="polite">
+            <span>费用 ¥{f2(fee)}</span>
+            <b>{isDirectBuy ? '净支出' : isDirectSell ? '净回款' : '净盈亏'} ¥{f2(amount)}</b>
+            <span>可卖 {todayT.sellableShares} 股</span>
+          </div>
 
-              <div className="qt-price-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '10px' }}>
-                <div className="fld">
-                  <label style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span>买入成交价 (元)</span>
-                  </label>
-                  <input
-                    type="number" inputMode="decimal" step="0.01" value={buyPx}
-                    onChange={e => setBuyPx(e.target.value)}
-                    placeholder="买入价"
-                    style={{ width: '100%', minHeight: '34px', padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--line)' }}
-                  />
-                  <div className="qt-quick-chips">
-                    {stock.price ? (
-                      <button
-                        type="button"
-                        className="qt-chip"
-                        onClick={() => setBuyPx(String(stock.price))}
-                      >
-                        现价 {f2(stock.price)}
-                      </button>
-                    ) : null}
-                    {c && c.inA > 0 ? (
-                      <button
-                        type="button"
-                        className="qt-chip buy"
-                        onClick={() => setBuyPx(f2(c.inA))}
-                      >
-                        低吸 {f2(c.inA)}
-                      </button>
-                    ) : null}
-                    {stock.prevClose ? (
-                      <button
-                        type="button"
-                        className="qt-chip"
-                        onClick={() => setBuyPx(f2(stock.prevClose))}
-                      >
-                        昨收 {f2(stock.prevClose)}
-                      </button>
-                    ) : null}
-                  </div>
-                </div>
-
-                <div className="fld">
-                  <label style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span>买入股数 (股)</span>
-                    <span style={{ color: 'var(--sub)' }}>{totalHeld > 0 ? `已有:${totalHeld}` : '建仓'}</span>
-                  </label>
-                  <input
-                    type="number" inputMode="numeric" step="100" value={qty}
-                    onChange={e => setQty(e.target.value)}
-                    placeholder="买入股数"
-                    style={{ width: '100%', minHeight: '34px', padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--line)' }}
-                  />
-                  <div className="qt-quick-chips">
-                    {sizing.rPolicy?.hasContext && sizing.effectiveR <= 0 && (
-                      <button
-                        type="button"
-                        className="qt-chip"
-                        style={{ background: 'var(--risk-bg)', color: 'var(--risk-d)', borderColor: 'var(--risk-b)', fontWeight: 700 }}
-                        title={sizing.rPolicy.reason || '当前市场门禁与策略可信度建议暂停新开仓'}
-                        onClick={() => setQty(0)}
-                      >
-                        🛑 0R观望(0)
-                      </button>
-                    )}
-                    {sizing.recommendedShares >= 100 && (
-                      <button
-                        type="button"
-                        className="qt-chip buy"
-                        title={`按单笔风险 ${sizing.riskPct}% (1R=¥${money(sizing.oneRAmount)}) 与 ${sizing.limitingLabel} 计算建议整手`}
-                        onClick={() => setQty(sizing.recommendedShares)}
-                      >
-                        {sizing.rPolicy?.hasContext && sizing.effectiveR < 1.0
-                          ? `${sizing.effectiveR}R准入(${sizing.recommendedShares})`
-                          : `1R定仓(${sizing.recommendedShares})`}
-                      </button>
-                    )}
-                    {sizing.halfRShares >= 100 && sizing.halfRShares !== sizing.recommendedShares && (
-                      <button
-                        type="button"
-                        className="qt-chip"
-                        onClick={() => setQty(sizing.halfRShares)}
-                      >
-                        0.5R试错({sizing.halfRShares})
-                      </button>
-                    )}
-                    {sizing.rPolicy?.hasContext &&
-                      sizing.effectiveR < 1.0 &&
-                      Math.min(sizing.oneRShares, sizing.maxAllowedShares) >= 100 &&
-                      Math.min(sizing.oneRShares, sizing.maxAllowedShares) !== sizing.recommendedShares && (
-                        <button
-                          type="button"
-                          className="qt-chip"
-                          title="未折算的原始 1.0R 满额参考手数（超当前准入系数时提交需二次确认）"
-                          onClick={() => setQty(Math.min(sizing.oneRShares, sizing.maxAllowedShares))}
-                        >
-                          满1R参考({Math.min(sizing.oneRShares, sizing.maxAllowedShares)})
-                        </button>
-                      )}
-                    {(sizing.dipsIntoTailAmmo || qtyRisk.qtyDipsIntoTailAmmo) && sizing.safePreTailShares >= 100 && (
-                      <button
-                        type="button"
-                        className="qt-chip"
-                        title={`保留 ${sizing.tailReservePct}% 尾盘隔夜机动弹药后的安全可买股数`}
-                        onClick={() => setQty(sizing.safePreTailShares)}
-                      >
-                        留尾盘金({sizing.safePreTailShares})
-                      </button>
-                    )}
-                    {(sizing.recommendedShares < 100 ? [100, 500, 1000] : [100]).map(n => (
-                      <button
-                        key={n}
-                        type="button"
-                        className="qt-chip"
-                        onClick={() => setQty(n)}
-                      >
-                        +{n}
-                      </button>
-                    ))}
-                    {totalHeld > 0 && (
-                      <button
-                        type="button"
-                        className="qt-chip"
-                        onClick={() => setQty(totalHeld)}
-                      >
-                        +1倍仓
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* 建仓契约硬止损锚点 + 1R 以损定仓实时风险标尺 */}
-              <div
-                style={{
-                  padding: '8px 11px',
-                  marginBottom: '10px',
-                  borderRadius: '7px',
-                  background: 'var(--surface)',
-                  border: '1px solid var(--line2)',
-                  fontSize: '11.5px',
-                  lineHeight: 1.55,
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
-                  <span>
-                    <b style={{ color: 'var(--text)' }}>{tradePlan.sourceLabel}</b>
-                    <span style={{ color: 'var(--sub)', marginLeft: '6px' }}>
-                      T1目标 <b className="num-mono" style={{ color: 'var(--safe-d)' }}>¥{f2(qtyRisk.tp1)}</b>
-                      {tradePlan.maxHoldDays ? ` · 观察期 ≤${tradePlan.maxHoldDays}日` : ''}
-                    </span>
-                  </span>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--sub)' }}>
-                    <span>硬止损 ¥</span>
-                    <input
-                      type="number"
-                      step="0.01"
-                      aria-label="本次建仓硬止损价格"
-                      value={stopPxInput}
-                      onChange={(e) => setStopPxInput(e.target.value)}
-                      placeholder={f2(sizing.stopPrice)}
-                      style={{
-                        width: '74px',
-                        padding: '2px 6px',
-                        borderRadius: '4px',
-                        border: '1px solid var(--line2)',
-                        background: 'var(--card)',
-                        color: 'var(--risk-d)',
-                        fontWeight: 700,
-                        fontFamily: 'var(--font-mono)',
-                      }}
-                    />
-                  </label>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', marginTop: '4px', color: 'var(--sub)' }} className="num-mono">
-                  <span>
-                    1R预算 <b>¥{money(sizing.oneRAmount)}</b> ({sizing.riskPct}%) → 建议 <b>{sizing.recommendedShares}股</b> ({sizing.limitingLabel})
-                  </span>
-                  <span style={{ color: (qtyRisk.actualRiskR > 1.15 || qtyRisk.exceedsEffectiveR) ? 'var(--risk-d)' : 'var(--text)', fontWeight: 700 }}>
-                    本单止损风险 ¥{money(qtyRisk.actualRiskAmt)} ({qtyRisk.actualRiskR}R) · 盈亏比 1:{qtyRisk.rrRatio}
-                  </span>
-                </div>
-                {sizing.rPolicy?.hasContext && (
-                  <div
-                    style={{
-                      marginTop: '5px',
-                      padding: '4px 7px',
-                      borderRadius: '5px',
-                      fontSize: '11px',
-                      background:
-                        sizing.effectiveR <= 0
-                          ? 'var(--risk-bg)'
-                          : sizing.effectiveR < 1.0
-                          ? 'var(--warn-bg)'
-                          : 'var(--safe-bg)',
-                      border: `1px solid ${
-                        sizing.effectiveR <= 0
-                          ? 'var(--risk-b)'
-                          : sizing.effectiveR < 1.0
-                          ? 'var(--warn-b)'
-                          : 'var(--safe-b)'
-                      }`,
-                      color:
-                        sizing.effectiveR <= 0
-                          ? 'var(--risk-d)'
-                          : sizing.effectiveR < 1.0
-                          ? 'var(--warn-d)'
-                          : 'var(--safe-d)',
-                    }}
-                  >
-                    <b>{sizing.rPolicy.badge}</b>
-                    {sizing.rPolicy.fiveStateLabel ? ` · ${sizing.rPolicy.fiveStateLabel}` : ''}
-                    {sizing.rPolicy.trustBadge ? ` · ${sizing.rPolicy.trustBadge}` : ''}
-                    {sizing.rPolicy.reason ? `：${sizing.rPolicy.reason}` : ''}
-                  </div>
-                )}
-                {sizing.explicitStopInvalid && (
-                  <div style={{ marginTop: '3px', color: 'var(--risk-d)', fontSize: '11px', fontWeight: 600 }}>
-                    ⚠️ 硬止损价（¥{rawStopStr}）须严格低于买入价（¥{f2(b)}），请重新设定有效防守线。
-                  </div>
-                )}
-                {qtyRisk.qtyDipsIntoTailAmmo && (
-                  <div style={{ marginTop: '3px', color: 'var(--warn-d)', fontSize: '11px' }}>
-                    ⚡ 提示：当前在 14:30 前动用现金将占用 {sizing.tailReservePct}% 尾盘隔夜预留弹药（¥{money(sizing.tailReserveAmt)}），若今日计划做尾盘隔夜可点「留尾盘金」。
-                  </div>
-                )}
-              </div>
-
-              {/* 实时买入/加仓试算面板 */}
-              <div style={{
-                padding: '10px 14px', background: 'var(--info-bg)', border: '1px solid var(--info-b)',
-                borderRadius: '8px', fontSize: '12.5px'
-              }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
-                  <span style={{ color: 'var(--sub)' }}>动用成交金额:</span>
-                  <b style={{ fontFamily: 'monospace' }}>¥{money(buyAmt)}</b>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
-                  <span style={{ color: 'var(--sub)' }}>预估买入佣金 (万3):</span>
-                  <span style={{ fontFamily: 'monospace', color: 'var(--mute)' }}>¥{f2(feeBuy)}</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
-                  <span style={{ color: 'var(--sub)' }}>买入后总持仓:</span>
-                  <b style={{ fontFamily: 'monospace', color: 'var(--info)' }}>{newHeldBuy} 股 {totalHeld > 0 ? `(+${q}股)` : ''}</b>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '4px' }}>
-                  <span style={{ color: 'var(--sub)' }}>买入后成本均价:</span>
-                  <div>
-                    <b style={{ fontSize: '14px', fontFamily: 'monospace', color: 'var(--accent)' }}>¥{f2(newWeightedCostBuy)}</b>
-                    {totalHeld > 0 && (
-                      <span style={{
-                        fontSize: '11px', marginLeft: '6px', fontWeight: 600,
-                        color: costDiffBuy <= 0 ? 'var(--down)' : 'var(--up)'
-                      }}>
-                        ({costDiffBuy <= 0 ? `摊薄 -¥${Math.abs(costDiffBuy).toFixed(2)}` : `抬高 +¥${costDiffBuy.toFixed(2)}`} / 股)
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {preBuyHolidayGuard.willExceedCap && (
-                <div
+          {isDirectBuy && (
+            <div className="qt-risk">
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--sub)' }}>
+                <span>硬止损 ¥</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  aria-label="本次建仓硬止损价格"
+                  value={stopPxInput}
+                  onChange={(e) => setStopPxInput(e.target.value)}
+                  placeholder={f2(sizing.stopPrice)}
                   style={{
-                    marginTop: '10px',
-                    padding: '8px 11px',
-                    borderRadius: '7px',
-                    background: 'var(--warn-bg)',
-                    border: '1px solid var(--warn)',
-                    color: 'var(--warn-d)',
-                    fontSize: '11.5px',
-                    lineHeight: 1.55,
+                    width: '74px',
+                    padding: '2px 6px',
+                    borderRadius: '4px',
+                    border: '1px solid var(--line2)',
+                    background: 'var(--card)',
+                    color: 'var(--risk-d)',
+                    fontWeight: 700,
+                    fontFamily: 'var(--font-mono)',
                   }}
-                >
-                  <div>
-                    🟨 <b>节前控仓黄牌：</b>距<b>{preBuyHolidayGuard.holidayName}</b>（连休
-                    {preBuyHolidayGuard.closedDays}天）仅剩 <b>{preBuyHolidayGuard.remainingTradeDays}</b> 个交易日，
-                    买后总仓将由 <b>{preBuyHolidayGuard.beforePosPct.toFixed(1)}%</b> 升至{' '}
-                    <b>{preBuyHolidayGuard.afterPosPct.toFixed(1)}%</b>，超{preBuyHolidayGuard.capSourceLabel}{' '}
-                    <b>{preBuyHolidayGuard.overPct}%</b>。
-                  </div>
-                  <div style={{ marginTop: '4px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '6px', color: 'var(--warn-d)' }}>
-                    <span>{preBuyHolidayGuard.safeCapHint}</span>
-                    {preBuyHolidayGuard.maxSafeShares >= 100 && (
-                      <button
-                        type="button"
-                        className="qt-chip"
-                        style={{ background: 'var(--warn-bg)', borderColor: 'var(--warn)', color: 'var(--warn-d)', fontWeight: 700 }}
-                        onClick={() => setQty(preBuyHolidayGuard.maxSafeShares)}
-                      >
-                        按节前上限 ({preBuyHolidayGuard.maxSafeShares}股)
-                      </button>
-                    )}
-                  </div>
+                />
+              </label>
+              <span style={{ color: (qtyRisk.actualRiskR > 1.15 || qtyRisk.exceedsEffectiveR) ? 'var(--risk-d)' : 'var(--text)', fontWeight: 700 }}>
+                本单止损风险 ¥{money(qtyRisk.actualRiskAmt)} ({qtyRisk.actualRiskR}R) · 盈亏比 1:{qtyRisk.rrRatio}
+              </span>
+              {sizing.rPolicy?.hasContext && sizing.effectiveR > 0 && (
+                <div className={sizing.effectiveR < 1 ? 'qt-warning' : undefined}>
+                  <b>{sizing.rPolicy.badge}</b>
+                  {sizing.rPolicy.fiveStateLabel ? ` · ${sizing.rPolicy.fiveStateLabel}` : ''}
+                  {sizing.rPolicy.trustBadge ? ` · ${sizing.rPolicy.trustBadge}` : ''}
+                  {sizing.rPolicy.reason ? `：${sizing.rPolicy.reason}` : ''}
+                </div>
+              )}
+              {sizing.explicitStopInvalid && (
+                <div style={{ marginTop: '3px', color: 'var(--risk-d)', fontSize: '11px', fontWeight: 600 }}>
+                  ⚠️ 硬止损价（¥{rawStopStr}）须严格低于买入价（¥{f2(b)}），请重新设定有效防守线。
+                </div>
+              )}
+              {qtyRisk.qtyDipsIntoTailAmmo && (
+                <div style={{ marginTop: '3px', color: 'var(--warn-d)', fontSize: '11px' }}>
+                  ⚡ 提示：当前在 14:30 前动用现金将占用 {sizing.tailReservePct}% 尾盘隔夜预留弹药（¥{money(sizing.tailReserveAmt)}），若今日计划做尾盘隔夜可点「留尾盘金」。
                 </div>
               )}
             </div>
-          ) : isDirectSell ? (
-            /* ===== 直接卖出界面 ===== */
-            <div>
-              <div style={{
-                padding: '8px 12px', background: todayT.sellableShares <= 0 && totalHeld > 0 ? 'var(--up-bg)' : 'var(--surface2)',
-                border: todayT.sellableShares <= 0 && totalHeld > 0 ? '1px solid var(--up-b)' : 'none',
-                borderRadius: '7px', fontSize: '12px', marginBottom: '12px', color: 'var(--sub)', lineHeight: 1.6
-              }}>
-                💼 当前总持仓: <b>{totalHeld} 股</b> ｜ <b>今日可卖: <span style={{ color: todayT.sellableShares > 0 ? 'var(--info)' : 'var(--up)' }}>{todayT.sellableShares} 股</span></b>
-                {todayT.t1LockedShares > 0 && (
-                  <span style={{ color: 'var(--mute)', marginLeft: '6px' }}>(含 T+1 今日新买锁仓 {todayT.t1LockedShares} 股)</span>
-                )}
-                <div style={{ fontSize: '11px', color: todayT.sellableShares <= 0 && totalHeld > 0 ? 'var(--up)' : 'var(--mute)', marginTop: '2px', fontWeight: todayT.sellableShares <= 0 && totalHeld > 0 ? 700 : 400 }}>
-                  {todayT.sellableShares <= 0 && totalHeld > 0
-                    ? '🔒 受 A 股 T+1 制度限制：今日新买入股份当日无法卖出，需待明日开盘解锁！'
-                    : '确认卖出后将直接扣减可用底仓并回笼现金。若全卖则自动完成清仓。'}
-                </div>
-              </div>
+          )}
+          {isDirectSell && !isVirtualTailOnly && Number(qty) < totalHeld && (
+            <label className="qt-tp">
+              <input type="checkbox" checked={tp1Fill} onChange={e => setTp1Fill(e.target.checked)} />
+              确认本笔为 TP1 兑现（达到目标自动记录，滑点低于目标可手动确认）
+            </label>
+          )}
 
-              <div className="qt-price-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '10px' }}>
-                <div className="fld">
-                  <label style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span>卖出成交价 (元)</span>
-                  </label>
-                  <input
-                    type="number" inputMode="decimal" step="0.01" value={sellPx}
-                    onChange={e => setSellPx(e.target.value)}
-                    placeholder="卖出价"
-                    style={{ width: '100%', minHeight: '34px', padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--line)' }}
-                  />
-                  <div className="qt-quick-chips">
-                    {stock.price ? (
-                      <button
-                        type="button"
-                        className="qt-chip"
-                        onClick={() => setSellPx(String(stock.price))}
-                      >
-                        现价 {f2(stock.price)}
-                      </button>
-                    ) : null}
-                    {+stock.cost > 0 ? (
-                      <button
-                        type="button"
-                        className="qt-chip"
-                        onClick={() => setSellPx(String(stock.cost))}
-                      >
-                        保本 {f2(stock.cost)}
-                      </button>
-                    ) : null}
-                    {c && c.tp1 ? (
-                      <button
-                        type="button"
-                        className="qt-chip sell"
-                        onClick={() => setSellPx(f2(c.tp1))}
-                      >
-                        T1 {f2(c.tp1)}
-                      </button>
-                    ) : null}
-                  </div>
-                </div>
-
-                <div className="fld">
-                  <label style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span>买入成本价 (元)</span>
-                  </label>
-                  <input
-                    type="number" inputMode="decimal" step="0.01" value={buyPx}
-                    onChange={e => setBuyPx(e.target.value)}
-                    placeholder="底仓成本"
-                    style={{ width: '100%', minHeight: '34px', padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--line)' }}
-                  />
-                  <div style={{ fontSize: '11px', color: 'var(--mute)', marginTop: '4px' }}>
-                    作为盈亏核算基准
-                  </div>
-                </div>
-              </div>
-
-              <div className="fld" style={{ marginBottom: '14px' }}>
-                <label style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>卖出股数 (股)</span>
-                  <span style={{ color: todayT.sellableShares > 0 ? 'var(--sub)' : 'var(--up)', fontWeight: todayT.sellableShares > 0 ? 400 : 700 }}>
-                    今日可用可卖: {todayT.sellableShares} 股
-                  </span>
-                </label>
-                <input
-                  type="number" inputMode="numeric" step="100" value={qty}
-                  onChange={e => setQty(e.target.value)}
-                  style={{ width: '100%', minHeight: '34px', padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--line)' }}
-                />
-                <div className="qt-quick-chips" style={{ marginTop: '6px' }}>
-                  {todayT.sellableShares > 0 && (
-                    <button
-                      type="button"
-                      className="qt-chip sell"
-                      onClick={() => setQty(todayT.sellableShares)}
-                    >
-                      全卖可用 ({todayT.sellableShares}股)
-                    </button>
+          <details key={dir} className="quickt-adv-details">
+            <summary>风控依据与详细试算</summary>
+            {isDirectBuy ? (
+              <>
+                <div style={{
+                  padding: '8px 12px', background: 'var(--surface2)', borderRadius: '7px',
+                  fontSize: '12px', marginBottom: '12px', color: 'var(--sub)', lineHeight: 1.6
+                }}>
+                  {totalHeld > 0 ? (
+                    <>
+                      💼 当前持仓: <b>{totalHeld} 股</b> ｜ 成本均价: <b>¥{f2(stock.cost || 0)}</b> ｜ 市值: <b>¥{money(totalHeld * (+stock.price || 0))}</b>
+                      <div style={{ fontSize: '11px', color: 'var(--mute)', marginTop: '2px' }}>
+                        💡 买入后系统将自动进行加权平均计算，扣减可用现金并实时更新持仓均价。
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      💼 当前持仓: <b>0 股（空仓待建仓）</b>
+                      <div style={{ fontSize: '11px', color: 'var(--mute)', marginTop: '2px' }}>
+                        🎯 录入首次买入成交价与买入股数，确认后直接生成该标的初始底仓并扣减现金。
+                      </div>
+                    </>
                   )}
-                  {todayT.sellableShares >= 200 && (
+                </div>
+                <span>
+                  <b style={{ color: 'var(--text)' }}>{tradePlan.sourceLabel}</b>
+                  <span style={{ color: 'var(--sub)', marginLeft: '6px' }}>
+                    T1目标 <b className="num-mono" style={{ color: 'var(--safe-d)' }}>¥{f2(qtyRisk.tp1)}</b>
+                    {tradePlan.maxHoldDays ? ` · 观察期 ≤${tradePlan.maxHoldDays}日` : ''}
+                  </span>
+                </span>
+                <span>
+                  1R预算 <b>¥{money(sizing.oneRAmount)}</b> ({sizing.riskPct}%) → 建议 <b>{sizing.recommendedShares}股</b> ({sizing.limitingLabel})
+                </span>
+                <div className="qt-quick-chips">
+                  {stock.price ? (
                     <button
                       type="button"
                       className="qt-chip"
-                      onClick={() => setQty(Math.floor(todayT.sellableShares / 200) * 100)}
+                      onClick={() => setBuyPx(String(stock.price))}
                     >
-                      卖半仓 ({Math.floor(todayT.sellableShares / 200) * 100}股)
+                      现价 {f2(stock.price)}
+                    </button>
+                  ) : null}
+                  {c && c.inA > 0 ? (
+                    <button
+                      type="button"
+                      className="qt-chip buy"
+                      onClick={() => setBuyPx(f2(c.inA))}
+                    >
+                      低吸 {f2(c.inA)}
+                    </button>
+                  ) : null}
+                  {stock.prevClose ? (
+                    <button
+                      type="button"
+                      className="qt-chip"
+                      onClick={() => setBuyPx(f2(stock.prevClose))}
+                    >
+                      昨收 {f2(stock.prevClose)}
+                    </button>
+                  ) : null}
+                </div>
+                <div className="qt-quick-chips">
+                  {sizing.recommendedShares >= 100 && (
+                    <button
+                      type="button"
+                      className="qt-chip buy"
+                      title={`按单笔风险 ${sizing.riskPct}% (1R=¥${money(sizing.oneRAmount)}) 与 ${sizing.limitingLabel} 计算建议整手`}
+                      onClick={() => setQty(sizing.recommendedShares)}
+                    >
+                      {sizing.rPolicy?.hasContext && sizing.effectiveR < 1.0
+                        ? `${sizing.effectiveR}R准入(${sizing.recommendedShares})`
+                        : `1R定仓(${sizing.recommendedShares})`}
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="qt-chip"
-                    onClick={() => setQty(100)}
-                  >
-                    1手 (100股)
-                  </button>
+                  {sizing.halfRShares >= 100 && sizing.halfRShares !== sizing.recommendedShares && (
+                    <button
+                      type="button"
+                      className="qt-chip"
+                      onClick={() => setQty(sizing.halfRShares)}
+                    >
+                      0.5R试错({sizing.halfRShares})
+                    </button>
+                  )}
+                  {sizing.rPolicy?.hasContext &&
+                    sizing.effectiveR < 1.0 &&
+                    Math.min(sizing.oneRShares, sizing.maxAllowedShares) >= 100 &&
+                    Math.min(sizing.oneRShares, sizing.maxAllowedShares) !== sizing.recommendedShares && (
+                      <button
+                        type="button"
+                        className="qt-chip"
+                        title="未折算的原始 1.0R 满额参考手数（超当前准入系数时提交需二次确认）"
+                        onClick={() => setQty(Math.min(sizing.oneRShares, sizing.maxAllowedShares))}
+                      >
+                        满1R参考({Math.min(sizing.oneRShares, sizing.maxAllowedShares)})
+                      </button>
+                    )}
+                  {(sizing.dipsIntoTailAmmo || qtyRisk.qtyDipsIntoTailAmmo) && sizing.safePreTailShares >= 100 && (
+                    <button
+                      type="button"
+                      className="qt-chip"
+                      title={`保留 ${sizing.tailReservePct}% 尾盘隔夜机动弹药后的安全可买股数`}
+                      onClick={() => setQty(sizing.safePreTailShares)}
+                    >
+                      留尾盘金({sizing.safePreTailShares})
+                    </button>
+                  )}
+                  {(sizing.recommendedShares < 100 ? [500, 1000] : []).map(n => (
+                    <button
+                      key={n}
+                      type="button"
+                      className="qt-chip"
+                      onClick={() => setQty(n)}
+                    >
+                      +{n}
+                    </button>
+                  ))}
+                  {totalHeld > 0 && (
+                    <button
+                      type="button"
+                      className="qt-chip"
+                      onClick={() => setQty(totalHeld)}
+                    >
+                      +1倍仓
+                    </button>
+                  )}
+                </div>
+                {/* 实时买入/加仓试算面板 */}
+                <div style={{
+                  padding: '10px 14px', background: 'var(--info-bg)', border: '1px solid var(--info-b)',
+                  borderRadius: '8px', fontSize: '12.5px'
+                }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
+                    <span style={{ color: 'var(--sub)' }}>动用成交金额:</span>
+                    <b style={{ fontFamily: 'monospace' }}>¥{money(buyAmt)}</b>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
+                    <span style={{ color: 'var(--sub)' }}>预估买入费用:</span>
+                    <span style={{ fontFamily: 'monospace', color: 'var(--mute)' }}>¥{f2(feeBuy)}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
+                    <span style={{ color: 'var(--sub)' }}>买入后总持仓:</span>
+                    <b style={{ fontFamily: 'monospace', color: 'var(--info)' }}>{newHeldBuy} 股 {totalHeld > 0 ? `(+${q}股)` : ''}</b>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '4px' }}>
+                    <span style={{ color: 'var(--sub)' }}>买入后成本均价:</span>
+                    <div>
+                      <b style={{ fontSize: '14px', fontFamily: 'monospace', color: 'var(--accent)' }}>¥{f2(newWeightedCostBuy)}</b>
+                      {totalHeld > 0 && (
+                        <span style={{
+                          fontSize: '11px', marginLeft: '6px', fontWeight: 600,
+                          color: costDiffBuy <= 0 ? 'var(--down)' : 'var(--up)'
+                        }}>
+                          ({costDiffBuy <= 0 ? `摊薄 -¥${Math.abs(costDiffBuy).toFixed(2)}` : `抬高 +¥${costDiffBuy.toFixed(2)}`} / 股)
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </>
+            ) : isDirectSell ? (
+              <>
+                <p>当前总持仓 {totalHeld} 股，本笔以买入成本价为盈亏核算基准。</p>
+                <div className="qt-quick-chips">
+                  {stock.price ? (
+                    <button
+                      type="button"
+                      className="qt-chip"
+                      onClick={() => setSellPx(String(stock.price))}
+                    >
+                      现价 {f2(stock.price)}
+                    </button>
+                  ) : null}
+                  {+stock.cost > 0 ? (
+                    <button
+                      type="button"
+                      className="qt-chip"
+                      onClick={() => setSellPx(String(stock.cost))}
+                    >
+                      保本 {f2(stock.cost)}
+                    </button>
+                  ) : null}
+                  {c && c.tp1 ? (
+                    <button
+                      type="button"
+                      className="qt-chip sell"
+                      onClick={() => setSellPx(f2(c.tp1))}
+                    >
+                      T1 {f2(c.tp1)}
+                    </button>
+                  ) : null}
+                </div>
+                <div className="qt-quick-chips">
                   {c && c.t1Lots && c.t1Lots !== 100 && (
                     <button
                       type="button"
@@ -1074,208 +1016,119 @@ function QuickTModalInner({
                     </button>
                   )}
                 </div>
-              </div>
-
-              {!isVirtualTailOnly && Number(qty) < totalHeld && (
-                <label>
-                  <input type="checkbox" checked={tp1Fill} onChange={e => setTp1Fill(e.target.checked)} />
-                  确认本笔为 TP1 兑现（成交价达到目标自动记录，滑点低于目标时可手动确认）
-                </label>
-              )}
-              {/* 实时盈亏结算试算 */}
-              <div className="quickt-preview" style={{ background: 'var(--surface2)', padding: '10px 12px', borderRadius: '8px', fontSize: '12.5px', lineHeight: 1.7 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>卖出成交总额:</span>
-                  <b>¥{money(sellAmt)} 元</b>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>扣除规费 (万2.5佣金含¥5最低+税费):</span>
-                  <span style={{ color: 'var(--sub)' }}>−{feeSell.toFixed(2)} 元</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>回笼可用现金:</span>
-                  <b style={{ color: 'var(--accent)' }}>¥{money(netCash)} 元</b>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed var(--line)', paddingTop: '4px', marginTop: '4px', flexWrap: 'wrap', gap: '4px' }}>
-                  <b>本次实际落袋净盈亏:</b>
-                  <b className={netProfitSell >= 0 ? 'up' : 'down'} style={{ fontSize: '14.5px' }}>
-                    {netProfitSell >= 0 ? '+' : ''}{money(netProfitSell)} 元 ({profitRateSell >= 0 ? '+' : ''}{profitRateSell.toFixed(2)}%)
-                  </b>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px' }}>
-                  <span>卖出后剩余持仓:</span>
-                  <b style={{ color: remainingShares === 0 ? 'var(--up)' : 'var(--text)' }}>
-                    {remainingShares === 0 ? '全部清仓（持仓归零）' : `${remainingShares} 股`}
-                  </b>
-                </div>
-              </div>
-            </div>
-          ) : (
-            /* ===== 正T / 倒T 界面（补齐移动端一键点位与仓位筹码，免手敲数字） ===== */
-            <div>
-              <div className="qt-price-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '12px' }}>
-                <div className="fld">
-                  <label>买入成交价 (元)</label>
-                  <input
-                    type="number" inputMode="decimal" step="0.01" value={buyPx}
-                    onChange={e => setBuyPx(e.target.value)}
-                    style={{ width: '100%', minHeight: '34px', padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--line)' }}
-                  />
-                  <div className="qt-quick-chips">
-                    {stock.price ? (
-                      <button type="button" className="qt-chip" onClick={() => setBuyPx(f2(stock.price))}>
-                        现价 {f2(stock.price)}
-                      </button>
-                    ) : null}
-                    {c && c.inA > 0 ? (
-                      <button type="button" className="qt-chip buy" onClick={() => setBuyPx(f2(c.inA))}>
-                        低吸1 {f2(c.inA)}
-                      </button>
-                    ) : null}
-                    {c && c.inB > 0 ? (
-                      <button type="button" className="qt-chip buy" onClick={() => setBuyPx(f2(c.inB))}>
-                        低吸2 {f2(c.inB)}
-                      </button>
-                    ) : null}
-                    {+stock.avg > 0 ? (
-                      <button type="button" className="qt-chip" onClick={() => setBuyPx(f2(stock.avg))}>
-                        均价 {f2(stock.avg)}
-                      </button>
-                    ) : null}
-                    {dir === '倒T' && s > 0 ? (
-                      <button type="button" className="qt-chip buy" onClick={() => setBuyPx(f2(s * 0.985))}>
-                        -1.5% {f2(s * 0.985)}
-                      </button>
-                    ) : null}
+                {/* 实时盈亏结算试算 */}
+                <div className="quickt-preview" style={{ background: 'var(--surface2)', padding: '10px 12px', borderRadius: '8px', fontSize: '12.5px', lineHeight: 1.7 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>卖出成交总额:</span>
+                    <b>¥{money(sellAmt)} 元</b>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>扣除规费 (万2.5佣金含¥5最低+税费):</span>
+                    <span style={{ color: 'var(--sub)' }}>−{feeSell.toFixed(2)} 元</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>回笼可用现金:</span>
+                    <b style={{ color: 'var(--accent)' }}>¥{money(netCash)} 元</b>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed var(--line)', paddingTop: '4px', marginTop: '4px', flexWrap: 'wrap', gap: '4px' }}>
+                    <b>本次实际落袋净盈亏:</b>
+                    <b className={netProfitSell >= 0 ? 'up' : 'down'} style={{ fontSize: '14.5px' }}>
+                      {netProfitSell >= 0 ? '+' : ''}{money(netProfitSell)} 元 ({profitRateSell >= 0 ? '+' : ''}{profitRateSell.toFixed(2)}%)
+                    </b>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: '3px' }}>
+                    <span>卖出后剩余持仓:</span>
+                    <b style={{ color: remainingShares === 0 ? 'var(--up)' : 'var(--text)' }}>
+                      {remainingShares === 0 ? '全部清仓（持仓归零）' : `${remainingShares} 股`}
+                    </b>
                   </div>
                 </div>
-                <div className="fld">
-                  <label>卖出成交价 (元)</label>
-                  <input
-                    type="number" inputMode="decimal" step="0.01" value={sellPx}
-                    onChange={e => setSellPx(e.target.value)}
-                    style={{ width: '100%', minHeight: '34px', padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--line)' }}
-                  />
-                  <div className="qt-quick-chips">
-                    {stock.price ? (
-                      <button type="button" className="qt-chip" onClick={() => setSellPx(f2(stock.price))}>
-                        现价 {f2(stock.price)}
-                      </button>
-                    ) : null}
-                    {c && c.outA > 0 ? (
-                      <button type="button" className="qt-chip sell" onClick={() => setSellPx(f2(c.outA))}>
-                        高抛1 {f2(c.outA)}
-                      </button>
-                    ) : null}
-                    {c && c.tp1 > 0 ? (
-                      <button type="button" className="qt-chip sell" onClick={() => setSellPx(f2(c.tp1))}>
-                        止盈1 {f2(c.tp1)}
-                      </button>
-                    ) : null}
-                    {dir === '正T' && b > 0 ? (
-                      <button type="button" className="qt-chip sell" onClick={() => setSellPx(f2(b * 1.015))}>
-                        +1.5% {f2(b * 1.015)}
-                      </button>
-                    ) : null}
-                    {+stock.bePrice > 0 ? (
-                      <button type="button" className="qt-chip" onClick={() => setSellPx(f2(stock.bePrice))}>
-                        保本 {f2(stock.bePrice)}
-                      </button>
-                    ) : null}
-                  </div>
+              </>
+            ) : (
+              <>
+                <b>买入参考</b>
+                <div className="qt-quick-chips">
+                  {stock.price ? (
+                    <button type="button" className="qt-chip" onClick={() => setBuyPx(f2(stock.price))}>
+                      现价 {f2(stock.price)}
+                    </button>
+                  ) : null}
+                  {c && c.inA > 0 ? (
+                    <button type="button" className="qt-chip buy" onClick={() => setBuyPx(f2(c.inA))}>
+                      低吸1 {f2(c.inA)}
+                    </button>
+                  ) : null}
+                  {c && c.inB > 0 ? (
+                    <button type="button" className="qt-chip buy" onClick={() => setBuyPx(f2(c.inB))}>
+                      低吸2 {f2(c.inB)}
+                    </button>
+                  ) : null}
+                  {+stock.avg > 0 ? (
+                    <button type="button" className="qt-chip" onClick={() => setBuyPx(f2(stock.avg))}>
+                      均价 {f2(stock.avg)}
+                    </button>
+                  ) : null}
+                  {dir === '倒T' && s > 0 ? (
+                    <button type="button" className="qt-chip buy" onClick={() => setBuyPx(f2(s * 0.985))}>
+                      -1.5% {f2(s * 0.985)}
+                    </button>
+                  ) : null}
                 </div>
-              </div>
-
-              {todayT.isFirstDayLocked && (
-                <div style={{ padding: '7px 10px', marginBottom: '10px', borderRadius: '6px', background: 'var(--warn-bg)', border: '1px solid var(--warn-b)', color: 'var(--warn-d)', fontSize: '11.5px', fontWeight: 600 }}>
-                  🔒 T+1 提示：该股当前持仓全为今日新买入（今日可卖底仓 0 股），当日无法完成成对做T（正T/倒T），仅适合补录历史对倒流水或明日再做T！
+                <b>卖出参考</b>
+                <div className="qt-quick-chips">
+                  {stock.price ? (
+                    <button type="button" className="qt-chip" onClick={() => setSellPx(f2(stock.price))}>
+                      现价 {f2(stock.price)}
+                    </button>
+                  ) : null}
+                  {c && c.outA > 0 ? (
+                    <button type="button" className="qt-chip sell" onClick={() => setSellPx(f2(c.outA))}>
+                      高抛1 {f2(c.outA)}
+                    </button>
+                  ) : null}
+                  {c && c.tp1 > 0 ? (
+                    <button type="button" className="qt-chip sell" onClick={() => setSellPx(f2(c.tp1))}>
+                      止盈1 {f2(c.tp1)}
+                    </button>
+                  ) : null}
+                  {dir === '正T' && b > 0 ? (
+                    <button type="button" className="qt-chip sell" onClick={() => setSellPx(f2(b * 1.015))}>
+                      +1.5% {f2(b * 1.015)}
+                    </button>
+                  ) : null}
+                  {+stock.bePrice > 0 ? (
+                    <button type="button" className="qt-chip" onClick={() => setSellPx(f2(stock.bePrice))}>
+                      保本 {f2(stock.bePrice)}
+                    </button>
+                  ) : null}
                 </div>
-              )}
-              <div className="fld" style={{ marginBottom: '14px' }}>
-                <label style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '4px' }}>
-                  <span>成交股数</span>
-                  <span style={{ color: dir === '正T' && sizing.rPolicy?.hasContext && sizing.effectiveR <= 0 ? 'var(--risk-d)' : 'var(--sub)', fontWeight: dir === '正T' && sizing.rPolicy?.hasContext && sizing.effectiveR < 1.0 ? 700 : 400 }}>
-                    {dir === '正T' && sizing.rPolicy?.hasContext && sizing.effectiveR <= 0
-                      ? '🛑 0R暂停做T · 可直接减仓'
-                      : dir === '正T' && sizing.rPolicy?.hasContext && sizing.effectiveR < 1.0
-                      ? `建议T仓: ${suggestTQty} 股 (${sizing.effectiveR}R折算)`
-                      : `建议T仓: ${suggestTQty} 股`}
-                  </span>
-                </label>
-                <input
-                  type="number" inputMode="numeric" step="100" value={qty}
-                  onChange={e => setQty(e.target.value)}
-                  style={{ width: '100%', minHeight: '34px', padding: '4px 8px', borderRadius: '6px', border: '1px solid var(--line)' }}
-                />
-                <div className="qt-quick-chips" style={{ marginTop: '6px' }}>
-                  <button
-                    type="button"
-                    className="qt-chip accent"
-                    onClick={() => setQty(suggestTQty)}
-                  >
-                    建议T仓 ({suggestTQty})
-                  </button>
-                  <button type="button" className="qt-chip" onClick={() => setQty(100)}>
-                    100股
-                  </button>
+                <div className="qt-quick-chips">
                   <button type="button" className="qt-chip" onClick={() => setQty(500)}>
                     500股
                   </button>
-                  {todayT.sellableShares >= 200 && (
-                    <button
-                      type="button"
-                      className="qt-chip"
-                      onClick={() => setQty(Math.floor(todayT.sellableShares / 200) * 100)}
-                    >
-                      半仓 ({Math.floor(todayT.sellableShares / 200) * 100})
-                    </button>
-                  )}
-                  {todayT.sellableShares > 0 && (
-                    <button
-                      type="button"
-                      className="qt-chip"
-                      onClick={() => setQty(todayT.sellableShares)}
-                    >
-                      全可用 ({todayT.sellableShares})
-                    </button>
-                  )}
                 </div>
-              </div>
-
-              <div className="quickt-preview" style={{ background: 'var(--surface2)', padding: '10px 12px', borderRadius: '8px', fontSize: '12.5px', lineHeight: 1.7 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>单笔差价毛利:</span>
-                  <b className={grossDiff >= 0 ? 'up' : 'down'}>{grossDiff >= 0 ? '+' : ''}{money(grossDiff)} 元 ({spreadPct >= 0 ? '+' : ''}{spreadPct.toFixed(2)}%)</b>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>扣除规费 (万2.5佣金含¥5最低+税费):</span>
-                  <span style={{ color: 'var(--sub)' }}>−{feeT.toFixed(2)} 元</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed var(--line)', paddingTop: '4px', marginTop: '4px' }}>
-                  <b>本次净套利差额:</b>
-                  <b className={netDiffT >= 0 ? 'up' : 'down'} style={{ fontSize: '14px' }}>{netDiffT >= 0 ? '+' : ''}{money(netDiffT)} 元</b>
-                </div>
-                {totalHeld > 0 ? (
-                  <div style={{ color: 'var(--accent)', marginTop: '4px' }}>
-                    💡 摊薄后底仓成本：{stock.cost} → <b>{f2(newCostT)}</b> 元 ({costDropT >= 0 ? `成本下降 ${costDropT.toFixed(2)} 元` : `成本上升 ${Math.abs(costDropT).toFixed(2)} 元`})
+                <div className="quickt-preview" style={{ background: 'var(--surface2)', padding: '10px 12px', borderRadius: '8px', fontSize: '12.5px', lineHeight: 1.7 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>单笔差价毛利:</span>
+                    <b className={grossDiff >= 0 ? 'up' : 'down'}>{grossDiff >= 0 ? '+' : ''}{money(grossDiff)} 元 ({spreadPct >= 0 ? '+' : ''}{spreadPct.toFixed(2)}%)</b>
                   </div>
-                ) : null}
-              </div>
-            </div>
-          )}
-          {riskGate && (
-            <RiskConfirmCard
-              title={`⚠️ 盘前纪律红线确认 · ${stock.name || stock.code}`}
-              hardErrors={riskGate.hardErrors}
-              warnings={riskGate.warnings}
-              onCancel={() => setRiskGate(null)}
-              onConfirmOverride={() => {
-                const p = riskGate.pendingPayload;
-                setRiskGate(null);
-                if (p) onConfirm(p);
-              }}
-            />
-          )}
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>扣除规费 (万2.5佣金含¥5最低+税费):</span>
+                    <span style={{ color: 'var(--sub)' }}>−{feeT.toFixed(2)} 元</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px dashed var(--line)', paddingTop: '4px', marginTop: '4px' }}>
+                    <b>本次净套利差额:</b>
+                    <b className={netDiffT >= 0 ? 'up' : 'down'} style={{ fontSize: '14px' }}>{netDiffT >= 0 ? '+' : ''}{money(netDiffT)} 元</b>
+                  </div>
+                  {totalHeld > 0 ? (
+                    <div style={{ color: 'var(--accent)', marginTop: '4px' }}>
+                      💡 摊薄后底仓成本：{stock.cost} → <b>{f2(newCostT)}</b> 元 ({costDropT >= 0 ? `成本下降 ${costDropT.toFixed(2)} 元` : `成本上升 ${Math.abs(costDropT).toFixed(2)} 元`})
+                    </div>
+                  ) : null}
+                </div>
+              </>
+            )}
+          </details>
         </div>
         <div className="modal-ft" style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', padding: '10px 14px', borderTop: '1px solid var(--line)' }}>
           <button className="btn-cancel" onClick={onClose} style={{ padding: '6px 14px', borderRadius: '6px', border: '1px solid var(--line)', background: 'var(--card)', cursor: 'pointer' }}>
@@ -1340,11 +1193,11 @@ function StockReasonModalInner({ stock, inPool, onClose, onAdd, onJumpCard, onJu
   const code6 = String(stock.code || '').padStart(6, '0');
 
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: '520px' }}>
+    <ModalLayer label="入选逻辑与风险排查" onClose={onClose} className="terminal-drawer">
+      <div className="modal-box">
         <div className="modal-hd">
           <h3>🔍 入选逻辑与风险排查 · {stock.name} ({code6})</h3>
-          <button className="modal-close" onClick={onClose}>×</button>
+          <button className="modal-close" aria-label="关闭入选逻辑与风险排查" onClick={onClose}>×</button>
         </div>
         <div className="modal-bd" style={{ fontSize: '13px', lineHeight: 1.7 }}>
           <div style={{ marginBottom: '12px', padding: '8px 12px', background: 'var(--surface2)', borderRadius: '8px' }}>
@@ -1431,7 +1284,7 @@ function StockReasonModalInner({ stock, inPool, onClose, onAdd, onJumpCard, onJu
                 }}
                 style={{ marginLeft: 0 }}
               >
-                🩺 全景诊股
+                个股快诊
               </button>
             )}
             {onJumpIgnition && (
@@ -1485,7 +1338,7 @@ function StockReasonModalInner({ stock, inPool, onClose, onAdd, onJumpCard, onJu
           </div>
         </div>
       </div>
-    </div>
+    </ModalLayer>
   );
 }
 
@@ -1506,15 +1359,8 @@ export function TradingClockModal({
     setNowTs(Date.now());
     syncRemoteTradeCalendar().finally(() => setNowTs(Date.now()));
     const timer = setInterval(() => setNowTs(Date.now()), 1000);
-    const onKeyDown = (e) => {
-      if (e.key === 'Escape' && onClose) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      clearInterval(timer);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open, onClose]);
+    return () => clearInterval(timer);
+  }, [open]);
 
   if (!open) return null;
 
@@ -1649,11 +1495,11 @@ export function TradingClockModal({
   ];
 
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: '640px' }}>
+    <ModalLayer label="交易时钟" onClose={onClose}>
+      <div className="modal-box" style={{ maxWidth: '640px' }}>
         <div className="modal-hd">
           <h3>⏰ A 股交易时钟与日内分时作战法则</h3>
-          <button className="modal-close" onClick={onClose}>×</button>
+          <button className="modal-close" aria-label="关闭交易时钟" onClick={onClose}>×</button>
         </div>
         <div className="modal-bd" style={{ fontSize: '12.5px', lineHeight: 1.65 }}>
           {/* 实时北京时间与交易日历状态栏 */}
@@ -1884,14 +1730,14 @@ export function TradingClockModal({
                   cursor: 'pointer'
                 }}
               >
-                📖 查看节前分档控仓完整手册 →
+                纪律速查 · 节前分档控仓
               </button>
             )}
           </div>
           <button className="btn-cancel" onClick={onClose} style={{ padding: '6px 14px', borderRadius: '6px', border: '1px solid var(--line)', background: 'var(--card)', cursor: 'pointer' }}>关闭 (Esc)</button>
         </div>
       </div>
-    </div>
+    </ModalLayer>
   );
 }
 
@@ -2178,11 +2024,11 @@ function AlertCenterModalInner({
   }).filter(Boolean);
 
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: '640px' }}>
+    <ModalLayer label="盘中分时异动与到价提醒中心" onClose={onClose} className="terminal-drawer">
+      <div className="modal-box">
         <div className="modal-hd">
           <h3>🔔 盘中分时异动与到价提醒中心</h3>
-          <button className="modal-close" onClick={onClose}>×</button>
+          <button className="modal-close" aria-label="关闭盘中分时异动与到价提醒中心" onClick={onClose}>×</button>
         </div>
         <div className="modal-bd" style={{ fontSize: '13px', lineHeight: 1.6 }}>
           {/* 1. 上班免打扰模式与提醒主开关 */}
@@ -2569,7 +2415,7 @@ function AlertCenterModalInner({
           </button>
         </div>
       </div>
-    </div>
+    </ModalLayer>
   );
 }
 

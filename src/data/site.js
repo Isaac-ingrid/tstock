@@ -113,6 +113,23 @@ export const NAV_ROUTES = [
   }
 ];
 
+// 路由注册表保留所有深链。导航只决定入口、分组与展示顺序。
+export const PRIMARY_NAV_ITEMS = [
+  { path: '/trade', shortLabel: '今日' },
+  { path: '/board', shortLabel: '市场' },
+  { path: '/ignition', label: '选股中心', shortLabel: '选股', desc: '起爆挖掘与尾盘隔夜',
+    children: ['/ignition', '/tail'] },
+  { path: '/ledger', label: '账户与台账', desc: '交易台账与账户总览',
+    children: ['/ledger', '/account'] },
+  { path: '/perf', label: '策略战绩' },
+].map(item => ({ ...NAV_ROUTES.find(route => route.path === item.path), ...item }));
+
+export function resolvePrimaryNavKey(activeTab) {
+  if (activeTab === 'tabTail') return 'tabIgnition';
+  if (activeTab === 'tabAccount') return 'tabLedger';
+  return activeTab;
+}
+
 // 本地存储持久化 Key 常量
 export const STORAGE_KEYS = {
   POOL: 't-system-pool',

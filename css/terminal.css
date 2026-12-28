@@ -178,3 +178,172 @@ button.selection-toggle {
   .terminal-layer, .terminal-layer .modal-box { animation: none; }
   :is(.terminal-actions,.account-strip,.risk-summary) button, button.readiness-pill { transition: none; }
 }
+
+/* 一级入口与子页切换 */
+.sub-nav {
+  align-self: flex-start;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+.sub-nav button { color: var(--sub); background: transparent; border-color: transparent; }
+.sub-nav button[aria-current] { color: var(--info-d); background: var(--card); border-color: var(--info-b); }
+.sr-foot-btn.sr-rules { flex: none; }
+.sr-item, .mbd-item { position: relative; }
+.nav-tail {
+  margin-left: auto;
+  background: var(--accent-bg);
+  color: var(--accent-d);
+  border: 1px solid var(--accent-b);
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+  padding: 1px 5px;
+}
+.is-collapsed .nav-tail, .mbd-item .nav-tail { position: absolute; top: 0; right: 0; padding: 0 2px; }
+.mbd-item .nav-tail { top: 4px; right: calc(50% - 19px); width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.tb-more-menu { max-height: 78dvh; overflow-y: auto; }
+:is(.side-rail,.mobile-bottom-dock,.sub-nav) :focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: 2px;
+}
+
+/* 与准入抽屉共用原生模态遮罩，正文独立滚动。 */
+dialog.terminal-drawer, dialog.battle-sheet { padding: 0; justify-content: flex-end; overflow: hidden; }
+.terminal-drawer .modal-box {
+  width: min(100%, 540px);
+  max-width: none;
+  height: 100dvh;
+  max-height: 100dvh;
+  border-radius: 0;
+  animation: terminal-slide .15s ease-out;
+}
+.terminal-drawer .modal-bd { flex: 1; max-height: none; overflow-wrap: anywhere; }
+.terminal-drawer .modal-ft.terminal-actions { justify-content: flex-end; }
+.terminal-drawer :is(.rules-grid,.tw) { display: grid; grid-template-columns: minmax(0, 1fr); }
+.terminal-drawer #secRule { margin: 0; padding: 0; border: none; }
+.quick-diagnosis { display: flex; flex-direction: column; gap: 10px; font-size: 13px; }
+.quick-diagnosis section {
+  margin: 0;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: var(--radius-card);
+  padding: 12px;
+}
+.quick-diagnosis h4 { margin: 0 0 8px; font-size: 12px; color: var(--sub); }
+.quick-diagnosis .diag-caution { background: var(--warn-bg); border-color: var(--warn-b); }
+.diag-caution :is(h4,strong) { color: var(--warn-d); }
+.diag-verdict { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; font-size: 16px; }
+.quick-diagnosis dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0; }
+.quick-diagnosis dt { color: var(--sub); font-size: 12px; }
+.quick-diagnosis dd { font-size: 16px; font-weight: 600; margin: 3px 0 0; }
+
+/* 桌面列表保留文档滚动，详情只滚动内部股票卡。 */
+.app-workspace { --detail-width: clamp(440px, 38vw, 560px); }
+.console-v2 .battle-detail-drawer {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  background: var(--card);
+  border: 1px solid var(--line2);
+  border-radius: 0;
+  box-shadow: none;
+  font-variant-numeric: tabular-nums;
+  animation: terminal-slide .15s ease-out;
+}
+.battle-detail-drawer .bdd-bar { margin: 0; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.battle-detail-drawer #pool { overflow-y: auto; overscroll-behavior: contain; min-height: 0; padding: 10px; }
+.battle-detail-drawer .kline-rt-split { display: block; }
+.battle-detail-drawer .kline-canvas-wrap { width: 100%; min-width: 0; }
+.battle-detail-drawer .ob5-panel { width: 100%; border: 0; border-top: 1px solid var(--line); }
+.battle-detail-drawer :is(.card-bd,.card-hd) { padding-inline: 9px; }
+@media (min-width: 1080px) {
+  .app-body:has(.battle-detail-drawer) { width: calc(100% - var(--detail-width)); margin-left: 0; }
+  .console-v2 .battle-detail-drawer {
+    position: fixed;
+    inset: 48px 0 0 auto;
+    z-index: calc(var(--z-sticky) - 1);
+    width: var(--detail-width);
+  }
+  .app-body:has(.battle-detail-drawer) .trade-telemetry-row { grid-template-columns: minmax(0, 1fr); }
+  .console-v2:has(.battle-detail-drawer) .battle-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); }
+}
+@media (width < 1080px) {
+  dialog.battle-sheet { align-items: flex-end; }
+  .console-v2 .battle-detail-drawer {
+    width: 100%;
+    height: 92dvh;
+    border-radius: var(--radius-card) var(--radius-card) 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
+    animation-name: terminal-rise;
+  }
+  .battle-detail-drawer :is(button,.mini,.kbar .chip,summary) { min-width: 44px; min-height: 44px; }
+  .battle-detail-drawer .bdd-acts { justify-content: space-between; padding: 4px; }
+  .console-v2 .bt-left-cluster { min-width: 0; max-width: 100%; }
+  .console-v2 .bt-tab { min-height: 44px; }
+}
+@media (max-width: 380px) {
+  .battle-detail-drawer #pool { padding-inline: 2px; }
+  .battle-detail-drawer :is(.card-bd,.kline-box) { padding-inline: 3px; }
+  .console-v2 .bt-tab { padding-inline: 5px; gap: 3px; }
+  .console-v2 .bt-tab span { padding-inline: 3px; }
+}
+
+/* 记账首屏，提交区始终位于可滚动正文之外。 */
+.quickt-modal-box .modal-bd { padding: 12px 14px; max-height: none; }
+.quickt-modal-box .qt-dir-tabs { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; margin-bottom: 10px; }
+.quickt-modal-box .qt-price-grid { display: flex; gap: 8px; font-size: 12px; color: var(--sub); }
+.qt-price-grid label { min-width: 0; flex: 1; }
+.qt-price-grid input {
+  width: 100%;
+  min-height: 36px;
+  padding: 5px 7px;
+  margin-top: 4px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line2);
+  border-radius: var(--radius-inner);
+  font-size: 15px;
+}
+.quickt-modal-box .qt-lots { margin: 8px 0; gap: 5px; }
+.qt-lots .qt-chip { flex: auto; padding-inline: 5px; }
+.qt-summary, .qt-warning, .qt-risk {
+  font-size: 12px;
+  padding: 8px;
+  margin-bottom: 8px;
+  background: var(--surface);
+  border-radius: var(--radius-inner);
+  line-height: 1.5;
+}
+.qt-summary, .qt-risk { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px; }
+.qt-warning { color: var(--warn-d); background: var(--warn-bg); border: 1px solid var(--warn-b); }
+.qt-tp { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.quickt-adv-details { font-size: 12px; border-top: 1px solid var(--line); }
+.quickt-adv-details summary { padding: 9px 0; color: var(--info-d); cursor: pointer; }
+.quickt-adv-details .qt-quick-chips { margin-bottom: 8px; }
+@keyframes terminal-slide { from { transform: translateX(24px); opacity: 0; } }
+@keyframes terminal-rise { from { transform: translateY(24px); opacity: 0; } }
+@media (width < 960px) {
+  dialog.terminal-drawer { align-items: flex-end; }
+  .terminal-drawer .modal-box {
+    width: 100%;
+    height: min(92dvh, max(64dvh, 390px));
+    border-radius: var(--radius-card) var(--radius-card) 0 0;
+    animation-name: terminal-rise;
+  }
+  .terminal-drawer .modal-ft { padding-bottom: calc(10px + env(safe-area-inset-bottom)) !important; }
+  .terminal-drawer .terminal-actions button { flex: 1; white-space: normal; }
+  dialog.terminal-layer :is(button,.modal-close,.qt-chip,.m-dir-btn), .terminal-layer .quickt-modal-box .modal-ft button, .sub-nav button, .qt-price-grid input,
+  .qt-risk input, .qt-tp, .quickt-adv-details summary, .tb-more-menu button { min-height: 44px; min-width: 44px; }
+  .qt-price-grid input { font-size: 16px; }
+  .qt-price-grid label { display: flex; flex-direction: column; justify-content: flex-end; }
+  .terminal-drawer input:not([type="checkbox"]) { min-height: 44px; }
+  .mbd-sheet-box :is(.modal-close, .mbd-sheet-card) { min-width: 44px; min-height: 44px; }
+  .quickt-modal-box .modal-bd { padding: 8px 10px; }
+  .qt-summary { font-size: 11.5px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .console-v2 .battle-detail-drawer, .terminal-layer .modal-box, dialog.terminal-layer { animation: none; }
+}

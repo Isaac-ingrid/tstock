@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useCallback } from 'react';
-import { NAV_ROUTES } from '../data/site.js';
+import { PRIMARY_NAV_ITEMS, resolvePrimaryNavKey } from '../data/site.js';
 import { fetchQuotes } from '../services/api.js';
 import { isAShareLiveWatchNow } from '../services/calendar.js';
 import Icon from './Icons.jsx';
@@ -19,7 +19,8 @@ export default function SideRail({
   theme = 'dark',
   onToggleTheme,
   pool = [],
-  tailCount = 0,
+  onOpenRules,
+  tailWindow = false,
   ledgerCount = 0,
   clockPhase = '',
   quoteStamp = '',
@@ -58,18 +59,18 @@ export default function SideRail({
 
   const getBadge = (key) => {
     if (key === 'poolCount') return pool.length > 0 ? String(pool.length) : null;
-    if (key === 'tailCount') return tailCount > 0 ? String(tailCount) : null;
     if (key === 'ledgerCount') return ledgerCount > 0 ? String(ledgerCount) : null;
     if (key === 'boardCount') return 'LIVE';
     if (key === 'ignitionCount') return 'SCAN';
     return null;
   };
 
-  const coreRoutes = NAV_ROUTES.filter((r) => r.group === 'core');
-  const reviewRoutes = NAV_ROUTES.filter((r) => r.group === 'review');
+  const coreRoutes = PRIMARY_NAV_ITEMS.filter((r) => r.group === 'core');
+  const reviewRoutes = PRIMARY_NAV_ITEMS.filter((r) => r.group === 'review');
 
   const renderNavItem = (item) => {
-    const isActive = activeTab === item.tab;
+    const isActive = resolvePrimaryNavKey(activeTab) === item.tab;
+    const showTail = tailWindow && item.path === '/ignition';
     const badge = getBadge(item.badgeKey);
     const isTagBadge = badge === 'LIVE' || badge === 'SCAN';
     return (
@@ -87,7 +88,8 @@ export default function SideRail({
       >
         <Icon name={item.iconKey} size={16} active={isActive} />
         {!collapsed && <span className="sr-item-lbl">{item.label}</span>}
-        {!collapsed && badge != null && (
+        {showTail && <span className="nav-tail">{collapsed ? '尾' : '尾盘'}</span>}
+        {!collapsed && !showTail && badge != null && (
           <span className={`sr-badge num-mono ${isTagBadge ? 'is-tag' : ''}`}>{badge}</span>
         )}
       </a>
@@ -208,6 +210,11 @@ export default function SideRail({
       )}
 
       {/* 5. 底部主题切换与云金库账号栏 */}
+      <button type="button" className="sr-foot-btn sr-rules" title="纪律速查" aria-label="纪律速查"
+        onClick={onOpenRules}>
+        <Icon name="rules" size={15} />
+        {!collapsed && <span>纪律速查</span>}
+      </button>
       <div className="sr-foot">
         <button
           type="button"

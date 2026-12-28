@@ -9,6 +9,7 @@ import PreMarketPanel from '../components/PreMarketPanel.jsx';
  * 顶排双栏等高遥测条（市场情绪总阀 + 盘前竞价与公告排雷），首屏直接顶起个股买卖点作战卡
  */
 export default function TradePage({
+  isActive = true,
   pool,
   isAuctionWindow = false, tradingDate, entryLimit,
   tailActives = [],
@@ -101,6 +102,7 @@ export default function TradePage({
 
       {/* 决策引擎（双轨资金/仓位水位条 + 实盘持仓与自选观察紧凑买卖点卡片） */}
       <ConsoleSection
+        isActive={isActive}
         entryLimit={entryLimit}
         pool={pool}
         tailActives={tailActives}

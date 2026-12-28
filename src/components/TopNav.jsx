@@ -1,14 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { money } from '../services/utils.js';
-import { NAV_ROUTES } from '../data/site.js';
+import { NAV_ROUTES, PRIMARY_NAV_ITEMS, resolvePrimaryNavKey } from '../data/site.js';
 import { getUpcomingHolidayReminder, syncRemoteTradeCalendar, getCNClock, isAShareTradeDay } from '../services/calendar.js';
 import { holidayReminderForRules, evaluateTopNavClockBadge } from '../services/risk.js';
 import DirectMoneyInput from './DirectMoneyInput.jsx';
 import ReadinessDrawer from './ReadinessDrawer.jsx';
 import Icon from './Icons.jsx';
-
-const MOBILE_PRIMARY_TABS = ['/trade', '/board', '/diagnosis', '/ledger'];
-const MOBILE_TAIL_WINDOW_TABS = ['/trade', '/board', '/tail', '/ledger'];
 
 export default function TopNav({
   activeTab,
@@ -28,6 +25,7 @@ export default function TopNav({
   quoteStamp,
   isStale,
   onOpenClock,
+  onOpenRules,
   onOpenAlertModal,
   onOpenEodModal,
   onOpenPwaModal,
@@ -69,7 +67,8 @@ export default function TopNav({
   // 支持 Escape 关闭更多菜单与移动端抽屉，以及点击外部自动收起菜单
   useEffect(() => {
     const onKeyDown = (e) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && (moreRef.current?.open || mobileSheetOpen)) {
+        e.stopPropagation();
         closeMore();
         setMobileSheetOpen(false);
       }
@@ -85,7 +84,7 @@ export default function TopNav({
       document.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('mousedown', onPointerDown);
     };
-  }, []);
+  }, [mobileSheetOpen]);
 
   const activeRoute = NAV_ROUTES.find((r) => r.tab === activeTab) || NAV_ROUTES[0];
   const holdingCount = pool.filter((s) => (s.shares || 0) > 0).length;
@@ -111,11 +110,17 @@ export default function TopNav({
   const archiveToneCls = todayArchived && todayReconciled ? 'is-archived'
     : todayArchived || isPostMarketWindow ? 'is-eod-due' : '';
 
-  // 移动导航提前 10 分钟切换并保留至 15:05。新增窗口 14:30~14:55，14:40 清T提醒，15:00 收盘。
-  const nowCn = getCNClock(new Date());
-  const isMobileTailWindow = isAShareTradeDay(new Date()) && nowCn.mins >= 860 && nowCn.mins <= 905;
-  const activeMobilePaths = isMobileTailWindow ? MOBILE_TAIL_WINDOW_TABS : MOBILE_PRIMARY_TABS;
-  const mobileTabs = activeMobilePaths.map((p) => NAV_ROUTES.find((r) => r.path === p)).filter(Boolean);
+  // 尾盘只改变角标，保持四个常用入口和「更多」位置不变。
+  const now = new Date();
+  const { mins } = getCNClock(now);
+  const isMobileTailWindow = isAShareTradeDay(now) && mins >= 860 && mins <= 905;
+  const mobileTabs = PRIMARY_NAV_ITEMS?.slice(0, 4) ?? [];
+  const openRules = () => {
+    closeMore();
+    setMobileSheetOpen(false);
+    if (onOpenRules) onOpenRules();
+    else onTabChange('/rules');
+  };
 
   return (
     <>
@@ -316,6 +321,15 @@ export default function TopNav({
                 <Icon name="more" size={15} />
               </summary>
               <div className="tb-more-menu" role="menu">
+                <button type="button" role="menuitem" onClick={openRules}>
+                  <Icon name="rules" size={14} /><span>纪律速查</span>
+                </button>
+                <button type="button" role="menuitem" onClick={() => {
+                  closeMore();
+                  onTabChange('/diagnosis');
+                }}>
+                  <Icon name="diagnosis" size={14} /><span>全景诊断</span>
+                </button>
                 {onToggleTheme && (
                   <button
                     type="button"
@@ -441,7 +455,7 @@ export default function TopNav({
       {/* 移动端（<960px）底部安全区常驻导航栏（44px+ 触控热区） */}
       <nav className="mobile-bottom-dock" aria-label="移动端底部主导航">
         {mobileTabs.map((item) => {
-          const isActive = activeTab === item.tab;
+          const isActive = resolvePrimaryNavKey(activeTab) === item.tab;
           return (
             <a
               key={item.path}
@@ -455,7 +469,10 @@ export default function TopNav({
               aria-current={isActive ? 'page' : undefined}
             >
               <Icon name={item.iconKey} size={18} active={isActive} />
-              <span>{item.shortLabel || item.label}</span>
+              <span>{item.shortLabel}</span>
+              {item.path === '/ignition' && isMobileTailWindow && (
+                <i className="nav-tail" aria-label="尾盘时段" />
+              )}
             </a>
           );
         })}
@@ -510,12 +527,14 @@ export default function TopNav({
                     className={`mbd-sheet-card ${isActive ? 'active' : ''}`}
                     onClick={() => {
                       setMobileSheetOpen(false);
-                      onTabChange(item.path);
+                      if (item.path === '/rules') openRules();
+                      else onTabChange(item.path);
                     }}
                   >
                     <div className="mbd-sc-top">
                       <Icon name={item.iconKey} size={17} active={isActive} />
-                      <b>{item.label}</b>
+                      <b>{item.path === '/rules' ? '实战纪律速查' : item.path === '/tail' ? '尾盘隔夜'
+                        : item.path === '/perf' ? '策略战绩' : item.label}</b>
                       {badgeCount > 0 && <span className="sr-badge num-mono">{badgeCount}</span>}
                     </div>
                     <span className="mbd-sc-desc">{item.desc}</span>

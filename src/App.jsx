@@ -10,6 +10,8 @@ import { resolveStockTradePlan } from './services/positionPlan.js';
 import { computeOneRSizing, oneRBudget } from './services/positionSizing.js';
 import { dailyRiskContext, checkPreTrade, orderAccount, entryCapPct, code6 as riskCode } from './services/preTradeGuard.js';
 import SafetyStatus from './components/SafetyStatus.jsx';
+import QuickDiagnosisDrawer from './components/QuickDiagnosisDrawer.jsx';
+import RulesQuickDrawer from './components/RulesQuickDrawer.jsx';
 import SideRail from './components/SideRail.jsx';
 import TopNav from './components/TopNav.jsx';
 import AuthScreen from './components/AuthScreen.jsx';
@@ -29,7 +31,7 @@ import BrokerImportModal from './components/BrokerImportModal.jsx';
 import QuickSearchModal from './components/QuickSearchModal.jsx';
 import PwaInstallModal, { usePwaManager, PwaInstallBanner } from './components/PwaInstallModal.jsx';
 
-import { SITE_META, APP_PAGE_TITLE, STORAGE_KEYS, DEFAULT_POOL } from './data/site.js';
+import { NAV_ROUTES, PRIMARY_NAV_ITEMS, resolvePrimaryNavKey, SITE_META, APP_PAGE_TITLE, STORAGE_KEYS, DEFAULT_POOL } from './data/site.js';
 import useRoute from './router/useRoute.js';
 import { todayStr, nowTimeHHMM, f2, money, toast, toastOk, toastWarn, toastErr, setToastListener, copyPlain, getTodayTStatus, calculateAShareFees, isValidAShareLot } from './services/utils.js';
 import { getAShareMarketStatus, isAShareTradeDay, getCNClock, getUpcomingHolidayReminder, syncRemoteTradeCalendar } from './services/calendar.js';
@@ -246,10 +248,14 @@ export default function App() {
   const [eodRunning, setEodRunning] = useState(false);
   const [eodSteps, setEodSteps] = useState({});
   const [brokerImportModal, setBrokerImportModal] = useState({ open: false, defaultTab: 'positions' });
+  const [quickDiagCode, setQuickDiagCode] = useState('');
+  const [rulesQuickOpen, setRulesQuickOpen] = useState(false);
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
   const [visitedTabs, setVisitedTabs] = useState(() => new Set([activeTab]));
   useEffect(() => {
     if (!activeTab) return;
+    setQuickDiagCode('');
+    setRulesQuickOpen(false);
     setVisitedTabs((prev) => {
       if (prev.has(activeTab)) return prev;
       const next = new Set(prev);
@@ -369,17 +375,17 @@ export default function App() {
     }
   }, [pool, activeStockCode]);
 
-  const handleSelectStock = useCallback((code) => {
+  const handleSelectStock = useCallback((code, { preserveScroll = false } = {}) => {
     const code6 = String(code).padStart(6, '0');
     setActiveStockCode(code6);
+    if (preserveScroll && activeTab === 'tabConsole') return;
     if (activeTab !== 'tabConsole') {
       navigate('/trade');
     }
     setTimeout(() => {
       const cardEl =
-        document.getElementById(`detailDrawer_${code6}`) ||
-        document.getElementById(`stockCard_${code6}`) ||
         document.getElementById(`battleCard_${code6}`) ||
+        document.getElementById(`stockCard_${code6}`) ||
         document.getElementById('secPlan');
       if (cardEl) {
         cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -390,12 +396,27 @@ export default function App() {
     }, 120);
   }, [activeTab, navigate]);
 
-  const handleJumpDiagnosis = useCallback((code) => {
+  const handleJumpDiagnosis = useCallback((code, opts = {}) => {
     const code6 = String(code || '').trim().padStart(6, '0');
-    if (!code6 || code6 === '000000') return;
+    if (!/^\d{6}$/.test(code6) || code6 === '000000') return;
+    if (!opts?.fullPage && activeTab !== 'tabDiagnosis') {
+      setQuickDiagCode(code6);
+      return;
+    }
+    setQuickDiagCode('');
     setActiveStockCode(code6);
     navigate(`/diagnosis?code=${code6}`);
-  }, [navigate]);
+  }, [activeTab, navigate]);
+
+  // 看板与尾盘共用深链。仅接管普通点击，保留新标签页和外部直达。
+  const handleDiagnosisLink = (event) => {
+    if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const link = event.target.closest('a[href^="#/diagnosis?code="]');
+    const match = link?.hash.match(/^#\/diagnosis\?code=(\d{6})$/);
+    if (!match || link.target || event.defaultPrevented) return;
+    event.preventDefault();
+    handleJumpDiagnosis(match[1]);
+  };
 
   const handleJumpIgnition = useCallback((code) => {
     const code6 = String(code || '').trim().padStart(6, '0');
@@ -1587,7 +1608,7 @@ export default function App() {
 
       if (jumpToTrade) {
         handleSelectStock(code6);
-      } else {
+      } else if (!options.preserveSelection) {
         setActiveStockCode(code6);
       }
 
@@ -2663,6 +2684,8 @@ export default function App() {
     );
   }
 
+  const parentKey = resolvePrimaryNavKey(activeTab);
+  const group = PRIMARY_NAV_ITEMS.find(item => item.tab === parentKey);
   const tailCount = tailActives.length > 0 ? tailActives.length : getTailBuyCandidates(wbLatest).length;
 
   return (
@@ -2675,7 +2698,8 @@ export default function App() {
         theme={uiTheme}
         onToggleTheme={handleToggleTheme}
         pool={pool}
-        tailCount={tailCount}
+        tailWindow={isTradeDayNow && currentCn.mins >= 870 && currentCn.mins <= 900}
+        onOpenRules={() => setRulesQuickOpen(true)}
         ledgerCount={tradeLogs.length}
         clockPhase={clockPhase}
         quoteStamp={quoteStamp}
@@ -2708,6 +2732,7 @@ export default function App() {
           quoteStamp={quoteStamp}
           isStale={isStale}
           onOpenClock={() => setClockModalOpen(true)}
+          onOpenRules={() => setRulesQuickOpen(true)}
           onOpenAlertModal={() => setAlertModalOpen(true)}
           onOpenEodModal={() => setEodModalOpen(true)}
           onOpenPwaModal={pwa.triggerInstall}
@@ -2802,10 +2827,24 @@ export default function App() {
         }}
       />
 
-      <main className="main-content">
+      <main className="main-content" onClickCapture={handleDiagnosisLink}>
+        {group?.children && (
+          <nav className="terminal-actions sub-nav" aria-label={group.label}>
+            {group.children.map(path => {
+              const child = NAV_ROUTES.find(item => item.path === path);
+              return (
+                <button key={path} type="button" onClick={() => navigate(path)}
+                  aria-current={activeTab === child.tab ? 'page' : undefined}>
+                  {path === '/tail' ? '尾盘隔夜' : child.label}
+                </button>
+              );
+            })}
+          </nav>
+        )}
         {(activeTab === 'tabConsole' || visitedTabs.has('tabConsole')) && (
           <div className={activeTab === 'tabConsole' ? 'tab-panel-active' : undefined} style={{ display: activeTab === 'tabConsole' ? 'block' : 'none' }}>
           <TradePage
+            isActive={activeTab === 'tabConsole'}
             isAuctionWindow={isTradeDayNow && currentCn.mins >= 555 && currentCn.mins <= 575}
             tradingDate={tradingDate}
             entryLimit={appAllowedCapPct}
@@ -3088,7 +3127,7 @@ export default function App() {
           allowedCapPct={appAllowedCapPct}
           onJumpRules={() => {
             setClockModalOpen(false);
-            navigate('/rules');
+            setRulesQuickOpen(true);
           }}
         />
       )}
@@ -3117,6 +3156,16 @@ export default function App() {
         />
       )}
 
+      {quickDiagCode && (
+        <QuickDiagnosisDrawer key={quickDiagCode} code={quickDiagCode} pool={pool}
+          onClose={() => setQuickDiagCode('')}
+          onSelectStock={handleSelectStock}
+          onAddStock={handleAddStockByQuery}
+          onOpenFullDiagnosis={code => handleJumpDiagnosis(code, { fullPage: true })} />
+      )}
+      {rulesQuickOpen && (
+        <RulesQuickDrawer onClose={() => setRulesQuickOpen(false)} onTabChange={navigate} />
+      )}
       <QuickSearchModal
         open={quickSearchOpen}
         pool={pool}
