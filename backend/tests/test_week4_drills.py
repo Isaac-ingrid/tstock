@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import httpx
 
-from backend import strategy_ledger as ledger
+from backend import market_breadth, readiness_audit, strategy_ledger as ledger
 from backend.app import app
 from backend.auth import derive_scram_credentials, compute_scram_proof
 from backend.contract_matcher import evaluate_signal_contract
@@ -19,7 +19,7 @@ from backend.market_breadth import save_cached_symbol_bars
 from backend.shadow_portfolio import simulate_shadow_portfolio, compute_strategy_trust_gates
 from backend.readiness_audit import _trust_locks, _samples, _reconciled_days, verdict, evaluate_live_readiness
 from backend.contract_versioning import stamp
-from backend.trade_calendar import is_trade_day
+from backend.trade_calendar import is_trade_day, next_trade_day, recent_trade_dates
 from backend.tests.test_week2_execution import BARS, DAYS, SIG as BASE_SIG
 from backend.tests.test_week3_validation import (
     DATES, DAYS as PAPER_DAYS, daily_book, portfolio, trade, build_daily_paper_attribution,
@@ -71,6 +71,141 @@ class Drills(unittest.TestCase):
 
     def save(self, name, obj):
         (self.root / name).write_text(json.dumps(obj), encoding="utf8")
+
+    def test_closed_bar_date_and_disk_policy(self):
+        for now, expected, disk in [
+            ("2026-12-28 09:15", "2026-12-25", True),
+            ("2026-12-28 09:20", "2026-12-25", False),
+            ("2026-12-28 09:25", "2026-12-25", False),
+            ("2026-12-28 11:20", "2026-12-25", False),
+            ("2026-12-28 15:04", "2026-12-25", False),
+            ("2026-12-28 15:05", "2026-12-28", True),
+            ("2026-12-26 11:20", "2026-12-25", True),
+            ("2026-12-27 15:05", "2026-12-25", True),
+            ("2026-10-07 11:20", "2026-09-30", True),
+            ("2026-10-08 09:25", "2026-09-30", False),
+        ]:
+            with self.subTest(now=now), patch.object(ledger, "cn_now_str", return_value=now + ":00"):
+                self.assertEqual(ledger._resolve_live_bar_freshness(), (expected, disk))
+
+    def test_live_perf_requires_last_closed_breadth(self):
+        prev, today = "2026-12-25", "2026-12-28"
+        self.save("strategy_ledger.json", dict(signals={"s": dict(SIG, signalDate=prev)}))
+        for hhmm, end, expected, stale in [
+            ("11:20", prev, prev, False),
+            ("11:20", "2026-12-24", prev, True),
+            ("15:05", prev, today, True),
+        ]:
+            self.save("market_breadth_ledger.json", dict(
+                ok=True, totalDays=680, days=[dict(DAYS[0], date=end)], endDate=end))
+            with self.subTest(hhmm=hhmm, end=end), patch.object(
+                    ledger, "cn_now_str", return_value=f"{today} {hhmm}:00"), patch.object(
+                    ledger, "_PERF_CACHE", {}), patch.object(
+                    ledger, "_KLINE_MEM_CACHE", ledger.BoundedTTLCache()), patch.object(
+                    ledger, "fetch_em_klines", return_value=[dict(BARS[0], date=prev)]), patch.object(
+                    ledger, "ensure_market_breadth_ledger", side_effect=TimeoutError) as rebuild:
+                perf = asyncio.run(ledger._get_strategy_performance_locked(http_client=object()))
+                prov = perf["dataProvenance"]
+                self.assertEqual(prov["expectedBarDate"], expected)
+                self.assertEqual(perf["marketBreadth"]["endDate"], end)
+                self.assertIs(prov["qualityFlags"]["staleBreadth"], stale)
+                self.assertIs(prov["qualityFlags"]["allKlinesStale"], expected == today)
+                self.assertIs(prov["degraded"], stale)
+                if stale:
+                    rebuild.assert_awaited_once()
+                    self.assertEqual(rebuild.await_args.kwargs["expected_end_date"], expected)
+                    self.assertFalse(rebuild.await_args.kwargs["persist"])
+                else:
+                    rebuild.assert_not_awaited()
+                    self.assertEqual(prov["as_of"], prev)
+
+    def test_perf_and_kline_cache_roll_over_at_open_and_close(self):
+        prev, today = "2026-12-25", "2026-12-28"
+        state = dict(signals={"s": dict(SIG, signalDate=prev)})
+        saved = dict(ok=True, days=[dict(DAYS[0], date=prev)], endDate=prev)
+        disk = [dict(BARS[0], date=d) for d in reversed(recent_trade_dates(60, prev))]
+        forming = [*disk, dict(BARS[1], date=today)]
+
+        async def run():
+            with patch.object(ledger, "cn_now_str", return_value=today + " 09:19:59") as clock, patch.object(
+                    ledger, "snapshot_strategies", return_value=state), patch.object(
+                    ledger, "load_saved_market_breadth", return_value=saved), patch.object(
+                    ledger, "load_cached_symbol_bars", return_value=disk), patch.object(
+                    ledger, "fetch_em_klines", side_effect=[forming, disk]) as fetch, patch.object(
+                    ledger, "ensure_market_breadth_ledger", return_value=saved) as rebuild:
+                client = object()
+                before = await ledger.get_strategy_performance(client)
+                fetch.assert_not_awaited()
+                clock.return_value = today + " 09:20:00"
+                live = await ledger.get_strategy_performance(client)
+                self.assertIsNot(before, live)
+                fetch.assert_awaited_once()
+                self.assertEqual(fetch.await_args.kwargs["ttl"], 0)
+                self.assertIs(await ledger.get_strategy_performance(client), live)
+                rebuild.assert_not_awaited()
+                clock.return_value = today + " 15:04:59"
+                self.assertIs(await ledger.get_strategy_performance(client), live)
+                clock.return_value = today + " 15:05:00"
+                closed = await ledger.get_strategy_performance(client)
+                self.assertEqual(fetch.await_count, 2)
+                self.assertEqual(closed["dataProvenance"]["expectedBarDate"], today)
+                self.assertTrue(closed["dataProvenance"]["qualityFlags"]["allKlinesStale"])
+                self.assertTrue(closed["dataProvenance"]["qualityFlags"]["staleBreadth"])
+
+        with patch.object(ledger, "_PERF_CACHE", {}), patch.object(ledger, "_KLINE_MEM_CACHE", ledger.BoundedTTLCache()):
+            asyncio.run(run())
+
+    def test_only_legacy_symbols_can_reuse_current_disk_history_intraday(self):
+        prev = "2026-12-25"
+        bars = [dict(BARS[0], date=d) for d in reversed(recent_trade_dates(65, prev))]
+        saved = dict(ok=True, days=[dict(DAYS[0], date=prev)], endDate=prev)
+        signals = {code: dict(BASE_SIG, id=code, code=code, signalDate=prev)
+                   for code in ("600001", "600002", "600003")}
+        signals["live"] = dict(SIG, id="live", code="600001", signalDate=prev)
+        for code in ("600001", "600002", "600003"):
+            save_cached_symbol_bars("sh" + code, bars[:-1] if code == "600003" else bars)
+        with patch.object(ledger, "cn_now_str", return_value="2026-12-28 11:20:00"), patch.object(
+                ledger, "load_saved_market_breadth", return_value=saved), patch.object(
+                ledger, "_PERF_CACHE", {}), patch.object(ledger, "_KLINE_MEM_CACHE", ledger.BoundedTTLCache()), patch.object(
+                ledger, "fetch_em_klines", return_value=bars) as fetch:
+            for force in (False, True):
+                fetch.reset_mock()
+                asyncio.run(ledger._get_strategy_performance_locked(
+                    http_client=object(), force_snapshot=force, state={"signals": signals}))
+                self.assertCountEqual([call.kwargs["tcode_fallback"] for call in fetch.await_args_list],
+                                      ["sh600001", "sh600002", "sh600003"] if force else ["sh600001", "sh600003"])
+
+    def test_breadth_refresh_excludes_forming_candle(self):
+        bars = [dict(BARS[0], date=d) for d in reversed(recent_trade_dates(30, "2026-12-28"))]
+        with patch.object(market_breadth, "cn_now_str", return_value="2026-12-28 11:20:00"), patch.object(
+                market_breadth, "fetch_em_klines", return_value=bars), patch.object(
+                market_breadth, "build_stratified_sample_universe", return_value=[]), patch.object(
+                market_breadth, "_load_close_snapshots_breadth", return_value={}):
+            result = asyncio.run(market_breadth.ensure_market_breadth_ledger(http_client=object(), force_refresh=True))
+            self.assertEqual(result["endDate"], "2026-12-25")
+            self.assertEqual(market_breadth.load_saved_market_breadth()["endDate"], "2026-12-25")
+            self.assertEqual(market_breadth.load_cached_symbol_bars("sh000001")[-1]["date"], "2026-12-25")
+
+    def test_read_only_breadth_uses_close_snapshot_before_sample_refetch(self):
+        prev = "2026-12-25"
+        bars = [dict(BARS[0], date=d) for d in reversed(recent_trade_dates(680, "2026-12-28"))]
+        snapshot = dict(source="full_close_snapshot", sampleCount=5200, upRatioPct=55,
+                        medianChgPct=.2, meanChgPct=.3, ztCount=50, dtCount=5)
+        for snaps in ({prev: snapshot}, {}):
+            with self.subTest(snapshot=bool(snaps)), patch.object(
+                    market_breadth, "cn_now_str", return_value="2026-12-28 11:20:00"), patch.object(
+                    market_breadth, "load_cached_symbol_bars", return_value=bars[:-2]), patch.object(
+                    market_breadth, "fetch_em_klines", return_value=bars[-5:]) as fetch, patch.object(
+                    market_breadth, "build_stratified_sample_universe", return_value=[{"tcode": "sh600001"}]), patch.object(
+                    market_breadth, "_load_close_snapshots_breadth", return_value=snaps):
+                result = asyncio.run(market_breadth.ensure_market_breadth_ledger(
+                    http_client=object(), days=680, expected_end_date=prev, persist=False))
+                self.assertEqual(result["endDate"], prev)
+                requested = [call.kwargs["tcode_fallback"] for call in fetch.await_args_list]
+                self.assertEqual("sh600001" in requested, not snaps)
+                if snaps:
+                    self.assertEqual(result["latestRegime"]["source"], "full_close_snapshot")
+                self.assertFalse(list(self.root.rglob("*.json")))
 
     def test_cross_day_timeout_then_recovery(self):
 
@@ -186,8 +321,10 @@ class Drills(unittest.TestCase):
                 self.assertEqual(ledger._freeze_cached(signals), 0)
                 self.assertNotIn("frozenContractEval", signals["s"])
             breadth.return_value = {"days": days}
-            clock.return_value = exit_date + " 15:04:59"
-            self.assertEqual(ledger._freeze_cached(signals), 0)
+            for hhmmss in ("11:20:00", "15:04:59"):
+                clock.return_value = f"{exit_date} {hhmmss}"
+                self.assertEqual(ledger._freeze_cached(signals), 0)
+                self.assertNotIn("frozenContractEval", signals["s"])
             clock.return_value = exit_date + " 15:05:00"
             self.assertEqual(ledger._freeze_cached(signals), 1)
             self.assertEqual(signals["s"]["frozenDataAsOf"], exit_date)
@@ -323,6 +460,15 @@ class Drills(unittest.TestCase):
             report = build_daily_paper_attribution(book, vault_logs=[fill, *sells])
             reports.append(dict(report, accountId="alice", reviewed=True))
         self.save("paper_broker_reconciliation.json", dict(accountId="alice", totalAssets=50000, reports=reports))
+
+        following = next_trade_day(target)
+        with patch.object(ledger, "cn_now_str", return_value=following + " 11:20:00") as clock, patch.object(
+                readiness_audit, "_audit_cache", {}):
+            live = readiness_audit.cached_readiness("alice")
+            self.assertTrue(live["forwardSampleGate"]["checks"]["currentData"])
+            clock.return_value = following + " 15:05:00"
+            closed = readiness_audit.cached_readiness("alice")
+            self.assertFalse(closed["forwardSampleGate"]["checks"]["currentData"])
 
         with patch.object(ledger, "cn_now_str", return_value=target + " 16:00:00"):
             result = evaluate_live_readiness(self.root)

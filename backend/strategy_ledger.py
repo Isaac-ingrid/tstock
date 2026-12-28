@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import datetime
 import json
 import math
 import os
@@ -37,7 +36,7 @@ from .shadow_portfolio import (
     simulate_shadow_portfolio,
 )
 from .storage import atomic_write_json, get_async_file_lock, resolve_data_dir
-from .trade_calendar import cn_now_str, cn_today_iso, get_market_calendar_snapshot, is_trade_day
+from .trade_calendar import cn_now_str, cn_today_iso, daily_bar_freshness, get_market_calendar_snapshot, is_trade_day
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENGINE_OUT_DIR = os.path.join(BASE_DIR, "选股引擎", "out")
@@ -70,24 +69,7 @@ def _ledger_lock() -> asyncio.Lock:
 
 def _resolve_live_bar_freshness() -> Tuple[Optional[str], bool]:
     """根据当前北京时间与交易日历判定磁盘 K 线缓存新鲜度：(expected_closed_date, allow_disk_cache)。"""
-    now_str = cn_now_str()
-    today_str = now_str[:10] if len(now_str) >= 10 else cn_today_iso()
-    hhmm = now_str[11:16] if len(now_str) >= 16 else "15:10"
-    try:
-        today_d = datetime.date.fromisoformat(today_str)
-    except ValueError:
-        return None, False
-    if is_trade_day(today_d):
-        if "09:20" <= hhmm < "15:05":
-            return today_str, False
-        if hhmm >= "15:05":
-            return today_str, True
-    cur = today_d - datetime.timedelta(days=1)
-    for _ in range(15):
-        if is_trade_day(cur):
-            return cur.isoformat(), True
-        cur -= datetime.timedelta(days=1)
-    return None, False
+    return daily_bar_freshness(cn_now_str())
 
 
 def _slim_replay_for_perf_response(saved_replay: Optional[dict], max_records: int = 600) -> dict:
@@ -116,7 +98,7 @@ def _slim_replay_for_perf_response(saved_replay: Optional[dict], max_records: in
     }
 
 
-_PERF_CACHE: Dict[str, Tuple[float, dict]] = {}
+_PERF_CACHE: Dict[str, Tuple[float, dict, Tuple[Optional[str], bool]]] = {}
 _PERF_CACHE_LOCKS = weakref.WeakKeyDictionary()
 _PERF_CACHE_EPOCH = 0
 _CACHE_GUARD = threading.Lock()
@@ -136,10 +118,21 @@ def _perf_cache_lock() -> asyncio.Lock:
         return lock
 
 
-def _cache_if_current(key, epoch, result):
+def _cache_if_current(key, epoch, result, freshness):
     with _CACHE_GUARD:
         if epoch == _PERF_CACHE_EPOCH:
-            _PERF_CACHE[key] = (time.monotonic() + PERF_CACHE_TTL, result)
+            _PERF_CACHE[key] = (time.monotonic() + PERF_CACHE_TTL, result, freshness)
+
+
+def _cached_performance(key: str) -> Optional[dict]:
+    cached = _PERF_CACHE.get(key)
+    if not cached:
+        return None
+    expires, result, freshness = cached
+    # 09:20 只切换取数策略，15:05 切换收盘日，两者均须使旧结果失效。
+    if expires > time.monotonic() and freshness == _resolve_live_bar_freshness():
+        return result
+    return None
 
 
 def _sf(v: Any, default: float = 0.0) -> float:
@@ -787,11 +780,17 @@ async def _fetch_daily_bars(
     latest_expected_date: Optional[str] = None,
     *,
     allow_disk_cache: bool = True,
+    legacy_only: bool = False,
     bypass_mem_cache: bool = False,
     fallback_codes: Optional[set] = None,
 ) -> List[dict]:
+    # 09:20 不能沿用盘前磁盘结果，15:05 也不能把盘中同日 K 线当作定盘价。
+    cache_key = code6
+    if not allow_disk_cache:
+        cache_key = f"legacy:{code6}" if legacy_only else f"live:{code6}"
+    use_disk = (allow_disk_cache or legacy_only) and not bypass_mem_cache
     if not bypass_mem_cache:
-        cached = await _KLINE_MEM_CACHE.get(code6)
+        cached = await _KLINE_MEM_CACHE.get(cache_key)
         if cached and (not latest_expected_date or cached[-1]["date"] >= latest_expected_date):
             return cached
         if cached:
@@ -801,14 +800,14 @@ async def _fetch_daily_bars(
     tcode = _to_tcode(code6)
     disk_bars = await asyncio.to_thread(load_cached_symbol_bars, tcode)
     if (
-        allow_disk_cache
+        use_disk
         and disk_bars
         and len(disk_bars) >= 60
         and latest_expected_date
         and disk_bars[-1]["date"] >= latest_expected_date
     ):
         trimmed = disk_bars[-200:]
-        await _KLINE_MEM_CACHE.set(code6, trimmed, ttl=KLINE_CACHE_TTL)
+        await _KLINE_MEM_CACHE.set(cache_key, trimmed, ttl=KLINE_CACHE_TTL)
         return trimmed
 
     em_secid = _to_em_secid(code6)
@@ -854,7 +853,7 @@ async def _fetch_daily_bars(
             fallback_codes.add(code6)
         return disk_bars[-200:] if disk_bars else []
     if not latest_expected_date or bars[-1]["date"] >= latest_expected_date:
-        await _KLINE_MEM_CACHE.set(code6, bars, ttl=KLINE_CACHE_TTL)
+        await _KLINE_MEM_CACHE.set(cache_key, bars, ttl=KLINE_CACHE_TTL)
     return bars
 
 
@@ -1870,10 +1869,9 @@ async def get_strategy_performance(
 ) -> dict:
     """获取六大策略推荐胜率、收益节点矩阵与逐只信号明细（自动自 2026-10-29 起建档）。"""
     async with _perf_cache_lock():
-        cached = _PERF_CACHE.get("perf")
-        if (not force_snapshot and cached and cached[0] > time.monotonic()
-                and cached[1]["dataProvenance"].get("expectedBarDate") == _resolve_live_bar_freshness()[0]):
-            return cached[1]
+        cached = None if force_snapshot else _cached_performance("perf")
+        if cached is not None:
+            return cached
         # 普通查询只在内存纳入本地选股产物，显式建档仍由快照入口持久化。
         epoch = _PERF_CACHE_EPOCH
         state = await snapshot_strategies(http_client=http_client, fast_local_only=not force_snapshot,
@@ -1886,12 +1884,8 @@ async def get_strategy_performance(
 async def read_daily_paper():
     """Account-free read. Never trigger a signal snapshot, provider fetch or ledger write."""
     def lookup():
-        cached = _PERF_CACHE.get("paper")
-        if (cached and cached[0] > time.monotonic()
-                and "dailyPaper" in cached[1] and "expectedBarDate" in cached[1]
-                and cached[1]["expectedBarDate"] == _resolve_live_bar_freshness()[0]):
-            return cached[1]["dailyPaper"]
-        return None
+        cached = _cached_performance("paper")
+        return cached["dailyPaper"] if cached is not None else None
 
     book = lookup()
     if book is not None:
@@ -1900,9 +1894,9 @@ async def read_daily_paper():
         book = lookup()
         if book is None:
             epoch = _PERF_CACHE_EPOCH
-            expected = _resolve_live_bar_freshness()[0]
+            freshness = _resolve_live_bar_freshness()
             book = (await _get_strategy_performance_locked(cache_only=True))["dailyPaper"]
-            _cache_if_current("paper", epoch, {"dailyPaper": book, "expectedBarDate": expected})
+            _cache_if_current("paper", epoch, {"dailyPaper": book, "expectedBarDate": freshness[0]}, freshness)
         return book
 
 
@@ -1931,12 +1925,12 @@ async def _get_strategy_performance_locked(
         isinstance(s.get("frozenContractEval"), dict) and s["frozenContractEval"].get("closed") is True)]
     active_codes = {s["code"] for s in unfrozen if eligible(s) and not legacy_forward(s)}
     unique_codes = sorted({s["code"] for s in unfrozen if s.get("executablePlan") is not False})
+    # 纯旧版记录仅用于历史亏损否决，可复用已覆盖最近收盘日的日 K。共用标的以现行信号为准。
+    legacy_only = set(unique_codes) - {s["code"] for s in unfrozen if not legacy_forward(s)}
     disk_only = {s["code"] for s in all_signals} - set(unique_codes)
 
     breadth_ledger = await asyncio.to_thread(load_saved_market_breadth, *args)
     expected_bar_date, allow_disk_cache = _resolve_live_bar_freshness()
-    if force_snapshot:
-        allow_disk_cache = False
 
     bars_by_code: Dict[str, List[dict]] = {}
     fallback_codes = set()
@@ -1955,6 +1949,7 @@ async def _get_strategy_performance_locked(
                         sem,
                         expected_bar_date,
                         allow_disk_cache=allow_disk_cache,
+                        legacy_only=c in legacy_only,
                         bypass_mem_cache=force_snapshot,
                         fallback_codes=fallback_codes,
                     )
@@ -1976,6 +1971,7 @@ async def _get_strategy_performance_locked(
                             sem,
                             expected_bar_date,
                             allow_disk_cache=allow_disk_cache,
+                            legacy_only=c in legacy_only,
                             bypass_mem_cache=force_snapshot,
                             fallback_codes=fallback_codes,
                         )
@@ -2150,5 +2146,5 @@ async def _get_strategy_performance_locked(
 
     out = await asyncio.to_thread(_compute_perf_bundle_sync)
     if not cache_only:
-        _cache_if_current("perf", epoch, out)
+        _cache_if_current("perf", epoch, out, (expected_bar_date, allow_disk_cache))
     return out

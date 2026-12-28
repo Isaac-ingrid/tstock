@@ -259,6 +259,20 @@ def prev_trade_day(
     return cur.strftime(fmt)
 
 
+def daily_bar_freshness(now_str: str) -> Tuple[Optional[str], bool]:
+    """北京时间对应的最近定盘交易日、实时行情是否可直接用磁盘缓存。"""
+    try:
+        today = datetime.date.fromisoformat(now_str[:10])
+    except ValueError:
+        return None, False
+    hhmm = now_str[11:16]
+    trading = is_trade_day(today)
+    if trading and hhmm >= "15:05":
+        return today.isoformat(), True
+    # 竞价和盘中只切换实时取数策略，收盘数据仍以昨收为准。
+    return prev_trade_day(today), not (trading and hhmm >= "09:20")
+
+
 def latest_or_current_trade_day(
     val: Any = None,
     fmt: str = "%Y-%m-%d",

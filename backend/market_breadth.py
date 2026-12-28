@@ -33,7 +33,7 @@ import httpx
 from .market_data import fetch_em_klines, parse_em_klines, safe_float, to_em_secid, to_tcode
 from .market_regime import analyze_distribution_days, analyze_ftd_state
 from .storage import atomic_write_json, get_async_file_lock, resolve_data_dir
-from .trade_calendar import cn_now_str
+from .trade_calendar import cn_now_str, daily_bar_freshness
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ENGINE_DIR = BASE_DIR / "选股引擎"
@@ -269,9 +269,16 @@ async def fetch_or_cache_symbol_bars(
 ) -> List[dict]:
     """优先命中本地多年度日K缓存；不足 min_bars 或落后最新交易日时自动拉取并做除权接缝校验后原子合并。"""
     tc = _validate_tcode(tcode)
-    if not tc:
+    now = cn_now_str()
+    closed_through, _ = daily_bar_freshness(now)
+    if not tc or not closed_through:
         return []
-    cached = await asyncio.to_thread(load_cached_symbol_bars, tc, data_dir)
+
+    # 广度与历史回放只接收已定盘日 K。取数前锁定截止日，避免请求跨过 15:05。
+    def closed_only(bars):
+        return [b for b in bars or [] if b["date"] <= closed_through]
+
+    cached = closed_only(await asyncio.to_thread(load_cached_symbol_bars, tc, data_dir))
     if (
         not force_refresh
         and cached and len(cached) >= int(min_bars * 0.85)
@@ -289,8 +296,11 @@ async def fetch_or_cache_symbol_bars(
         lmt=fetch_lmt,
         sem=sem,
         tcode_fallback=tc,
-        ttl=0.0 if latest_expected_date and (not cached or cached[-1]["date"] < latest_expected_date) else 600.0,
+        ttl=0.0 if closed_through == now[:10] or (
+            latest_expected_date and (not cached or cached[-1]["date"] < latest_expected_date)
+        ) else 600.0,
     )
+    fetched = closed_only(fetched)
     if fetched:
         cleaned_inc = _clean_bars(fetched)
         if is_incremental:
@@ -307,6 +317,7 @@ async def fetch_or_cache_symbol_bars(
                     tcode_fallback=tc,
                     ttl=0.0,
                 )
+                full_fetched = closed_only(full_fetched)
                 if full_fetched:
                     if not persist:
                         return _clean_bars(full_fetched)
@@ -317,13 +328,14 @@ async def fetch_or_cache_symbol_bars(
             if not is_incremental:
                 return cleaned_inc
             return _merge_symbol_bars(cached, cleaned_inc)
-        return await asyncio.to_thread(
+        saved = await asyncio.to_thread(
             save_cached_symbol_bars,
             tc,
             fetched,
             data_dir,
             replace=bool(force_refresh),
         )
+        return closed_only(saved)
     return cached
 
 
@@ -1251,15 +1263,16 @@ async def ensure_market_breadth_ledger(
             for (tc, _, _), res in zip(BENCHMARK_INDICES, idx_results):
                 index_bars_map[tc] = res if isinstance(res, list) else []
 
-            latest_idx_date = (
-                index_bars_map.get("sh000001", [])[-1]["date"]
-                if index_bars_map.get("sh000001")
-                else None
-            )
+            close_snaps = await asyncio.to_thread(_load_close_snapshots_breadth)
 
             if sample_bars_override is not None:
                 sample_bars_map = sample_bars_override
             else:
+                # 只读补齐时，全市场收盘快照优先于样本统计，已覆盖的尾部日期无需逐股追拉。
+                sample_end = next((
+                    bar["date"] for bar in reversed(index_bars_map["sh000001"])
+                    if persist or bar["date"] not in close_snaps
+                ), None)
                 sample_uni = await asyncio.to_thread(build_stratified_sample_universe, universe_size)
                 s_tasks = [
                     fetch_or_cache_symbol_bars(
@@ -1269,7 +1282,7 @@ async def ensure_market_breadth_ledger(
                         persist=persist,
                         sem=sem,
                         force_refresh=bool(force_refresh),
-                        latest_expected_date=latest_idx_date,
+                        latest_expected_date=sample_end,
                         data_dir=data_dir,
                     )
                     for item in sample_uni
@@ -1284,7 +1297,6 @@ async def ensure_market_breadth_ledger(
             if close_client:
                 await client.aclose()
 
-        close_snaps = await asyncio.to_thread(_load_close_snapshots_breadth)
         built = await asyncio.to_thread(
             build_breadth_series_from_bars,
             index_bars_map,

@@ -15,7 +15,7 @@ from .contract_versioning import EXECUTION_VERSION, IGNITION_VERSION, IGNITION_T
 from .historical_replay import load_saved_historical_replay
 from .reconciliation_store import REQUIRED, _finite, _valid_fill, _reconciled_days
 from .storage import resolve_data_dir
-from .strategy_ledger import _get_strategy_performance_locked, has_global_data_gap
+from .strategy_ledger import _get_strategy_performance_locked, _resolve_live_bar_freshness, has_global_data_gap
 from .strategy_validation import closed
 from .trade_calendar import cn_now
 
@@ -182,8 +182,9 @@ def invalidate_readiness_cache():
 def cached_readiness(account):
     root = resolve_data_dir()
     with _audit_lock:
-        if _audit_cache.get("key") != (root, account) or monotonic() >= _audit_cache.get("expires", 0):
-            _audit_cache.update(key=(root, account), result=evaluate_live_readiness(root, account=account),
+        key = (root, account, _resolve_live_bar_freshness()[0])
+        if _audit_cache.get("key") != key or monotonic() >= _audit_cache.get("expires", 0):
+            _audit_cache.update(key=key, result=evaluate_live_readiness(root, account=account),
                                 expires=monotonic()+60)
         return _audit_cache["result"]
 
