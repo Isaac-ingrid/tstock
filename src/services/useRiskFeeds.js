@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { fetchLimitUpPool, fetchStrategyPerf, fetchReadinessAudit } from './api.js';
 import { feedMeta, FEED_TTL } from './preTradeGuard.js';
 
-const empty = { degradationLevel: 'BLOCKED', loaded: false, lastUpdatedAt: 0, error: '', value: null };
+const empty = { degradationLevel: 'BLOCKED', loaded: false, loading: false, lastUpdatedAt: 0, error: '', value: null };
 const validSentiment = value => ['GREEN', 'YELLOW', 'RED'].includes(value?.riskValve);
 const validTrust = value => value && Object.values(value).some(item => Number.isFinite(item?.recR));
 
@@ -23,14 +23,21 @@ function validateResponse(res, field, validate) {
 }
 
 function useFeed(enabled, fetcher, field, validate, refreshKey = 0) {
-  const [state, set] = useState(empty);
+  const [state, set] = useState(() => enabled && typeof document !== 'undefined' && !document.hidden
+    ? { ...empty, scope: enabled, loading: true } : empty);
   const fail = useCallback(err => {
-    set(prev => ({ ...prev, degradationLevel: 'BLOCKED', error: err?.message || '拉取失败' }));
-  }, []);
+    set(prev => ({
+      ...(prev.scope === enabled ? prev : empty),
+      scope: enabled, loading: false, degradationLevel: 'BLOCKED', error: err?.message || '拉取失败',
+    }));
+  }, [enabled]);
   const accept = useCallback(res => {
     try {
       const result = validateResponse(res, field, validate);
-      set({ ...result, scope: enabled, loaded: true, lastUpdatedAt: field === 'audit' ? Date.parse(result.value.evaluatedAt) : Date.now(), error: '' });
+      set({
+        ...result, scope: enabled, loaded: true, loading: false, error: '',
+        lastUpdatedAt: field === 'audit' ? Date.parse(result.value.evaluatedAt) : Date.now(),
+      });
       return true;
     } catch (err) {
       fail(err);
@@ -46,6 +53,11 @@ function useFeed(enabled, fetcher, field, validate, refreshKey = 0) {
     async function refresh() {
       if (pending || document.hidden) return;
       pending = true;
+      set(prev => {
+        const current = prev.scope === enabled ? prev : empty;
+        return current.loaded || current.error || current.loading
+          ? current : { ...empty, scope: enabled, loading: true };
+      });
       try {
         const result = await fetcher();
         if (!cancelled) {

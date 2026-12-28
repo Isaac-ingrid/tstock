@@ -87,6 +87,7 @@ export default function TopNav({
   }, [mobileSheetOpen]);
 
   const activeRoute = NAV_ROUTES.find((r) => r.tab === activeTab) || NAV_ROUTES[0];
+  const heading = PRIMARY_NAV_ITEMS?.find(r => r.tab === activeTab);
   const holdingCount = pool.filter((s) => (s.shares || 0) > 0).length;
   const watchCount = Math.max(0, pool.length - holdingCount);
 
@@ -139,7 +140,7 @@ export default function TopNav({
 
           <div className="tb-view-heading" id="topNav">
             <Icon name={activeRoute.iconKey} size={16} active />
-            <h1 className="tb-view-title">{activeRoute.label}</h1>
+            <h1 className="tb-view-title">{heading?.displayLabel || heading?.label || activeRoute.label}</h1>
             {isStandalone && (
               <span className="tb-pwa-tag" title="独立全屏盯盘模式">
                 APP

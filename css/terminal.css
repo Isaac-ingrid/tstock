@@ -56,16 +56,60 @@ body:has(.terminal-layer[open]) { overflow: hidden; }
   white-space: nowrap;
   transition: transform .12s ease-out;
 }
-.terminal-actions button:hover, .account-strip button:hover, .risk-summary button:hover,
-.terminal-actions button.primary, .account-strip [aria-pressed="true"], .selection-toggle:hover {
+.terminal-actions button:hover:not(:disabled), .account-strip button:hover, .risk-summary button:hover,
+.account-strip [aria-pressed="true"], .selection-toggle:hover {
   background: var(--surface2);
   color: var(--info-d);
   border-color: var(--info);
 }
 :is(.terminal-actions,.account-strip,.risk-summary) button:active, button.readiness-pill:active,
 .selection-toggle:active { transform: scale(.97); }
-.review-step { padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
-.review-step .terminal-actions { margin: 10px 0; }
+.terminal-actions button.primary, .qt-dir-tabs .m-dir-btn.active {
+  color: var(--on-primary);
+  background: var(--primary-fill);
+  border-color: var(--primary-fill);
+}
+.terminal-actions button.primary:hover:not(:disabled), .qt-dir-tabs .m-dir-btn.active:hover:not(:disabled) {
+  color: var(--on-primary);
+  background: var(--primary-fill-hover);
+  border-color: var(--primary-fill-hover);
+}
+.terminal-actions button:disabled { cursor: not-allowed; }
+.terminal-layer :is(.modal-hd,.modal-ft) { background: var(--card); gap: 10px; }
+.terminal-layer .modal-close { flex-shrink: 0; }
+
+/* 风控状态和云金库共用一组操作，跟随工作区和抽屉的可用宽度。 */
+.safety-strip, .safety-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+.safety-strip {
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius-card);
+  background: var(--card);
+  flex-wrap: wrap;
+}
+.safety-summary { flex: 1 1 420px; min-width: 0; flex-wrap: wrap; gap: 5px 8px; overflow-wrap: anywhere; }
+.safety-summary svg { color: var(--warn); }
+.safety-summary strong, .safety-chip {
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.safety-summary strong { color: var(--warn-d); background: var(--warn-bg); border-color: var(--warn-b); }
+.safety-chip.conflict { color: var(--risk-d); background: var(--risk-bg); border-color: var(--risk-b); }
+.safety-actions { margin-left: auto; }
+.safety-actions .ghost { background: transparent; color: var(--sub); border-color: transparent; }
+.safety-actions .danger { color: var(--risk-d); border-color: var(--risk-b); background: transparent; }
+.safety-actions .danger:hover:not(:disabled) { background: var(--risk-bg); border-color: var(--risk); color: var(--risk-d); }
 .review-badges span, .gate-list span, button.readiness-pill {
   padding: 4px 9px;
   border-radius: 999px;
@@ -75,7 +119,7 @@ body:has(.terminal-layer[open]) { overflow: hidden; }
   font-size: 12px;
   font-weight: 600;
 }
-.review-badges [data-ok="true"], .gate-list [data-ok="true"],
+.review-badges [data-ok="true"],
 .readiness-pill[data-verdict="READY_FOR_LIMITED_PILOT"] {
   background: var(--down-bg);
   color: var(--down-d);
@@ -92,9 +136,43 @@ dialog.readiness-layer { padding: 0; justify-content: flex-end; }
   border-radius: 0;
 }
 .readiness-layer .modal-bd { flex: 1; max-height: none; overflow-wrap: anywhere; }
+.pilot-verdict, .readiness-layer .pilot-rule {
+  border: 1px solid var(--warn-b);
+  border-radius: var(--radius-card);
+  padding: 12px;
+  background: var(--surface);
+  font-size: 12px;
+}
+.pilot-verdict strong { color: var(--warn-d); font-size: 13px; }
+.pilot-verdict[data-verdict="READY_FOR_LIMITED_PILOT"] { border-color: var(--safe-b); }
+.pilot-verdict[data-verdict="READY_FOR_LIMITED_PILOT"] strong, .pilot-verdict [data-authorized="true"] { color: var(--safe-d); }
+.pilot-verdict[data-verdict="BLOCKED"] strong, .pilot-verdict [data-authorized="false"] { color: var(--risk-d); }
+.pilot-verdict p { display: grid; grid-template-columns: 92px 1fr; gap: 8px; margin: 9px 0 0; }
+.pilot-verdict b { color: var(--text); }
+.readiness-layer .pilot-rule { border-color: var(--line); background: var(--bg); margin-top: 12px; }
+.readiness-layer .modal-ft button { flex: 1; min-height: 36px; white-space: normal; }
 .gate-list { list-style: none; padding: 0; margin: 0; }
 .gate-list li { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 10px; margin: 6px 0; }
-.gate-list span { float: right; margin-left: 5px; }
+.gate-list span { float: right; margin-left: 5px; padding: 2px 8px; border-radius: var(--radius-xs); }
+.gate-list [data-ok="true"] { color: var(--safe-d); border-color: var(--safe-b); background: var(--safe-bg); }
+.gate-list [data-ok="false"] { color: var(--risk-d); border-color: var(--risk-b); background: var(--risk-bg); }
+.gate-list progress, .risk-exposure progress {
+  appearance: none;
+  display: block;
+  border: 0;
+  width: 100%;
+  height: 6px;
+  margin-top: 8px;
+  background: var(--bg);
+  border-radius: 6px;
+  overflow: hidden;
+  --fill: var(--warn);
+}
+:is(.gate-list,.risk-exposure) progress::-webkit-progress-bar { background: transparent; }
+:is(.gate-list,.risk-exposure) progress::-webkit-progress-value { background: var(--fill); border-radius: 6px; }
+:is(.gate-list,.risk-exposure) progress::-moz-progress-bar { background: var(--fill); border-radius: 6px; }
+.gate-list [data-ok="true"] ~ progress { --fill: var(--safe); }
+.gate-list [data-ok="false"] ~ progress { --fill: var(--risk); }
 .gate-list div { font-size: 12px; color: var(--sub); margin-top: 4px; line-height: 1.6; }
 .terminal-layer .modal-ft.terminal-actions { padding: 12px 16px; border-top: 1px solid var(--line); }
 .rules-layer .modal-box { max-width: 680px; }
@@ -125,10 +203,20 @@ button.selection-toggle {
   background: var(--card); border: 1px solid var(--line); border-radius: 10px; cursor: pointer;
 }
 .selection-toggle b { color: var(--info-d); }
-@media (max-width: 1580px) {
+/* 顶栏优先保留准入状态和全部操作。 */
+.topbar-v3 .tb-left, button.readiness-pill, .topbar-v3 .tb-actions { flex: none; }
+.topbar-v3 .tb-right { min-width: 0; }
+.topbar-v3 .tb-acc-pill { flex: none; padding-inline: 7px; gap: 5px; }
+.topbar-v3 .tb-acc-k { color: var(--sub); }
+.topbar-v3 .tb-clock-pill { min-width: 0; }
+.topbar-v3 #tbClockPhase { overflow: hidden; text-overflow: ellipsis; }
+.topbar-v3 .tb-more-menu { white-space: normal; }
+.topbar-v3 .readiness-pill { border-radius: var(--radius-inner); display: inline-flex; align-items: center; gap: 6px; }
+.topbar-v3 .readiness-pill::before { content: ""; width: 6px; height: 6px; background: currentColor; border-radius: 50%; }
+@media (max-width: 1650px) {
   .topbar-v3 .tb-acc-mkt, .topbar-v3 .tb-pool-summary { display: none; }
 }
-@media (max-width: 1400px) {
+@media (max-width: 1500px) {
   .topbar-v3 .tb-quote-time, .topbar-v3 .tb-btn:not(#btnEodArchive) .tb-btn-txt { display: none; }
 }
 /* 竞价表在自己的区域内滚动，不挤宽视口和下方作战卡。 */
@@ -136,7 +224,11 @@ button.selection-toggle {
 .trade-telemetry-row .pm-table-wrap { max-height: 148px; overflow: auto; }
 .trade-telemetry-row .pm-table { min-width: 800px; }
 .trade-telemetry-row .pm-table th { position: sticky; top: 0; }
-@media (max-width: 1360px) {
+@media (min-width: 1280px) and (max-width: 1365px) {
+  .topbar-v3 :is(.tb-left,.tb-right,.tb-actions) { gap: 5px; }
+  .topbar-v3 .tb-btn { padding-inline: 6px; }
+}
+@media (max-width: 1279px) {
   .topbar-v3 .tb-acc-pill { display: none; }
 }
 @media (max-width: 1100px) {
@@ -176,6 +268,9 @@ button.selection-toggle {
 }
 @media (prefers-reduced-motion: reduce) {
   .terminal-layer, .terminal-layer .modal-box { animation: none; }
+  :is(.app-shell,.terminal-layer) :is(button,summary,a,.tb-acc-pill,.battle-card,.sr-idx-panel) {
+    transition: none;
+  }
   :is(.terminal-actions,.account-strip,.risk-summary) button, button.readiness-pill { transition: none; }
 }
 
@@ -240,7 +335,7 @@ dialog.terminal-drawer, dialog.battle-sheet { padding: 0; justify-content: flex-
 .quick-diagnosis dd { font-size: 16px; font-weight: 600; margin: 3px 0 0; }
 
 /* 桌面列表保留文档滚动，详情只滚动内部股票卡。 */
-.app-workspace { --detail-width: clamp(440px, 38vw, 560px); }
+body { --detail-width: clamp(440px, 38vw, 560px); }
 .console-v2 .battle-detail-drawer {
   display: flex;
   flex-direction: column;
@@ -253,17 +348,29 @@ dialog.terminal-drawer, dialog.battle-sheet { padding: 0; justify-content: flex-
   font-variant-numeric: tabular-nums;
   animation: terminal-slide .15s ease-out;
 }
-.battle-detail-drawer .bdd-bar { margin: 0; padding: 10px 12px; border-bottom: 1px solid var(--line); }
-.battle-detail-drawer #pool { overflow-y: auto; overscroll-behavior: contain; min-height: 0; padding: 10px; }
+.battle-detail-drawer .bdd-bar {
+  position: sticky; top: 0; z-index: 1; flex: none;
+  margin: 0; padding: 12px 14px; background: var(--card); border-bottom: 1px solid var(--line2);
+}
+.battle-detail-drawer .bdd-title { flex-wrap: wrap; gap: 5px 9px; }
+.battle-detail-drawer .bdd-code { color: var(--sub); font-family: var(--font-mono); }
+.battle-detail-drawer .bdd-title .num-mono { font-size: 14px; }
+.battle-detail-drawer .bdd-acts { flex-wrap: wrap; }
+.battle-detail-drawer #pool { overflow-y: auto; overscroll-behavior: contain; min-height: 0; flex: 1; padding: 12px; background: var(--bg); }
 .battle-detail-drawer .kline-rt-split { display: block; }
 .battle-detail-drawer .kline-canvas-wrap { width: 100%; min-width: 0; }
 .battle-detail-drawer .ob5-panel { width: 100%; border: 0; border-top: 1px solid var(--line); }
 .battle-detail-drawer :is(.card-bd,.card-hd) { padding-inline: 9px; }
 @media (min-width: 1080px) {
+  body:has(.battle-detail-drawer) dialog.terminal-layer:has(> .quickt-modal-box) {
+    width: calc(100% - var(--detail-width));
+    top: 44px;
+    height: calc(100% - 44px);
+  }
   .app-body:has(.battle-detail-drawer) { width: calc(100% - var(--detail-width)); margin-left: 0; }
   .console-v2 .battle-detail-drawer {
     position: fixed;
-    inset: 48px 0 0 auto;
+    inset: 44px 0 0 auto;
     z-index: calc(var(--z-sticky) - 1);
     width: var(--detail-width);
   }
@@ -292,37 +399,66 @@ dialog.terminal-drawer, dialog.battle-sheet { padding: 0; justify-content: flex-
 }
 
 /* 记账首屏，提交区始终位于可滚动正文之外。 */
-.quickt-modal-box .modal-bd { padding: 12px 14px; max-height: none; }
-.quickt-modal-box .qt-dir-tabs { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; margin-bottom: 10px; }
-.quickt-modal-box .qt-price-grid { display: flex; gap: 8px; font-size: 12px; color: var(--sub); }
-.qt-price-grid label { min-width: 0; flex: 1; }
+.terminal-layer .quickt-modal-box { max-width: 540px; }
+.quickt-modal-box .modal-bd { padding: 14px 16px; max-height: none; }
+.qt-dir-tabs {
+  display: grid;
+  grid-template-columns: repeat(4,minmax(0,1fr));
+  gap: 4px;
+  padding: 4px;
+  margin-bottom: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+}
+.qt-dir-tabs button { font-family: var(--font-sans); padding: 4px; border-color: transparent; color: var(--sub); font-weight: 600; }
+.qt-price-grid {
+  display: grid;
+  grid-template-columns: repeat(3,minmax(0,1fr));
+  align-items: end;
+  gap: 9px;
+  font-size: 12px;
+  color: var(--sub);
+}
 .qt-price-grid input {
-  width: 100%;
-  min-height: 36px;
+  width: 100%; min-width: 0; min-height: 36px;
   padding: 5px 7px;
   margin-top: 4px;
   background: var(--surface);
   color: var(--text);
   border: 1px solid var(--line2);
   border-radius: var(--radius-inner);
-  font-size: 15px;
+  font: 600 15px var(--font-mono);
 }
-.quickt-modal-box .qt-lots { margin: 8px 0; gap: 5px; }
-.qt-lots .qt-chip { flex: auto; padding-inline: 5px; }
-.qt-summary, .qt-warning, .qt-risk {
+.qt-price-grid .qt-stop input { color: var(--warn-d); }
+.quickt-modal-box .qt-lots { margin: 10px 0; gap: 6px; }
+.qt-lots .qt-chip { min-height: 28px; padding-inline: 10px; background: var(--surface); border-color: var(--line2); }
+.qt-summary, .qt-policy, .qt-warning, .qt-guard-banner, .quickt-adv-details {
   font-size: 12px;
-  padding: 8px;
-  margin-bottom: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
   background: var(--surface);
+  border: 1px solid var(--line);
   border-radius: var(--radius-inner);
-  line-height: 1.5;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
 }
-.qt-summary, .qt-risk { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 4px; }
-.qt-warning { color: var(--warn-d); background: var(--warn-bg); border: 1px solid var(--warn-b); }
+.qt-summary { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
+.qt-summary div:nth-child(n+3) { padding-top: 6px; border-top: 1px solid var(--line); }
+.qt-summary dt { color: var(--sub); }
+.qt-summary dd { margin-top: 2px; font: 600 14px var(--font-mono); }
+.qt-risk dd { color: var(--warn-d); }
+.qt-risk[data-exceeded="true"] dd { color: var(--risk-d); }
+.qt-warning, .qt-guard-warn { color: var(--warn-d); background: var(--warn-bg); border-color: var(--warn-b); }
+.qt-guard-danger { color: var(--risk-d); background: var(--risk-bg); border-color: var(--risk-b); }
+.qt-cap-hint { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-top: 4px; }
+.qt-cap-hint .qt-chip { color: var(--warn-d); border-color: var(--warn); }
 .qt-tp { display: flex; align-items: center; gap: 6px; font-size: 12px; }
-.quickt-adv-details { font-size: 12px; border-top: 1px solid var(--line); }
-.quickt-adv-details summary { padding: 9px 0; color: var(--info-d); cursor: pointer; }
+.quickt-adv-details { padding-block: 0; margin-bottom: 0; background: var(--card); }
+.quickt-adv-details summary { padding: 9px 0; color: var(--sub); cursor: pointer; }
+.quickt-adv-details summary:hover { color: var(--info-d); }
 .quickt-adv-details .qt-quick-chips { margin-bottom: 8px; }
+.quickt-modal-box .modal-ft button { min-height: 34px; padding-inline: 16px; }
 @keyframes terminal-slide { from { transform: translateX(24px); opacity: 0; } }
 @keyframes terminal-rise { from { transform: translateY(24px); opacity: 0; } }
 @media (width < 960px) {
@@ -336,7 +472,7 @@ dialog.terminal-drawer, dialog.battle-sheet { padding: 0; justify-content: flex-
   .terminal-drawer .modal-ft { padding-bottom: calc(10px + env(safe-area-inset-bottom)) !important; }
   .terminal-drawer .terminal-actions button { flex: 1; white-space: normal; }
   dialog.terminal-layer :is(button,.modal-close,.qt-chip,.m-dir-btn), .terminal-layer .quickt-modal-box .modal-ft button, .sub-nav button, .qt-price-grid input,
-  .qt-risk input, .qt-tp, .quickt-adv-details summary, .tb-more-menu button { min-height: 44px; min-width: 44px; }
+  .qt-tp, .quickt-adv-details summary, .tb-more-menu button { min-height: 44px; min-width: 44px; }
   .qt-price-grid input { font-size: 16px; }
   .qt-price-grid label { display: flex; flex-direction: column; justify-content: flex-end; }
   .terminal-drawer input:not([type="checkbox"]) { min-height: 44px; }
@@ -346,4 +482,182 @@ dialog.terminal-drawer, dialog.battle-sheet { padding: 0; justify-content: flex-
 }
 @media (prefers-reduced-motion: reduce) {
   .console-v2 .battle-detail-drawer, .terminal-layer .modal-box, dialog.terminal-layer { animation: none; }
+}
+
+/* 今日作战台 */
+.page-trade { font-variant-numeric: tabular-nums; }
+.page-trade .console-v2 { padding: 0; background: transparent; border: none; box-shadow: none; }
+.page-trade .account-strip, .page-trade .pos-risk-wrap {
+  background: var(--card);
+  padding: 9px 12px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--line);
+}
+.page-trade .pos-risk-wrap.is-danger { border-color: var(--risk-b); }
+.page-trade .pos-risk-wrap.is-warn { border-color: var(--warn-b); }
+.risk-exposure { display: flex; align-items: center; gap: 10px; }
+.risk-exposure progress { margin: 0; width: clamp(64px, 8vw, 124px); background: var(--surface2); --fill: var(--info); }
+.is-danger .risk-exposure progress { --fill: var(--risk); }
+.is-warn .risk-exposure progress { --fill: var(--warn); }
+.risk-summary > span { padding-left: 12px; border-left: 1px solid var(--line2); }
+.trade-telemetry-row > :only-child { grid-column: 1 / -1; }
+.trade-telemetry-row :is(.msb-card,.premarket-wrap) { padding: 12px; gap: 10px; box-shadow: none; }
+.trade-telemetry-row .msb-card { justify-content: space-between; }
+.msb-left strong, .pm-left .pm-badge { font-size: 14px; font-weight: 600; }
+.msb-metrics:empty, .msb-metrics .msb-dot:first-child { display: none; }
+.msb-kpis, .eod-metrics, .recon-comparison, .recon-factors {
+  display: grid;
+  grid-template-columns: repeat(4,minmax(0,1fr));
+  gap: 8px;
+  color: var(--sub);
+  font-size: 11.5px;
+}
+.msb-kpis > div, .eod-metrics > div {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-inner);
+  padding: 8px 10px;
+  overflow-wrap: anywhere;
+}
+:is(.msb-kpis,.eod-metrics,.recon-comparison,.recon-factors) dd {
+  font: 600 14px/1.4 var(--font-mono);
+  margin: 3px 0;
+}
+:is(.msb-kpis,.eod-metrics) dd:not([class]), .recon-comparison dd, .recon-factors dd { color: var(--text); }
+.msb-kpis dd { font-size: 16px; }
+.msb-kpis .c-down { color: var(--down-d); }
+.msb-breadth { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 5px; font-size: 12px; color: var(--sub); }
+.msb-breadth div { flex-basis: 100%; display: flex; height: 6px; border-radius: 4px; overflow: hidden; }
+.msb-breadth i:first-child { background: var(--up); }
+.msb-breadth i:last-child { background: var(--down); }
+.pm-bar .pm-left { display: contents; }
+.pm-bar .pm-stat { order: 1; }
+.pm-bar .pm-right { order: 2; margin-left: auto; }
+.pm-bar { gap: 6px 10px; }
+.pm-bar .pm-badge { margin-right: auto; }
+.pm-bar :is(.pm-notice-chip,.pm-holiday-chip) { max-width: 100%; white-space: normal; }
+:is(.msb-kpis,.msb-breadth,.pm-preview,.eod-metrics,.eod-review) .up { color: var(--up-d); }
+:is(.msb-kpis,.msb-breadth,.pm-preview,.eod-metrics,.eod-review) .down { color: var(--down-d); }
+.pm-bar .pm-notice-chip { border-radius: var(--radius-xs); }
+.pm-preview {
+  width: 100%; margin-top: 10px; border-spacing: 0; border-collapse: separate;
+  border-radius: var(--radius-inner); border: 1px solid var(--line); overflow: hidden; background: var(--surface);
+}
+.pm-preview :is(th,td) { text-align: right; padding: 4px 8px; font-size: 12px; }
+.pm-preview th { background: var(--surface2); color: var(--sub); font-weight: 500; }
+.pm-preview td { border-top: 1px solid var(--line); font-family: var(--font-mono); }
+.pm-preview :is(th,td):first-child { text-align: left; font-family: var(--font-sans); }
+.pm-preview td span { font-family: var(--font-mono); color: var(--sub); }
+.page-trade .battle-grid { align-items: stretch; }
+.page-trade .battle-grid:has(.is-inline-open) { align-items: start; }
+button.selection-toggle { padding-block: 12px; border-color: var(--line2); text-align: left; }
+.selection-toggle span { flex: 1; }
+.selection-toggle[aria-expanded="true"] { background: var(--surface); border-color: var(--info-b); }
+
+/* 收盘归档、券商交割单与核验进度 */
+.terminal-layer .eod-box { max-width: 880px; }
+.eod-box .modal-bd { display: flex; flex-direction: column; gap: 14px; max-height: none; overflow-wrap: anywhere; }
+.eod-box .review-badges { margin-top: 9px; gap: 6px; }
+.review-badges span { border-radius: var(--radius-xs); padding: 2px 7px; }
+.review-badges span::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 6px; background: currentColor; border-radius: 50%; vertical-align: middle; }
+.eod-row, .eod-dates, .eod-outcomes, .eod-targets, .recon-heading, .recon-assets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: space-between;
+}
+.eod-dates { margin-left: auto; gap: 4px; justify-content: flex-start; }
+.eod-dates button { font-family: var(--font-mono); padding-inline: 6px; }
+.eod-dates [aria-pressed="true"] { color: var(--info-d); background: var(--info-bg); border-color: var(--info-b); }
+.eod-dates select {
+  width: 220px; max-width: 100%; min-height: 30px; color: var(--sub); font-size: 12px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-inner);
+}
+.eod-pipeline { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)); gap: 10px; list-style: none; }
+.eod-pipeline li, .review-step, .eod-review, .eod-alert, .eod-empty {
+  background: var(--surface);
+  border-radius: var(--radius-card);
+  padding: 12px;
+  border: 1px solid var(--line);
+  font-size: 12px;
+}
+.eod-pipeline li { position: relative; padding: 9px; color: var(--sub); --state: var(--sub); }
+.eod-pipeline li + li::before { content: ''; position: absolute; top: 20px; left: -11px; width: 10px; border-top: 1px solid var(--line2); }
+.eod-pipeline [data-state="done"] { --state: var(--safe-d); }
+.eod-pipeline [data-state="warn"] { --state: var(--warn-d); border-color: var(--warn-b); }
+.eod-pipeline [data-state="running"] { --state: var(--info-d); border-color: var(--info); }
+.eod-pipeline li > div { display: flex; justify-content: space-between; font-family: var(--font-mono); }
+.eod-pipeline b { color: var(--state); font: 500 11.5px var(--font-sans); }
+.eod-pipeline b::before { content: '○'; margin-right: 4px; }
+.eod-pipeline [data-state="done"] b::before { content: '✓'; }
+.eod-pipeline [data-state="warn"] b::before { content: '△'; }
+.eod-pipeline strong { display: block; margin: 6px 0 4px; color: var(--text); }
+.review-step { margin: 0; box-shadow: none; border-color: var(--info-b); }
+.review-step .eod-row strong, .eod-review strong { font-size: 13px; }
+.recon-card { margin: 10px 0 0; padding: 0; box-shadow: none; background: transparent; border: 0; }
+.recon-heading { margin-bottom: 8px; }
+.recon-heading span { color: var(--accent-d); }
+.recon-comparison, .recon-factors {
+  gap: 0; border: 1px solid var(--line); background: var(--card);
+  border-radius: var(--radius-inner); overflow-wrap: anywhere;
+}
+.recon-factors { grid-template-columns: repeat(5,minmax(0,1fr)); margin-top: 6px; }
+:is(.recon-comparison,.recon-factors) > div { padding: 7px 10px; border-right: 1px solid var(--line); }
+.recon-factors dd { font-size: 12px; font-weight: 500; }
+.recon-assets { margin-top: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line2); }
+.recon-assets b { font: 600 15px var(--font-mono); }
+.recon-notice { color: var(--warn-d); line-height: 1.65; margin: 10px 0; }
+.recon-notice strong { color: var(--safe-d); display: block; }
+.recon-card button.primary { margin-left: auto; }
+.eod-alert { background: var(--warn-bg); color: var(--warn-d); border-color: var(--warn-b); }
+.eod-alert.danger { background: var(--risk-bg); color: var(--risk-d); border-color: var(--risk-b); }
+.eod-alert.overnight { background: var(--accent-bg); color: var(--accent-d); border-color: var(--accent-b); }
+.eod-alert-title { font-weight: 600; }
+.eod-cap, .overnight span { display: block; }
+.eod-holding, .eod-targets span { margin-top: 6px; padding: 7px; background: var(--card); border-radius: var(--radius-inner); }
+.eod-metrics dd[data-ok="false"], .eod-review [data-result="MISSED_OPPORTUNITY"] { color: var(--warn-d); }
+.eod-metrics dd[data-ok="true"], .eod-review [data-ok="true"], .eod-review [data-result="ALIGNED_EXEC"] { color: var(--safe-d); }
+.eod-review [data-result="CONTRARY_EXEC"] { color: var(--risk-d); }
+.eod-table-wrap { overflow-x: auto; margin-top: 10px; }
+.eod-table-wrap table { width: 100%; min-width: 600px; border-collapse: collapse; background: var(--card); }
+.eod-table-wrap :is(th,td) { padding: 7px; text-align: left; border-bottom: 1px solid var(--line); }
+.eod-brief { white-space: pre-wrap; border-top: 1px solid var(--line); margin-top: 10px; padding-top: 10px; line-height: 1.7; }
+.eod-empty { text-align: center; }
+
+@media (width < 960px) {
+  .safety-actions button, .page-trade :is(.battle-toolbar,.battle-card,.pos-risk-wrap,.trade-telemetry-row,.account-strip,.sys-sop-strip,.bg-header) :is(button,summary),
+  .eod-dates select, .topbar-v3 .tb-clock-pill, .readiness-layer .modal-ft button { min-width: 44px; min-height: 44px; }
+  .safety-actions { margin-left: 0; }
+  .page-trade :is(.battle-card,.battle-toolbar) input:not([type="checkbox"]) { min-height: 44px; }
+  .safety-summary { flex-basis: 100%; }
+  .safety-actions button { flex: auto; }
+  .risk-summary > span { padding-left: 0; border: 0; }
+  .page-trade .bt-right { flex-wrap: wrap; }
+  .eod-box .modal-bd { padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
+}
+@media (max-width: 740px) {
+  .eod-pipeline { grid-template-columns: 1fr; gap: 6px; }
+  .eod-pipeline li { display: grid; grid-template-columns: 80px minmax(0,1fr) minmax(0,1fr); gap: 8px; align-items: center; }
+  .eod-pipeline strong { margin: 0; }
+  .eod-pipeline li + li::before { top: -7px; left: 20px; width: 0; height: 6px; border-left: 1px solid var(--line2); }
+  .eod-dates { margin: 0; width: 100%; }
+  .eod-dates select { flex: 1 1 120px; min-width: 0; }
+  .recon-comparison, .eod-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .recon-factors { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .recon-card button.primary { margin: 0; }
+  .review-step .terminal-actions button { flex: auto; white-space: normal; }
+}
+@media (max-width: 520px) {
+  .msb-kpis { gap: 4px; }
+  .msb-kpis > div { padding: 6px 4px; }
+  .msb-kpis dd { font-size: 14px; }
+  .pm-preview :is(th,td) { padding-inline: 3px; }
+  .pm-preview td span { display: block; }
+  .topbar-v3 .readiness-pill::before { display: none; }
+  .eod-box .review-badges span { font-size: 11px; padding-inline: 5px; }
+  .eod-box .modal-hd { padding: 8px 10px; }
+  .eod-pipeline li { grid-template-columns: 70px minmax(0,1fr); }
+  .eod-pipeline li > span { grid-column: 2; }
+  .recon-factors { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }

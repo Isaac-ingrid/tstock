@@ -29,7 +29,8 @@
     --scrim-solid: rgba(6, 9, 15, 0.80);
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.42);
     /* 排版、同心圆角与固定层级尺度 */
-    --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --on-primary: #ffffff;
     --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Monaco, Consolas, monospace;
     --radius-card: 10px;
     --radius-inner: 6px;
@@ -3685,10 +3686,10 @@
 /* ==================== Phase 3: 做T主工作台顶部紧凑遥测带与减噪样式 ==================== */
 .trade-telemetry-row {
   display: grid;
-  grid-template-columns: 1.08fr 1fr;
-  gap: 10px;
-  align-items: start;
-  margin-bottom: 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: stretch;
+  margin-bottom: 12px;
 }
 
 .trade-telemetry-row .premarket-wrap {

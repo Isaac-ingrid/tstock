@@ -5,7 +5,7 @@ import { deriveRotationGateFromSentiment } from '../services/positionSizing.js';
 
 /**
  * 全市场超短情绪温度计 & 炸板率风控总阀（Phase 3 紧凑 Bento 指标卡版）
- * 默认浓缩为单行高密度遥测卡，与 PreMarketPanel 等高并排；点击「指令 ▾」展开完整做T/打板可做与禁止细则
+ * 默认展示四项情绪指标和涨跌家数，与 PreMarketPanel 等高并排；点击「指令 ▾」展开完整做T/打板可做与禁止细则
  */
 export default function MarketSentimentBar({
   externalSentiment = null,
@@ -123,6 +123,7 @@ export default function MarketSentimentBar({
     };
   })();
 
+  const hasBreadth = Number(upCount) + Number(downCount) > 0;
   const isDanger = riskValve === 'RED' || macroTiming?.posture === 'HOLD_FIRE';
   const isWarn = riskValve === 'YELLOW';
   const toneCls = isDanger ? 'tone-danger' : isWarn ? 'tone-warn' : 'tone-safe';
@@ -131,118 +132,13 @@ export default function MarketSentimentBar({
     <div className={`msb-card ${toneCls} ${compact ? 'is-compact' : ''}`}>
       <div className="msb-main-row">
         <div className="msb-left">
+          <strong>超短情绪与天时总阀</strong>
           <span className={`msb-valve-pill ${toneCls}`}>{valveLabel}</span>
 
           <span className="msb-temp num-mono" title="全市场超短综合情绪温度 (0~100)">
             <b>{Math.round(temperature)}°</b>
             <em>{cyclePhase}</em>
           </span>
-
-          <div className="msb-metrics num-mono">
-            <span title="上涨家数 : 下跌家数">
-              涨跌 <b className="c-up">{upCount}</b>:<b className="c-down">{downCount}</b>
-              <small>({upRatio !== null && upRatio !== undefined && Number.isFinite(Number(upRatio)) ? `${Number(upRatio).toFixed(0)}%` : '—'})</small>
-            </span>
-            <span className="msb-dot" aria-hidden="true" />
-            <span title={`涨停 ${limitUpCount} 家 / 炸板 ${brokenBoardCount} 家`}>
-              炸板{' '}
-              <b className={brokenRate >= 40 ? 'c-up' : brokenRate >= 30 ? 'c-warn' : 'c-down'}>
-                {Number(brokenRate || 0).toFixed(0)}%
-              </b>
-            </span>
-            <span className="msb-dot" aria-hidden="true" />
-            <span title={`跌停 ${limitDownCount} 家 · 最高连板 ${maxLadder} 板`}>
-              高标 <b className="c-info">{maxLadder}板</b>
-              {limitDownCount >= 10 && <em className="msb-dt-warn"> · 跌停{limitDownCount}</em>}
-            </span>
-            {macroTiming && (
-              <>
-                <span className="msb-dot" aria-hidden="true" />
-                <span
-                  title={`${macroTiming.anchorName || '上证'} ${macroTiming.structureLabel || ''} ｜ BOLL 支撑 ${macroTiming.bollLower || '—'} / 中轨 ${macroTiming.bollMid || '—'} / 压力 ${macroTiming.bollUpper || '—'} ｜ ${macroTiming.reason || ''}`}
-                  style={{ fontWeight: 700 }}
-                >
-                  天时{' '}
-                  <b
-                    className={
-                      macroTiming.posture === 'FULL_ATTACK'
-                        ? 'c-up'
-                        : macroTiming.posture === 'HOLD_FIRE'
-                        ? 'c-down'
-                        : 'c-warn'
-                    }
-                  >
-                    {macroTiming.structureLabel}·{macroTiming.rangeText}
-                  </b>
-                  {macroTiming.topDivergence && (
-                    <em style={{ color: 'var(--up)', marginLeft: '4px', fontStyle: 'normal', fontWeight: 800 }}>
-                      ⚠️顶背离
-                    </em>
-                  )}
-                  {macroTiming.bottomDivergence && (
-                    <em style={{ color: 'var(--down-d)', marginLeft: '4px', fontStyle: 'normal', fontWeight: 800 }}>
-                      🎯底背离
-                    </em>
-                  )}
-                </span>
-                {macroTiming.oneilRegime?.primary?.distributionDays?.available && (
-                  <>
-                    <span className="msb-dot" aria-hidden="true" />
-                    <span
-                      title={`${macroTiming.oneilRegime.summary || ''}（${macroTiming.oneilRegime.note || ''}）`}
-                      style={{ fontSize: '11.5px', fontWeight: 700 }}
-                    >
-                      {macroTiming.oneilRegime.primary.distributionDays.riskLabel}
-                      {macroTiming.oneilRegime.primary.ftd?.available &&
-                        macroTiming.oneilRegime.primary.ftd.state !== 'UPTREND_INTACT' && (
-                          <em style={{ fontStyle: 'normal', marginLeft: '5px', color: 'var(--accent)' }}>
-                            {macroTiming.oneilRegime.primary.ftd.stateLabel}
-                          </em>
-                        )}
-                    </span>
-                  </>
-                )}
-              </>
-            )}
-            {effRotationGate && (
-              <>
-                <span className="msb-dot" aria-hidden="true" />
-                <span
-                  title={`${effRotationGate.fiveStateLabel} ｜ ${effRotationGate.shortGateReason} ｜ ${effRotationGate.ignitionRuleHint || ''}`}
-                  style={{
-                    fontSize: '11px',
-                    padding: '1px 6px',
-                    borderRadius: '4px',
-                    fontWeight: 700,
-                    background: effRotationGate.shortGateOpen ? 'var(--safe-bg)' : 'var(--warn-bg)',
-                    color: effRotationGate.shortGateOpen ? 'var(--safe-d)' : 'var(--warn-d)',
-                    border: `1px solid ${effRotationGate.shortGateOpen ? 'var(--safe-b)' : 'var(--warn-b)'}`,
-                  }}
-                >
-                  {effRotationGate.shortGateLabel}
-                </span>
-              </>
-            )}
-            {coverage && coverage.verdict !== 'complete' && (
-              <>
-                <span className="msb-dot" aria-hidden="true" />
-                <span
-                  title={coverage.summaryText}
-                  style={{
-                    fontSize: '10.5px',
-                    padding: '1px 6px',
-                    borderRadius: '4px',
-                    background: 'var(--warn-bg)',
-                    border: '1px solid var(--warn-b)',
-                    color: 'var(--warn)',
-                    fontWeight: 700,
-                  }}
-                >
-                  ⚠️ 覆盖降级 {coverage.evaluated}/{coverage.universe_size}
-                </span>
-              </>
-            )}
-          </div>
         </div>
 
         <div className="msb-right">
@@ -267,6 +163,113 @@ export default function MarketSentimentBar({
             {detailOpen ? '收起 ▴' : '指令 ▾'}
           </button>
         </div>
+      </div>
+
+      <dl className="msb-kpis">
+        <div title={`涨停 ${limitUpCount} 家 / 炸板 ${brokenBoardCount} 家`}><dt>涨停</dt><dd className="up">{limitUpCount}</dd></div>
+        <div><dt>炸板率</dt><dd className={brokenRate >= 40 ? 'c-up' : brokenRate >= 30 ? 'c-warn' : 'c-down'}>{Number(brokenRate || 0).toFixed(1)}%</dd></div>
+        <div title={`跌停 ${limitDownCount} 家 · 最高连板 ${maxLadder} 板`}><dt>最高连板</dt><dd>{maxLadder}板</dd></div>
+        <div><dt>上涨占比</dt><dd>{upRatio != null && Number.isFinite(Number(upRatio)) ? Number(upRatio).toFixed(0) + '%' : '—'}</dd></div>
+      </dl>
+      <div className="msb-breadth" title="上涨家数 : 下跌家数">
+        <span>涨 <b className="up">{upCount}</b> 家</span>
+        {limitDownCount >= 10 && <em className="msb-dt-warn">跌停{limitDownCount}</em>}
+        <span>跌 <b className="down">{downCount}</b> 家</span>
+        {hasBreadth && (
+          <div aria-hidden="true">
+            <i style={{ flexGrow: Number(upCount) }} />
+            <i style={{ flexGrow: Number(downCount) }} />
+          </div>
+        )}
+      </div>
+      <div className="msb-metrics num-mono">
+        {macroTiming && (
+          <>
+            <span className="msb-dot" aria-hidden="true" />
+            <span
+              title={`${macroTiming.anchorName || '上证'} ${macroTiming.structureLabel || ''} ｜ BOLL 支撑 ${macroTiming.bollLower || '—'} / 中轨 ${macroTiming.bollMid || '—'} / 压力 ${macroTiming.bollUpper || '—'} ｜ ${macroTiming.reason || ''}`}
+              style={{ fontWeight: 700 }}
+            >
+              天时{' '}
+              <b
+                className={
+                  macroTiming.posture === 'FULL_ATTACK'
+                    ? 'c-up'
+                    : macroTiming.posture === 'HOLD_FIRE'
+                    ? 'c-down'
+                    : 'c-warn'
+                }
+              >
+                {macroTiming.structureLabel}·{macroTiming.rangeText}
+              </b>
+              {macroTiming.topDivergence && (
+                <em style={{ color: 'var(--up)', marginLeft: '4px', fontStyle: 'normal', fontWeight: 800 }}>
+                  ⚠️顶背离
+                </em>
+              )}
+              {macroTiming.bottomDivergence && (
+                <em style={{ color: 'var(--down-d)', marginLeft: '4px', fontStyle: 'normal', fontWeight: 800 }}>
+                  🎯底背离
+                </em>
+              )}
+            </span>
+            {macroTiming.oneilRegime?.primary?.distributionDays?.available && (
+              <>
+                <span className="msb-dot" aria-hidden="true" />
+                <span
+                  title={`${macroTiming.oneilRegime.summary || ''}（${macroTiming.oneilRegime.note || ''}）`}
+                  style={{ fontSize: '11.5px', fontWeight: 700 }}
+                >
+                  {macroTiming.oneilRegime.primary.distributionDays.riskLabel}
+                  {macroTiming.oneilRegime.primary.ftd?.available &&
+                    macroTiming.oneilRegime.primary.ftd.state !== 'UPTREND_INTACT' && (
+                      <em style={{ fontStyle: 'normal', marginLeft: '5px', color: 'var(--accent)' }}>
+                        {macroTiming.oneilRegime.primary.ftd.stateLabel}
+                      </em>
+                    )}
+                </span>
+              </>
+            )}
+          </>
+        )}
+        {effRotationGate && (
+          <>
+            <span className="msb-dot" aria-hidden="true" />
+            <span
+              title={`${effRotationGate.fiveStateLabel} ｜ ${effRotationGate.shortGateReason} ｜ ${effRotationGate.ignitionRuleHint || ''}`}
+              style={{
+                fontSize: '11px',
+                padding: '1px 6px',
+                borderRadius: '4px',
+                fontWeight: 700,
+                background: effRotationGate.shortGateOpen ? 'var(--safe-bg)' : 'var(--warn-bg)',
+                color: effRotationGate.shortGateOpen ? 'var(--safe-d)' : 'var(--warn-d)',
+                border: `1px solid ${effRotationGate.shortGateOpen ? 'var(--safe-b)' : 'var(--warn-b)'}`,
+              }}
+            >
+              {effRotationGate.shortGateLabel}
+            </span>
+          </>
+        )}
+        {coverage && coverage.verdict !== 'complete' && (
+          <>
+            <span className="msb-dot" aria-hidden="true" />
+            <span
+              title={coverage.summaryText}
+              style={{
+                fontSize: '10.5px',
+                padding: '1px 6px',
+                borderRadius: '4px',
+                background: 'var(--warn-bg)',
+                border: '1px solid var(--warn-b)',
+                color: 'var(--warn)',
+                fontWeight: 700,
+              }}
+            >
+              ⚠️ 覆盖降级 {coverage.evaluated}/{coverage.universe_size}
+            </span>
+          </>
+        )}
       </div>
 
       {/* 红灯退潮总阀默认直出简短警示，平时按需点击「指令 ▾」展开 */}

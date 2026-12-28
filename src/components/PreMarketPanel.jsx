@@ -156,6 +156,7 @@ export default function PreMarketPanel({
           px,
           vr: +s.vr || 0,
           gapPct,
+          realGapPct,
           chgPct,
           tier,
           aucLead,
@@ -203,6 +204,8 @@ export default function PreMarketPanel({
 
   if (!pool || pool.length === 0) return null;
 
+  const uncheckedCount = auctionRows.filter(({ nInfo }) =>
+    !nInfo || nInfo.noticeUnchecked || nInfo.riskLevel === '未核验').length;
   const highOpenCnt = auctionRows.filter((r) => r.gapPct >= 1.5).length;
   const lowOpenCnt = auctionRows.filter((r) => r.gapPct <= -1.5).length;
   const nukeCnt = auctionRows.filter((r) => r.gapPct <= -4.0).length;
@@ -218,11 +221,11 @@ export default function PreMarketPanel({
 
   return (
     <div className={wrapCls}>
-      {/* 顶栏精简摘要条：非竞价时段默认只占 1 行，点击可随时展开 */}
+      {/* 非竞价时段展示前三项摘要，完整表保留所有排雷与跳转操作 */}
       <div className="pm-bar">
         <div className="pm-left">
           <span className={`pm-badge ${auctionWindow ? 'live' : ''}`}>
-            {auctionWindow ? '🌅 09:15-09:30 竞价实时速览' : '🌅 竞价速览 & 盘前排雷'}
+            {auctionWindow ? '09:15-09:30 竞价实时速览' : '盘前竞价与公告排雷'}
           </span>
 
           <span className="pm-stat">
@@ -235,23 +238,23 @@ export default function PreMarketPanel({
             {nukeCnt > 0 && <span className="pm-nuke"> · 🚨 深水核按钮 {nukeCnt}</span>}
           </span>
 
-          <span className="pm-sep" />
-
           {noticeLoading ? (
-            <span className="pm-notice-chip loading">⏳ 公告排雷扫描中…</span>
+            <span className="pm-notice-chip loading">公告排雷扫描中…</span>
           ) : noticeErr ? (
-            <span className="pm-notice-chip warn" title={noticeErr}>⚠️ 排雷接口未连接</span>
+            <span className="pm-notice-chip warn" title={noticeErr}>排雷接口未连接</span>
           ) : redAlerts.length > 0 ? (
             <span className="pm-notice-chip danger">
               🚨 检出 {redAlerts.length} 只高危利空公告
             </span>
           ) : yellowAlerts.length > 0 ? (
             <span className="pm-notice-chip warn">
-              ⚠️ {yellowAlerts.length} 只留意类公告（无红牌雷）
+              ⚠️ {yellowAlerts.length} 只留意类公告
             </span>
+          ) : uncheckedCount > 0 ? (
+            <span className="pm-notice-chip warn">公告未核验 {uncheckedCount} 只</span>
           ) : (
             <span className="pm-notice-chip safe">
-              🛡️ 盘前排雷安全（{pool.length}只近35天无红牌利空）
+              {pool.length}只近35天无红牌利空
             </span>
           )}
 
@@ -291,6 +294,7 @@ export default function PreMarketPanel({
             type="button"
             className={`mini ${expanded ? 'primary' : ''}`}
             style={{ marginLeft: 0 }}
+            aria-expanded={expanded}
             onClick={() => setExpanded((v) => !v)}
           >
             {expanded ? '收起竞价表 ▴' : '展开竞价速览 ▾'}
@@ -352,7 +356,24 @@ export default function PreMarketPanel({
         </div>
       )}
 
-      {/* 展开后的集合竞价一屏速览表 */}
+      {/* 摘要仅展示有真实开盘价的竞价分层 */}
+      {!expanded && (
+        <table className="pm-preview">
+          <thead><tr><th>标的</th><th>高开%</th><th>量比</th><th>竞价分层</th></tr></thead>
+          <tbody>
+            {auctionRows.slice(0, 3).map(r => (
+              <tr key={r.code6}>
+                <td>{r.name} <span>{r.code6}</span></td>
+                <td className={r.realGapPct > 0 ? 'up' : r.realGapPct < 0 ? 'down' : ''}>
+                  {r.realGapPct == null ? '—' : (r.realGapPct > 0 ? '+' : '') + f2(r.realGapPct) + '%'}
+                </td>
+                <td>{r.vr > 0 ? f2(r.vr) : '—'}</td>
+                <td>{r.realGapPct == null ? '待开盘' : r.tier.tag}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       {expanded && (
         <div className="pm-table-wrap">
           <table className="pm-table">

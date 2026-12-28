@@ -40,28 +40,28 @@ colors:
   scrim-solid: "rgba(6, 9, 15, 0.80)"
 typography:
   sans:
-    fontFamily: "Inter, -apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif"
+    fontFamily: '"IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
   mono:
     fontFamily: "JetBrains Mono, SF Mono, ui-monospace, Menlo, Consolas, monospace"
   h1:
-    fontFamily: "Inter, -apple-system, PingFang SC, sans-serif"
+    fontFamily: '"IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
     fontSize: "18px"
     lineHeight: "1.2"
     fontWeight: "600"
     letterSpacing: "-0.02em"
   h2:
-    fontFamily: "Inter, -apple-system, PingFang SC, sans-serif"
+    fontFamily: '"IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
     fontSize: "14px"
     lineHeight: "1.3"
     fontWeight: "600"
     letterSpacing: "-0.01em"
   body:
-    fontFamily: "Inter, -apple-system, PingFang SC, sans-serif"
+    fontFamily: '"IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
     fontSize: "13px"
     lineHeight: "1.55"
     fontWeight: "400"
   caption:
-    fontFamily: "Inter, -apple-system, PingFang SC, sans-serif"
+    fontFamily: '"IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
     fontSize: "11.5px"
     lineHeight: "1.4"
     fontWeight: "500"
@@ -117,6 +117,8 @@ Obsidian Dark (`html[data-theme="dark"]`) is the default workspace mode; Clean D
 | `--scrim-solid` | `rgba(6, 9, 15, 0.80)` | `rgba(15, 23, 42, 0.52)` |
 
 ## Typography
+
+- Resolve `--font-sans` locally using `"IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`. No network font requests.
 
 - Apply `font-variant-numeric: tabular-nums` to all stock codes, prices, percentages, share counts, timestamps, orderbook depths, and P&L tables so live quote ticks never shift column widths.
 - Apply `text-wrap: balance` to headings and `text-wrap: pretty` to explanatory notes.

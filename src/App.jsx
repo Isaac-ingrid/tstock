@@ -139,7 +139,7 @@ export default function App() {
   useEffect(() => {
     if (typeof document !== 'undefined') {
       document.documentElement.dataset.theme = uiTheme;
-      const metaColor = uiTheme === 'dark' ? '#0b0e14' : '#ffffff';
+      const metaColor = getComputedStyle(document.documentElement).getPropertyValue(uiTheme === 'dark' ? '--bg' : '--card').trim();
       let meta = document.querySelector('meta[name="theme-color"]');
       if (!meta) {
         meta = document.createElement('meta');
@@ -2709,7 +2709,6 @@ export default function App() {
       />
 
       <div className="app-workspace">
-        <SafetyStatus {...{ vaultStatus, trustGateMeta, sentimentMeta, resolveVault }} />
         <TopNav
           posRules={posRules}
           readinessAudit={readinessAudit}
@@ -2756,6 +2755,7 @@ export default function App() {
         />
 
         <div className="app-body">
+          <SafetyStatus {...{ vaultStatus, trustGateMeta, sentimentMeta, resolveVault }} onExport={handleExport} />
           <PwaInstallBanner
             visible={pwa.showMobileBanner}
             canNativePrompt={pwa.canNativePrompt}

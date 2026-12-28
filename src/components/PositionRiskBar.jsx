@@ -39,7 +39,7 @@ export default function PositionRiskBar({
   onRelockTilt,
   onSelectStock,
   referenceDate = null,
-  rulesOpen, onRulesOpenChange, unclosedTCount = 0, entryLimit,
+  rulesOpen, onRulesOpenChange, unclosedTCount = 0, entryLimit, dailyRisk,
 }) {
   const [localOpen, setLocalOpen] = useState(false);
   const open = rulesOpen ?? localOpen;
@@ -154,7 +154,12 @@ export default function PositionRiskBar({
       }`}
     >
       <div className="risk-summary">
-        <b>仓位 {totalPosPct.toFixed(1)}% / 上限 {capPct}%</b>
+        <div className="risk-exposure">
+          <progress aria-label="总仓位百分比" max={100} value={Math.min(100, Math.max(0, totalPosPct))} />
+          <b>仓位 {totalPosPct.toFixed(1)}% / 上限 {capPct}%</b>
+        </div>
+        {dailyRisk && <span>今日已用风险 <strong>{dailyRisk.missingRiskLog ? '待核对' : dailyRisk.usedTotalR.toFixed(2) + 'R / 2.00R'}</strong></span>}
+        <span>单票上限 <b>{posRules.singleMaxPct}%</b></span>
         <span>可用现金 ¥{money(cash).replace('+', '')}</span>
         {unclosedTCount > 0 && <strong>未平T {unclosedTCount} 笔</strong>}
         <span>{capLabel}{entryLimit < sentimentCap && ' · 降级限仓'}</span>

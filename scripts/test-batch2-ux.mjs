@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { createReactComponentHarness } from './react-harness.mjs';
 import * as site from '../src/data/site.js';
 import * as api from '../src/services/api.js';
+import * as guard from '../src/services/preTradeGuard.js';
 import * as risk from '../src/services/risk.js';
 import * as calendar from '../src/services/calendar.js';
 import * as trading from '../src/services/tradingSystem.js';
@@ -18,7 +19,7 @@ const modules = {
   '../data/site.js': site, '../services/utils.js': utils, '../services/inventory.js': inventory,
   '../services/api.js': { ...api, fetchQuotes: async () => ({}) },
   '../services/calendar.js': { ...calendar, syncRemoteTradeCalendar: async () => {} },
-  '../services/risk.js': risk, '../services/tradingSystem.js': trading,
+  '../services/preTradeGuard.js': guard, '../services/risk.js': risk, '../services/tradingSystem.js': trading,
   './ModalLayer.jsx': 'layer', './Icons.jsx': 'icon', './RiskConfirmCard.jsx': 'risk-confirm',
 };
 function mount(t, name, overrides = {}, options = {}) {
@@ -142,6 +143,8 @@ test('桌面五个父入口和移动固定五格，尾盘只改变角标', t => 
   for (const [activeTab, parent] of [['tabTail', '选股中心'], ['tabAccount', '账户与台账']]) {
     const nav = find(rail.render({ activeTab, tailWindow: true }), 'nav');
     const links = nodes(nav).filter(el => el.type === 'a');
+    assert.deepEqual(links.map(el => text(nodes(el).find(x => x.props.className === 'sr-item-lbl'))),
+      ['今日作战台','打板连板','尾盘起爆','账户与账本','策略战绩']);
     assert.deepEqual(links.map(el => el.props['aria-label']), ['今日作战','市场看板','选股中心','账户与台账','策略战绩']);
     assert.equal(links.find(el => el.props['aria-current'])?.props['aria-label'], parent);
     assert.match(text(nav), /尾盘/);
@@ -255,4 +258,122 @@ test('快诊切换标的时忽略迟到的旧报告', async t => {
   await settle();
   assert.match(text(h.render()), /新报告/);
   assert.doesNotMatch(text(h.render()), /旧报告/);
+});
+
+test('首次拉取保持 BLOCKED，失败、停用和迟到回包均不会误显示校验中', async t => {
+  let acceptTrust, rejectMood;
+  const doc = { ...events, hidden: false };
+  const h = createReactComponentHarness('src/services/useRiskFeeds.js', {
+    './preTradeGuard.js': guard,
+    './api.js': {
+      fetchReadinessAudit: () => new Promise(() => {}),
+      fetchStrategyPerf: () => new Promise(resolve => { acceptTrust = resolve; }),
+      fetchLimitUpPool: () => new Promise((_, reject) => { rejectMood = reject; }),
+    },
+  }, { entry: 'useRiskFeeds', globals: { document: doc, setTimeout: () => 1, clearTimeout() {} } });
+  t.after(() => h.unmount());
+  const args = [true, () => {}];
+  const cold = h.render(args);
+  for (const meta of [cold.trustGateMeta, cold.sentimentMeta, cold.readinessMeta]) {
+    assert.equal(meta.loading, true);
+    assert.equal(meta.isStale, true);
+    assert.equal(meta.degradationLevel, 'BLOCKED');
+  }
+  assert.equal(cold.strategyTrustGates, null);
+  assert.equal(cold.liveSentiment, null);
+  acceptTrust({ ok: true, trustGates: { steady: { recR: 1 } } });
+  rejectMood(new Error('离线'));
+  await settle();
+  const ready = h.render(args);
+  assert.equal(ready.trustGateMeta.loading, false);
+  assert.equal(ready.trustGateMeta.degradationLevel, 'NORMAL');
+  assert.equal(ready.sentimentMeta.loading, false);
+  assert.equal(ready.sentimentMeta.error, '离线');
+  assert.equal(ready.sentimentMeta.degradationLevel, 'BLOCKED');
+  const disabled = [false, args[1]];
+  assert.equal(h.render(disabled).sentimentMeta.error, '');
+  doc.hidden = true;
+  h.render(args);
+  assert.equal(h.render(args).trustGateMeta.loading, false);
+  h.render(disabled);
+  doc.hidden = false;
+  h.render(args);
+  assert.equal(h.render(args).trustGateMeta.loading, true);
+  assert.equal(h.render(disabled).trustGateMeta.loading, false);
+  acceptTrust({ ok: true, trustGates: { steady: { recR: 1 } } });
+  await settle();
+  assert.equal(h.render(disabled).trustGateMeta.degradationLevel, 'BLOCKED');
+});
+
+test('安全条区分校验、过期、错误、情绪降级与金库操作', t => {
+  const h = mount(t, 'SafetyStatus');
+  const actions = [];
+  const props = { trustGateMeta: { isStale: true, loading: true },
+    sentimentMeta: { isStale: true, loaded: true }, vaultStatus: { conflict: true },
+    resolveVault: action => actions.push(action) };
+  const tree = h.render({ ...props, onExport: () => actions.push('export') });
+  assert.equal(tree.props.role, 'alert');
+  assert.match(text(tree), /策略信任门控 · 校验中.*天时总阀 · 数据已过期.*云金库版本冲突/);
+  for (const label of ['导出备份', '保留本地并推送', '合并后同步', '放弃本地拉取云端'])
+    button(tree, label).props.onClick();
+  assert.deepEqual(actions, ['export', 'keep', 'merge', 'pull']);
+  assert.equal(button(h.render(props), '导出备份'), undefined);
+  const retry = h.render({ ...props, trustGateMeta: { isStale: true, loading: true, error: '失败' },
+    vaultStatus: { error: '离线' } });
+  assert.match(text(retry), /门控 · 失败.*金库未同步.*离线/);
+  button(retry, '重试同步').props.onClick();
+  assert.equal(actions.at(-1), 'retry');
+  const ok = { vaultStatus: { ready: true }, trustGateMeta: {}, sentimentMeta: {} };
+  assert.equal(h.render(ok), null);
+  assert.equal(h.render({ ...ok, sentimentMeta: { degradationLevel: 'LIMITED_SENTIMENT' } }).props.role, 'status');
+});
+
+test('准入五项独立显示，进度条不授予资格，未知检查保持待核实', t => {
+  const h = mount(t, 'ReadinessDrawer');
+  const tree = h.render({ audit: { overallVerdict: 'PAPER_ONLY', authorizedCandidates: [{ candidate: '错误授权' }],
+    forwardSampleGate: { paperVsBrokerReconciledDays: 11, checks: { reconciliation: true, independentSamples: false },
+      strategies: { steady: { liveVersionedClosedCount: 7 }, excluded: { paperOnly: true, liveVersionedClosedCount: 22 } } } } });
+  const gates = nodes(tree).filter(el => el.type === 'li');
+  assert.equal(gates.length, 5);
+  assert.deepEqual(gates.map(g => text(find(g, 'span'))), ['通过','未过线','待核实','待核实','待核实']);
+  assert.deepEqual(nodes(tree).filter(el => el.type === 'progress').map(p => [p.props.value, p.props.max]), [[10,10],[7,20]]);
+  assert.match(text(tree), /未获准.*仅累计 10 日对账无法解锁/);
+  assert.doesNotMatch(text(tree), /错误授权/);
+});
+
+test('对账保留同账户快照，未核销、金库未同步、无效资产和刷新中均禁提交', async t => {
+  let qualified = false;
+  const h = mount(t, 'ReconciliationCard', { '../services/api.js': {
+    fetchPaperAttribution: async () => ({ qualified, todayReconciled: true, BrokerActual: { brokerImportedCount: 4, manualCount: 0 },
+      attribution: { brokerNet: 99, portfolioNet: 88 } }),
+  } });
+  const props = { totalAssets: 100000, refreshKey: 'a:1', vaultSynced: true };
+  const disabled = changes => button(h.render({ ...props, ...changes }), '确认归档').props.disabled;
+  h.render(props);
+  await settle();
+  assert.equal(disabled(), true);
+  qualified = true;
+  props.refreshKey = 'a:2';
+  assert.equal(disabled(), true);
+  assert.match(text(h.render()), /今日已归档，同日重核只计一天/);
+  await settle();
+  assert.equal(disabled(), false);
+  assert.match(text(h.render()), /实盘净额99.00.*纸面净额88.00.*选股.*门禁.*执行.*仓位与退出.*实盘与纸面差额/);
+  assert.equal(disabled({ vaultSynced: false }), true);
+  for (const totalAssets of [0, -1, NaN, Infinity]) assert.equal(disabled({ totalAssets }), true);
+});
+
+test('终端界面只引用语义色，快记硬警告均位于输入和折叠区之前', () => {
+  const read = file => readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+  for (const file of ['src/App.jsx','css/terminal.css', ...['SafetyStatus','TopNav','SideRail','MarketSentimentBar',
+    'PreMarketPanel','ConsoleSection','PositionRiskBar','BattleCardGrid','Modals','PostMarketModal','ReadinessDrawer',
+    'ReconciliationCard'].map(name => 'src/components/' + name + '.jsx')]) {
+    assert.doesNotMatch(read(file), /#(?:[a-f\d]{3,4}|[a-f\d]{6}|[a-f\d]{8})\b/i, file);
+  }
+  const app = read('src/App.jsx');
+  assert.match(app, /<TopNav\s[\s\S]*?<div className="app-body">\s*<SafetyStatus [^\n]+onExport=\{handleExport\}/);
+  const quick = read('src/components/Modals.jsx').split('export function StockReasonModal')[0];
+  const guards = quick.split('className="qt-price-grid"')[0];
+  assert.match(guards, /isTiltLocked[\s\S]+qt-guard-danger[\s\S]+intradayDistLock[\s\S]+forbidPositiveT[\s\S]+channelDisc[\s\S]+isVirtualTailOnly[\s\S]+qt-guard-warn/);
+  assert.doesNotMatch(guards, /<details/);
 });

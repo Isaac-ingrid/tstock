@@ -804,16 +804,18 @@ function BattleCardItem({
         <div className="bc-v-head">
           <span className="bc-v-badge">{sig.badge}</span>
           <span className="bc-v-trend num-mono">
-            {isVirtualTail ? '次日早盘兑现' : `日线${c.trend} · ${c.grid.toFixed(1)}格`}
+            {isVirtualTail ? '次日早盘兑现' : `日线${c.trend} · ${Number.isFinite(c.grid) ? c.grid.toFixed(1) : '—'}格`}
           </span>
         </div>
         <div className="bc-v-line">{sig.headline}</div>
       </div>
 
-      {/* 默认极简 3 关键数字条（一眼看买/卖/止损或浮盈） */}
+      {/* 三列价位与持仓矩阵 */}
       <div className="bc-mini-kpis bc-layer num-mono">
         {hasPos ? (
           <>
+            <div className="bc-mk-item"><span className="k">持仓</span><b className="v">{pos.sh} 股</b></div>
+            <div className="bc-mk-item"><span className="k">成本</span><b className="v">¥{f2(pos.cost)}</b></div>
             <div className="bc-mk-item">
               <span className="k">浮盈</span>
               <b className={`v ${pos.floatPL > 0 ? 'up' : pos.floatPL < 0 ? 'down' : ''}`}>
@@ -821,8 +823,12 @@ function BattleCardItem({
               </b>
             </div>
             <div className="bc-mk-item">
-              <span className="k">{isVirtualTail ? '目标一' : '高抛卖点'}</span>
-              <b className="v up">¥{f2(isVirtualTail && s.tp1 ? s.tp1 : c.outA)}</b>
+              <span className="k">{isVirtualTail ? '目标一' : '低吸买点'}</span>
+              <b className="v">¥{f2(isVirtualTail ? s.tp1 || c.outA : c.inA)}</b>
+            </div>
+            <div className="bc-mk-item">
+              <span className="k">{isVirtualTail ? '目标二' : '高抛卖点'}</span>
+              <b className="v up">¥{f2(isVirtualTail ? s.tp2 || c.outB : c.outA)}</b>
             </div>
             <div className="bc-mk-item">
               <span className="k">{c.customStopPx > 0 ? '硬止损' : '止损位'}</span>
@@ -833,7 +839,7 @@ function BattleCardItem({
           <>
             <div className="bc-mk-item">
               <span className="k">低吸买点</span>
-              <b className="v down">¥{f2(c.inA)}</b>
+              <b className="v">¥{f2(c.inA)}</b>
             </div>
             <div className="bc-mk-item">
               <span className="k">压力止盈</span>
@@ -1287,9 +1293,10 @@ function BattleCardItem({
                 : '＋ 建仓'}
             </button>
           )}
-          <span className="bc-detail-hint">
-            {isDetailOpen ? '详情已打开' : '点卡片进详情'}
-          </span>
+          <button type="button" className="bc-act-btn" onClick={handleOpenDetail}>
+            {isVirtualTail ? '尾盘详情' : isDetailOpen ? '收起详情' : '详情面板'}
+          </button>
+          {onJumpDiagnosis && <button type="button" className="bc-act-btn" onClick={() => onJumpDiagnosis(code6)}>诊股</button>}
         </div>
 
         <button

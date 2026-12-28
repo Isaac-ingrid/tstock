@@ -84,10 +84,11 @@ export default function SideRail({
         }}
         title={collapsed ? `${item.label} · ${item.desc}` : item.desc}
         aria-label={item.label}
+        aria-labelledby={collapsed ? undefined : `rail-${item.tab}`}
         aria-current={isActive ? 'page' : undefined}
       >
         <Icon name={item.iconKey} size={16} active={isActive} />
-        {!collapsed && <span className="sr-item-lbl">{item.label}</span>}
+        {!collapsed && <span id={`rail-${item.tab}`} className="sr-item-lbl">{item.displayLabel || item.label}</span>}
         {showTail && <span className="nav-tail">{collapsed ? '尾' : '尾盘'}</span>}
         {!collapsed && !showTail && badge != null && (
           <span className={`sr-badge num-mono ${isTagBadge ? 'is-tag' : ''}`}>{badge}</span>
@@ -114,7 +115,7 @@ export default function SideRail({
           {!collapsed && (
             <span className="sr-brand-copy">
               <b className="sr-brand-name">智策战情室</b>
-              <small className="sr-brand-sub num-mono">T+0 CONSOLE</small>
+              <small className="sr-brand-sub num-mono">Obsidian Terminal</small>
             </span>
           )}
         </button>
@@ -174,13 +175,20 @@ export default function SideRail({
           className="sr-idx-panel"
           role="region"
           aria-label="四大指数实时行情"
+          tabIndex={0}
+          onKeyDown={event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              onTabChange('/board');
+            }
+          }}
           onClick={() => onTabChange('/board')}
           title="点击打开市场看板查看全市场广度与连板梯队"
         >
           <div className="sr-idx-hd">
             <span className="sr-idx-title">
               <span className="sr-live-dot" aria-hidden="true" />
-              实时行情
+              核心指数
             </span>
             <span className="sr-idx-phase">{clockPhase || '盘口同步'}</span>
           </div>
@@ -224,7 +232,7 @@ export default function SideRail({
           aria-label={theme === 'dark' ? '切换为日间浅色模式' : '切换为暗黑终端模式'}
         >
           <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={15} />
-          {!collapsed && <span>{theme === 'dark' ? '日间' : '暗色'}</span>}
+          {!collapsed && <span>{theme === 'dark' ? '切换日间主题' : '切换暗色主题'}</span>}
         </button>
 
         {currentUser && onOpenAccountModal && (

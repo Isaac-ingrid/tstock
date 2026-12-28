@@ -44,30 +44,40 @@ export default function ReconciliationCard({
   const broker = report?.BrokerActual;
   const attr = report?.attribution;
   const validAssets = Number.isFinite(totalAssets) && totalAssets > 0;
+  const refreshing = snapshot?.refreshKey !== refreshKey;
+  const status = message || (busy ? '正在归档今日对账…' : !report || refreshing ? '正在核验云端账本…'
+    : report.todayReconciled ? '' : report.qualified ? '已满足核销条件，请核对后确认归档。' : '今日对账条件尚未满足。');
   return (
-    <section className="card" style={{ marginBottom: 12, padding: 14, fontSize: 12, lineHeight: 1.9, fontVariantNumeric: 'tabular-nums' }}>
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, justifyContent: 'space-between' }}>
+    <section className="recon-card" style={{ fontVariantNumeric: 'tabular-nums' }}>
+      <div className="recon-heading">
         <strong>收盘四本账对账归档 · {report?.date || '—'}</strong>
-        <span style={{ color: 'var(--accent)' }}>已核对 {report?.reconciledDays ?? '—'} / {report?.requiredDays ?? 10} 日</span>
+        <span>已核对 {report?.reconciledDays ?? '—'} / {report?.requiredDays ?? 10} 日</span>
       </div>
       {broker && <>
-        <div>券商导入 {broker.brokerImportedCount} 笔 · 手工或未知 {broker.manualCount} 笔 ·
-          实盘净额 {amount(attr?.brokerNet)} 元 · 纸面净额 {amount(attr?.portfolioNet)} 元</div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, color: 'var(--sub)' }}>
-          {items.map(([key, label]) => <span key={key}>{label} {amount(attr?.[key])}</span>)}
-        </div>
+        <dl className="recon-comparison">
+          <div><dt>券商导入</dt><dd>{broker.brokerImportedCount ?? '—'} 笔</dd></div>
+          <div><dt>手工或未知</dt><dd>{broker.manualCount ?? '—'} 笔</dd></div>
+          <div><dt>实盘净额</dt><dd>{amount(attr?.brokerNet)} 元</dd></div>
+          <div><dt>纸面净额</dt><dd>{amount(attr?.portfolioNet)} 元</dd></div>
+        </dl>
+        <dl className="recon-factors" aria-label="五项归因（元）">
+          {items.map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{amount(attr?.[key])}</dd></div>)}
+        </dl>
       </>}
-      <div role="status" style={{ color: 'var(--warn-d)' }}>
-        {report?.todayReconciled && <div style={{ color: 'var(--down-d)' }}>今日已归档，同日重核只计一天</div>}
-        {report?.reasons?.join(' · ')} {!validAssets && '请先核实账户总资产'} {message}
+      <div className="recon-assets">核验总资产 <b>¥ {amount(totalAssets)}</b></div>
+      <div role="status" className="recon-notice">
+        {report?.todayReconciled && <strong>今日已归档，同日重核只计一天</strong>}
+        {status} {report?.reasons?.join(' · ')} {!validAssets && '请先核实账户总资产'}
+        {!vaultSynced && <div>待金库同步后再复核，当前显示云端账本。</div>}
       </div>
-      {!vaultSynced && <div style={{ color: 'var(--warn)' }}>待金库同步后再复核，当前显示云端账本。</div>}
-      {onOpenBrokerImport && broker && (broker.manualCount > 0 || !broker.brokerImportedCount) && (
-        <button type="button" className="btn" onClick={() => onOpenBrokerImport('trades')}>导入/核销今日券商交割单</button>
-      )}
-      <button className="btn" disabled={busy || snapshot?.refreshKey !== refreshKey || !vaultSynced || !report?.qualified || !validAssets} onClick={confirm}>
-        {busy ? '归档中…' : '确认归档今日券商对账'}
-      </button> · 总资产 {amount(totalAssets)} 元
+      <div className="terminal-actions">
+        {onOpenBrokerImport && broker && (broker.manualCount > 0 || !broker.brokerImportedCount) && (
+          <button type="button" className="btn" onClick={() => onOpenBrokerImport('trades')}>导入/核销今日券商交割单</button>
+        )}
+        <button type="button" className="btn primary" disabled={busy || snapshot?.refreshKey !== refreshKey || !vaultSynced || !report?.qualified || !validAssets} onClick={confirm}>
+          {busy ? '归档中…' : '确认归档今日券商对账'}
+        </button>
+      </div>
     </section>
   );
 }

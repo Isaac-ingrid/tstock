@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { dailyRiskContext } from '../services/preTradeGuard.js';
 import ModalLayer from './ModalLayer.jsx';
 import StockCard from './StockCard.jsx';
 import BattleCardGrid from './BattleCardGrid.jsx';
@@ -428,6 +429,7 @@ export default function ConsoleSection({
         rulesOpen={rulesOpen}
         onRulesOpenChange={setRulesOpen}
         entryLimit={allowedCapPct}
+        dailyRisk={dailyRiskContext(tradeLogs, todayStr(), '', '', 0)}
         unclosedTCount={execPhase.unclosedTCount}
         pool={pool}
         tailActives={tailActives}
@@ -769,6 +771,7 @@ export default function ConsoleSection({
               <div className="bdd-title">
                 <b>{expandedStock.name}</b>
                 <span className="bdd-code">{String(expandedStock.code).padStart(6, '0')}</span>
+                {expandedStock.price > 0 && <b className="num-mono">¥{f2(expandedStock.price)}</b>}
               </div>
               <div className="bdd-acts">
                 <button
