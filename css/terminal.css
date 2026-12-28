@@ -1,0 +1,180 @@
+/* 盘后、试点与风控共用原生对话框，由浏览器维护焦点与嵌套顺序。 */
+dialog.terminal-layer {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  border: 0;
+  color: var(--text);
+  background: var(--scrim-solid);
+  overscroll-behavior: contain;
+}
+.terminal-layer::backdrop { background: transparent; }
+.terminal-layer:not([open]) { display: none; }
+body:has(.terminal-layer[open]) { overflow: hidden; }
+.terminal-layer .modal-box {
+  display: flex;
+  flex-direction: column;
+  max-height: 92dvh;
+  box-shadow: none;
+}
+.terminal-layer :is(.modal-hd,.modal-ft) { flex-shrink: 0; }
+.terminal-layer .modal-bd { min-height: 0; overscroll-behavior: contain; }
+.terminal-layer .modal-bd > * { flex-shrink: 0; }
+.terminal-layer .modal-hd h3 { margin: 0; font-size: 15px; }
+.terminal-layer h4 { font-size: 13px; margin: 14px 0 8px; color: var(--text); }
+.terminal-layer p { margin: 6px 0; line-height: 1.65; color: var(--sub); }
+.terminal-layer, .terminal-layer :is(button,input,select), .topbar-v3,
+.account-strip, .risk-summary, .position-warnings, .selection-toggle, .pos-risk-wrap {
+  font-variant-numeric: tabular-nums;
+}
+:is(.terminal-layer,.topbar-v3,.console-v2) :focus-visible, .selection-toggle:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: 2px;
+}
+.terminal-actions, .review-badges, .risk-summary, .account-strip, .position-warnings, .selection-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.terminal-actions button, .account-strip button, .risk-summary button, button.readiness-pill {
+  margin: 0;
+  min-height: 28px;
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-inner);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: transform .12s ease-out;
+}
+.terminal-actions button:hover, .account-strip button:hover, .risk-summary button:hover,
+.terminal-actions button.primary, .account-strip [aria-pressed="true"], .selection-toggle:hover {
+  background: var(--surface2);
+  color: var(--info-d);
+  border-color: var(--info);
+}
+:is(.terminal-actions,.account-strip,.risk-summary) button:active, button.readiness-pill:active,
+.selection-toggle:active { transform: scale(.97); }
+.review-step { padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.review-step .terminal-actions { margin: 10px 0; }
+.review-badges span, .gate-list span, button.readiness-pill {
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn-d);
+  border: 1px solid var(--warn-b);
+  font-size: 12px;
+  font-weight: 600;
+}
+.review-badges [data-ok="true"], .gate-list [data-ok="true"],
+.readiness-pill[data-verdict="READY_FOR_LIMITED_PILOT"] {
+  background: var(--down-bg);
+  color: var(--down-d);
+  border-color: var(--down-b);
+}
+.readiness-pill[data-verdict="PAPER_ONLY"] { background: var(--surface); color: var(--sub); border-color: var(--line); }
+button.readiness-pill:hover { border-color: var(--accent); }
+.readiness-narrow { display: none; }
+dialog.readiness-layer { padding: 0; justify-content: flex-end; }
+.readiness-layer .modal-box {
+  height: 100dvh;
+  max-height: 100dvh;
+  max-width: 460px;
+  border-radius: 0;
+}
+.readiness-layer .modal-bd { flex: 1; max-height: none; overflow-wrap: anywhere; }
+.gate-list { list-style: none; padding: 0; margin: 0; }
+.gate-list li { background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 10px; margin: 6px 0; }
+.gate-list span { float: right; margin-left: 5px; }
+.gate-list div { font-size: 12px; color: var(--sub); margin-top: 4px; line-height: 1.6; }
+.terminal-layer .modal-ft.terminal-actions { padding: 12px 16px; border-top: 1px solid var(--line); }
+.rules-layer .modal-box { max-width: 680px; }
+.rules-layer .modal-ft button:first-child { margin-right: auto; }
+.rules-layer .modal-bd > h4:first-child { margin-top: 0; }
+.rules-layer section { margin-top: 14px; border-top: 1px solid var(--line); }
+.rules-switch { display: flex; align-items: center; gap: 6px; margin: 10px 0; font-weight: 600; }
+.rules-switch input { width: 16px; height: 16px; accent-color: var(--info); }
+.rules-fields { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 10px; }
+.rules-fields label { display: flex; flex-direction: column; gap: 4px; color: var(--sub); font-size: 12px; }
+.rules-fields :is(input,select) {
+  box-sizing: border-box; width: 100%; min-width: 0; height: 32px; padding: 4px 8px; margin-top: auto;
+  background: var(--surface); border: 1px solid var(--line); color: var(--text); border-radius: 6px;
+}
+.rules-error { padding: 8px 16px; color: var(--warn-d); background: var(--warn-bg); }
+.account-strip, .risk-summary { column-gap: 14px; color: var(--sub); }
+.account-strip { margin-bottom: 8px; }
+.account-strip b, .risk-summary b { color: var(--text); }
+.account-strip b.up { color: var(--up); }
+.account-strip b.down { color: var(--down); }
+.account-strip button { border-radius: 999px; }
+.account-strip button:last-child, .risk-summary button { margin-left: auto; color: var(--info-d); }
+.risk-summary button { display: inline-flex; align-items: center; gap: 5px; }
+.position-warnings, .risk-summary strong { color: var(--warn-d); font-weight: 600; }
+.position-warnings { margin-top: 6px; }
+button.selection-toggle {
+  width: 100%; justify-content: space-between; margin: 10px 0; padding: 10px 14px; color: var(--sub);
+  background: var(--card); border: 1px solid var(--line); border-radius: 10px; cursor: pointer;
+}
+.selection-toggle b { color: var(--info-d); }
+@media (max-width: 1580px) {
+  .topbar-v3 .tb-acc-mkt, .topbar-v3 .tb-pool-summary { display: none; }
+}
+@media (max-width: 1400px) {
+  .topbar-v3 .tb-quote-time, .topbar-v3 .tb-btn:not(#btnEodArchive) .tb-btn-txt { display: none; }
+}
+/* 竞价表在自己的区域内滚动，不挤宽视口和下方作战卡。 */
+.trade-telemetry-row > * { min-width: 0; }
+.trade-telemetry-row .pm-table-wrap { max-height: 148px; overflow: auto; }
+.trade-telemetry-row .pm-table { min-width: 800px; }
+.trade-telemetry-row .pm-table th { position: sticky; top: 0; }
+@media (max-width: 1360px) {
+  .topbar-v3 .tb-acc-pill { display: none; }
+}
+@media (max-width: 1100px) {
+  .topbar-v3 .tb-view-heading { display: none; }
+}
+@media (max-width: 959px) {
+  .readiness-narrow { display: inline; }
+  .readiness-wide, .topbar-v3 .tb-mobile-theme { display: none; }
+  .topbar.topbar-v3 { gap: 4px; padding: 2px 6px; }
+  .topbar-v3 :is(.tb-left,.tb-right,.tb-actions) { gap: 2px; }
+  .topbar-v3 .tb-btn { min-width: 44px; min-height: 44px; justify-content: center; padding: 0 5px; }
+  .terminal-layer button, button.readiness-pill, .account-strip button, .risk-summary button, button.selection-toggle {
+    min-height: 44px;
+  }
+  .terminal-layer .modal-close, .topbar-v3 .tb-mobile-brand { min-width: 44px; min-height: 44px; }
+  dialog.readiness-layer { align-items: flex-end; }
+  .readiness-layer .modal-box { height: 62dvh; max-width: 100%; border-radius: 10px 10px 0 0; }
+  .terminal-layer .modal-ft.terminal-actions { padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); }
+}
+@media (max-width: 680px) {
+  #daily-selection .sel-chip { max-width: 100%; flex-wrap: wrap; }
+  .console-v2 .battle-grid { grid-template-columns: minmax(0, 1fr); }
+  .console-v2 .battle-card { min-width: 0; }
+  .topbar-v3 .tb-clock-pill, .topbar-v3 .tb-btn-txt { display: none; }
+  .rules-fields { grid-template-columns: repeat(2, minmax(0,1fr)); }
+  .rules-fields :is(input,select) { height: 44px; font-size: 16px; }
+  .risk-summary, .account-strip { column-gap: 8px; }
+}
+@media (max-width: 430px) {
+  .topbar-v3 .tb-mobile-brand { display: none; }
+}
+@media (max-width: 360px) {
+  .topbar-v3 .tb-actions { gap: 0; }
+  .topbar.topbar-v3 { padding-inline: 0; gap: 0; }
+  .topbar-v3 .tb-btn { box-sizing: border-box; width: 44px; }
+  button.readiness-pill { padding-inline: 4px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .terminal-layer, .terminal-layer .modal-box { animation: none; }
+  :is(.terminal-actions,.account-strip,.risk-summary) button, button.readiness-pill { transition: none; }
+}

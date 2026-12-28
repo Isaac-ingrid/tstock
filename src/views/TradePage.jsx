@@ -10,6 +10,7 @@ import PreMarketPanel from '../components/PreMarketPanel.jsx';
  */
 export default function TradePage({
   pool,
+  isAuctionWindow = false, tradingDate, entryLimit,
   tailActives = [],
   posRules = null,
   tiltState = null,
@@ -53,6 +54,10 @@ export default function TradePage({
   fastRefresh = true,
   onToggleFastRefresh,
 }) {
+  const [selectionToggle, setSelectionToggle] = useState(null);
+  const phase = `${tradingDate}:${isAuctionWindow}`;
+  const showSelection = selectionToggle?.phase === phase ? selectionToggle.open : isAuctionWindow;
+  const candidates = wbLatest || (typeof window !== 'undefined' ? window.WB_LATEST : null);
   const [internalActiveCode, setInternalActiveCode] = useState(() => pool[0]?.code || '');
   const [sentiment, setSentiment] = useState(null);
   const [noticeRisks, setNoticeRisks] = useState({});
@@ -96,6 +101,7 @@ export default function TradePage({
 
       {/* 决策引擎（双轨资金/仓位水位条 + 实盘持仓与自选观察紧凑买卖点卡片） */}
       <ConsoleSection
+        entryLimit={entryLimit}
         pool={pool}
         tailActives={tailActives}
         sentiment={liveSentiment === undefined ? sentiment : liveSentiment}
@@ -137,20 +143,26 @@ export default function TradePage({
         onToggleFastRefresh={onToggleFastRefresh}
       />
 
-      {/* 选股池与自选股录入区 */}
-      <SelectionSection
-        wbLatest={wbLatest}
-        pool={pool}
-        onAddStock={onAddStock}
-        onSelectStock={handleSelectStock}
-        onJumpDiagnosis={onJumpDiagnosis}
-        onBatchAdd={onBatchAdd}
-        onOpenReason={handleReasonClick}
-        onRefresh={onRefresh}
-        onSelfTest={onSelfTest}
-        onJumpPerf={onJumpPerf}
-        dbStatus={dbStatus}
-      />
+      <button className="selection-toggle" type="button" aria-expanded={showSelection}
+        aria-controls="daily-selection" onClick={() => setSelectionToggle({ phase, open: !showSelection })}>
+        <span>今日系统选股候选 · 短线 {candidates?.candidates?.length ?? '—'} 只 · 稳健 {candidates?.steady?.length ?? '—'} 只（仅观察）</span>
+        <b>{showSelection ? '收起' : '点击展开'}</b>
+      </button>
+      <div id="daily-selection" hidden={!showSelection}>
+        {showSelection && <SelectionSection
+          wbLatest={wbLatest}
+          pool={pool}
+          onAddStock={onAddStock}
+          onSelectStock={handleSelectStock}
+          onJumpDiagnosis={onJumpDiagnosis}
+          onBatchAdd={onBatchAdd}
+          onOpenReason={handleReasonClick}
+          onRefresh={onRefresh}
+          onSelfTest={onSelfTest}
+          onJumpPerf={onJumpPerf}
+          dbStatus={dbStatus}
+        />}
+      </div>
     </div>
   );
 }

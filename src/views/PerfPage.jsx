@@ -289,6 +289,7 @@ function ShadowEquitySvgChart({ curve = [], trackMode = 'historical' }) {
 }
 
 export default function PerfPage({
+  refreshKey, onReconciled, onOpenBrokerImport, vaultSynced,
   totalAssets,
   initialData = null,
   tradeLogs = [],
@@ -508,7 +509,7 @@ export default function PerfPage({
     }
     return {
       mode: 'live',
-      title: `实盘前向样本外账本 (${liveEval?.startDate || data?.baselineDate || '2026-10-29'} ~ ${liveEval?.endDate || '至今'})`,
+      title: `前向纸面观察账本（逐日冻结） (${liveEval?.startDate || data?.baselineDate || '2026-10-29'} ~ ${liveEval?.endDate || '至今'})`,
       fidelityBadge: `前向纸面信号 · 按日建档 · 税费 ${data?.feeRatePct ?? 0.102}%`,
       contractSummaries: liveEval?.contractSummaries || {},
       regimeBreakdown: liveEval?.regimeBreakdown || { states: [] },
@@ -767,7 +768,7 @@ export default function PerfPage({
               {
                 k: 'live',
                 disabled: false,
-                label: `📡 实盘前向样本外账本 (${data?.totalSignals || 0}笔 · 纸面撮合)`,
+                label: `📡 前向纸面观察账本（逐日冻结） (${data?.totalSignals || 0}笔)`,
               },
               {
                 k: 'compare',
@@ -802,7 +803,7 @@ export default function PerfPage({
         </div>
       </div>
 
-      {evalTrack === 'live' && <ReconciliationCard totalAssets={totalAssets} />}
+      {evalTrack === 'live' && <ReconciliationCard {...{ totalAssets, refreshKey, onReconciled, onOpenBrokerImport, vaultSynced }} />}
 
       {error && (
         <div role="alert" style={{ padding: '14px', marginBottom: '12px', background: 'var(--risk-bg)', border: '1px solid var(--risk-b)', borderRadius: '8px', color: 'var(--risk-d)', fontSize: '13px' }}>

@@ -1,9 +1,10 @@
+import ModalLayer from './ModalLayer.jsx';
 import React, { useState, useEffect } from 'react';
 import { tailInventory } from '../services/inventory.js';
 import { f2, money, todayStr, getTodayTStatus, toastWarn, playAlertTone, calculateAShareFees, isValidAShareLot } from '../services/utils.js';
 import { getCNClock, getUpcomingHolidayReminder, getTradingClockSnapshot, syncRemoteTradeCalendar } from '../services/calendar.js';
 import { calc, computeLeadingMomentum } from '../services/api.js';
-import { evaluateChannelHoldingDiscipline, evaluateHolidayPositionGuard, evaluatePreTradeHolidayGuard, evaluatePreTradeDisciplineGuard } from '../services/risk.js';
+import { holidayReminderForRules, evaluateChannelHoldingDiscipline, evaluateHolidayPositionGuard, evaluatePreTradeHolidayGuard, evaluatePreTradeDisciplineGuard } from '../services/risk.js';
 import { resolveStockTradePlan, computeOneRSizing, evaluateHoldingLifecycle } from '../services/tradingSystem.js';
 import RiskConfirmCard from './RiskConfirmCard.jsx';
 
@@ -226,7 +227,7 @@ function QuickTModalInner({
     unitPrice: b,
     totalAssets,
     emotionCapPct: allowedCapPct,
-    holidayReminder: holidayReminder !== undefined ? holidayReminder : getUpcomingHolidayReminder(new Date()),
+    holidayReminder: holidayReminderForRules(holidayReminder !== undefined ? holidayReminder : getUpcomingHolidayReminder(new Date()), posRules),
     stockName: stock.name || stock.code,
   });
   const preBuyDisciplineGuard = evaluatePreTradeDisciplineGuard({
@@ -438,13 +439,13 @@ function QuickTModalInner({
       : baseTQty;
 
   return (
-    <div className="modal-mask" onClick={onClose}>
+    <ModalLayer label="已成交记账" onClose={onClose}>
       <div className="modal-box quickt-modal-box" onClick={e => e.stopPropagation()} style={{ maxWidth: '470px' }}>
         <div className="modal-hd">
           <h3>
-            {isDirectBuy ? '📥 记录买入 / 加仓' : isDirectSell ? '📤 记录直接卖出 / 减仓' : '⚡ 闪电记T'} · {stock.name} ({stock.code})
+            {isDirectBuy ? '记录已成交买入' : isDirectSell ? '记录已成交卖出 / 清仓' : `${dir} 成交记账`} · {stock.name} ({stock.code})
           </h3>
-          <button className="modal-close" onClick={onClose}>×</button>
+          <button className="modal-close" aria-label="关闭已成交记账" onClick={onClose}>×</button>
         </div>
         <div className="modal-bd">
           {isTiltLocked && (
@@ -453,7 +454,7 @@ function QuickTModalInner({
               marginBottom: '12px',
               borderRadius: '7px',
               background: 'var(--up-bg)',
-              border: '1px solid #f87171',
+              border: '1px solid var(--up)',
               color: 'var(--up-d)',
               fontSize: '11.5px',
               lineHeight: 1.5
@@ -470,7 +471,7 @@ function QuickTModalInner({
               marginBottom: '12px',
               borderRadius: '7px',
               background: 'var(--up-bg)',
-              border: '1px solid #f87171',
+              border: '1px solid var(--up)',
               color: 'var(--up-d)',
               fontSize: '11.5px',
               lineHeight: 1.55
@@ -580,9 +581,9 @@ function QuickTModalInner({
               className={`m-dir-btn ${isDirectBuy ? 'active' : ''}`}
               style={{
                 flex: 1.15, padding: '7px 0', borderRadius: '7px', fontWeight: 700, fontSize: '12px',
-                border: '1px solid', borderColor: isDirectBuy ? '#1677ff' : 'var(--line)',
+                border: '1px solid', borderColor: isDirectBuy ? 'var(--info)' : 'var(--line)',
                 background: isDirectBuy ? 'var(--info-bg)' : 'var(--card)',
-                color: isDirectBuy ? '#1677ff' : 'var(--sub)',
+                color: isDirectBuy ? 'var(--info)' : 'var(--sub)',
                 opacity: isVirtualTailOnly ? 0.42 : isTiltLocked ? 0.55 : 1,
                 cursor: isVirtualTailOnly ? 'not-allowed' : 'pointer',
               }}
@@ -881,7 +882,7 @@ function QuickTModalInner({
 
               {/* 实时买入/加仓试算面板 */}
               <div style={{
-                padding: '10px 14px', background: 'var(--info-bg)', border: '1px solid #adc6ff',
+                padding: '10px 14px', background: 'var(--info-bg)', border: '1px solid var(--info-b)',
                 borderRadius: '8px', fontSize: '12.5px'
               }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
@@ -894,7 +895,7 @@ function QuickTModalInner({
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '6px' }}>
                   <span style={{ color: 'var(--sub)' }}>买入后总持仓:</span>
-                  <b style={{ fontFamily: 'monospace', color: '#1677ff' }}>{newHeldBuy} 股 {totalHeld > 0 ? `(+${q}股)` : ''}</b>
+                  <b style={{ fontFamily: 'monospace', color: 'var(--info)' }}>{newHeldBuy} 股 {totalHeld > 0 ? `(+${q}股)` : ''}</b>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '4px' }}>
                   <span style={{ color: 'var(--sub)' }}>买入后成本均价:</span>
@@ -919,7 +920,7 @@ function QuickTModalInner({
                     padding: '8px 11px',
                     borderRadius: '7px',
                     background: 'var(--warn-bg)',
-                    border: '1px solid #f59e0b',
+                    border: '1px solid var(--warn)',
                     color: 'var(--warn-d)',
                     fontSize: '11.5px',
                     lineHeight: 1.55,
@@ -938,7 +939,7 @@ function QuickTModalInner({
                       <button
                         type="button"
                         className="qt-chip"
-                        style={{ background: 'var(--warn-bg)', borderColor: '#f59e0b', color: 'var(--warn-d)', fontWeight: 700 }}
+                        style={{ background: 'var(--warn-bg)', borderColor: 'var(--warn)', color: 'var(--warn-d)', fontWeight: 700 }}
                         onClick={() => setQty(preBuyHolidayGuard.maxSafeShares)}
                       >
                         按节前上限 ({preBuyHolidayGuard.maxSafeShares}股)
@@ -956,7 +957,7 @@ function QuickTModalInner({
                 border: todayT.sellableShares <= 0 && totalHeld > 0 ? '1px solid var(--up-b)' : 'none',
                 borderRadius: '7px', fontSize: '12px', marginBottom: '12px', color: 'var(--sub)', lineHeight: 1.6
               }}>
-                💼 当前总持仓: <b>{totalHeld} 股</b> ｜ <b>今日可卖: <span style={{ color: todayT.sellableShares > 0 ? '#1677ff' : 'var(--up)' }}>{todayT.sellableShares} 股</span></b>
+                💼 当前总持仓: <b>{totalHeld} 股</b> ｜ <b>今日可卖: <span style={{ color: todayT.sellableShares > 0 ? 'var(--info)' : 'var(--up)' }}>{todayT.sellableShares} 股</span></b>
                 {todayT.t1LockedShares > 0 && (
                   <span style={{ color: 'var(--mute)', marginLeft: '6px' }}>(含 T+1 今日新买锁仓 {todayT.t1LockedShares} 股)</span>
                 )}
@@ -1290,11 +1291,11 @@ function QuickTModalInner({
               background: isLockedAction
                 ? 'var(--up-bg)'
                 : isDirectBuy
-                ? '#1677ff'
+                ? 'var(--info)'
                 : isDirectSell
                 ? 'var(--up)'
                 : 'var(--accent)',
-              color: isLockedAction ? 'var(--up-d)' : '#fff',
+              color: isLockedAction ? 'var(--up-d)' : 'var(--ink-inverse)',
               border: isLockedAction ? '1px solid var(--up-b)' : 'none',
               fontWeight: 700,
               cursor: isLockedAction ? 'not-allowed' : 'pointer'
@@ -1303,14 +1304,14 @@ function QuickTModalInner({
             {isLockedAction
               ? '🔒 熔断期已锁定买单'
               : isDirectBuy
-              ? (totalHeld > 0 ? '📥 确认买入加仓' : '📥 确认买入建仓')
+              ? '记录已成交买入'
               : isDirectSell
-              ? (totalHeld > 0 && q >= totalHeld ? '🔴 确认全部清仓卖出' : '🔴 确认直接卖出')
-              : '确认记入台账'}
+              ? (totalHeld > 0 && q >= totalHeld ? '记录已成交清仓' : '记录已成交卖出')
+              : `确认记入台账 · ${dir}`}
           </button>
         </div>
       </div>
-    </div>
+    </ModalLayer>
   );
 }
 
@@ -1457,7 +1458,7 @@ function StockReasonModalInner({ stock, inPool, onClose, onAdd, onJumpCard, onJu
                   onJumpCard(stock);
                   onClose();
                 }}
-                style={{ padding: '6px 16px', borderRadius: '6px', background: 'var(--accent)', color: '#fff', border: 'none', fontWeight: 700, cursor: 'pointer' }}
+                style={{ padding: '6px 16px', borderRadius: '6px', background: 'var(--accent)', color: 'var(--ink-inverse)', border: 'none', fontWeight: 700, cursor: 'pointer' }}
               >
                 👉 直达决策卡片
               </button>
@@ -1476,7 +1477,7 @@ function StockReasonModalInner({ stock, inPool, onClose, onAdd, onJumpCard, onJu
                   });
                   onClose();
                 }}
-                style={{ padding: '6px 16px', borderRadius: '6px', background: 'var(--accent)', color: '#fff', border: 'none', fontWeight: 700, cursor: 'pointer' }}
+                style={{ padding: '6px 16px', borderRadius: '6px', background: 'var(--accent)', color: 'var(--ink-inverse)', border: 'none', fontWeight: 700, cursor: 'pointer' }}
               >
                 ＋ 一键并入自选池
               </button>
@@ -1745,7 +1746,7 @@ export function TradingClockModal({
               background: holidayGuard.isYellowCard
                 ? 'var(--warn-bg)'
                 : 'var(--warn-bg)',
-              border: `1px solid ${holidayGuard.isYellowCard ? '#f59e0b' : 'var(--down-b)'}`,
+              border: `1px solid ${holidayGuard.isYellowCard ? 'var(--warn)' : 'var(--down-b)'}`,
               color: holidayGuard.isYellowCard ? 'var(--warn-d)' : 'var(--down-d)',
               fontSize: '12px'
             }}>
@@ -1757,7 +1758,7 @@ export function TradingClockModal({
                   padding: '1px 7px',
                   borderRadius: '999px',
                   background: holidayGuard.isYellowCard ? 'var(--warn-b)' : 'var(--down-bg)',
-                  border: `1px solid ${holidayGuard.isYellowCard ? '#f59e0b' : 'var(--down-b)'}`,
+                  border: `1px solid ${holidayGuard.isYellowCard ? 'var(--warn)' : 'var(--down-b)'}`,
                   fontWeight: 800,
                   fontSize: '11px',
                   color: holidayGuard.isYellowCard ? 'var(--warn-d)' : 'var(--down-d)'
@@ -1834,7 +1835,7 @@ export function TradingClockModal({
                     key={slot.id}
                     style={{
                       background: isActive ? 'var(--info-bg)' : baseBg,
-                      boxShadow: isActive ? 'inset 3px 0 0 #2563eb' : undefined,
+                      boxShadow: isActive ? 'inset 3px 0 0 var(--info)' : undefined,
                       borderBottom: '1px solid var(--line)',
                       opacity: !snap.isTradeDay ? 0.86 : 1
                     }}
@@ -1848,8 +1849,8 @@ export function TradingClockModal({
                           borderRadius: '4px',
                           fontSize: '10px',
                           fontWeight: 800,
-                          background: '#2563eb',
-                          color: '#fff',
+                          background: 'var(--info)',
+                          color: 'var(--ink-inverse)',
                           verticalAlign: 'middle'
                         }}>
                           当前
@@ -1929,9 +1930,9 @@ export function OvernightBanner({
       className="overnight-alert-banner tail-alert-pulse"
       style={{
         background: 'var(--up-bg)',
-        borderLeft: '6px solid #cf1322',
+        borderLeft: '6px solid var(--up)',
         borderTop: '1px solid var(--up-b)',
-        borderBottom: '1.5px solid #ff4d4f',
+        borderBottom: '1.5px solid var(--up)',
         padding: '12px 20px',
         display: 'flex',
         alignItems: 'center',
@@ -1951,13 +1952,13 @@ export function OvernightBanner({
                 fontWeight: 700,
                 padding: '2px 8px',
                 borderRadius: '4px',
-                background: '#cf1322',
-                color: '#fff'
+                background: 'var(--up)',
+                color: 'var(--ink-inverse)'
               }}>
                 {minsLeft > 0 ? `距 14:55 闭市平仓仅剩 ${minsLeft} 分钟` : '连续竞价已临近尾声'}
               </span>
               {simTailAlert && (
-                <span style={{ fontSize: '10.5px', background: 'var(--info-bg)', color: '#1677ff', border: '1px solid var(--info-b)', padding: '1px 6px', borderRadius: '4px' }}>
+                <span style={{ fontSize: '10.5px', background: 'var(--info-bg)', color: 'var(--info)', border: '1px solid var(--info-b)', padding: '1px 6px', borderRadius: '4px' }}>
                   🧪 模拟演练中
                 </span>
               )}
@@ -2002,8 +2003,8 @@ export function OvernightBanner({
                       fontWeight: 700,
                       borderRadius: '4px',
                       border: 'none',
-                      background: '#cf1322',
-                      color: '#fff',
+                      background: 'var(--up)',
+                      color: 'var(--ink-inverse)',
                       cursor: 'pointer'
                     }}
                     onClick={() => onOpenQuickT(stock, '直接卖出', f2(stock.price), unclosedShares)}
@@ -2192,7 +2193,7 @@ function AlertCenterModalInner({
             flexWrap: 'wrap',
             padding: '11px 14px',
             background: alertEnabled ? 'var(--info-bg)' : 'var(--up-bg)',
-            border: alertEnabled ? '1px solid #adc6ff' : '1px solid var(--up-b)',
+            border: alertEnabled ? '1px solid var(--info-b)' : '1px solid var(--up-b)',
             borderRadius: '8px',
             marginBottom: '12px',
             gap: '10px'
@@ -2226,8 +2227,8 @@ function AlertCenterModalInner({
                   cursor: 'pointer',
                   borderRadius: '6px',
                   border: 'none',
-                  background: alertEnabled ? '#ff4d4f' : '#52c41a',
-                  color: '#fff'
+                  background: alertEnabled ? 'var(--up)' : 'var(--down)',
+                  color: 'var(--ink-inverse)'
                 }}
               >
                 {alertEnabled ? '🔕 开启免打扰' : '🔔 恢复提醒'}
@@ -2270,7 +2271,7 @@ function AlertCenterModalInner({
                   borderRadius: '6px',
                   border: '1px solid var(--up-b)',
                   background: 'var(--up-bg)',
-                  color: '#dc2626'
+                  color: 'var(--up)'
                 }}
                 title="试听 P0 持仓救命级三连警报音"
               >
@@ -2324,7 +2325,7 @@ function AlertCenterModalInner({
                     whiteSpace: 'nowrap',
                     cursor: 'pointer',
                     borderRadius: '6px',
-                    border: '1px solid #a855f7',
+                    border: '1px solid var(--info)',
                     background: 'var(--card)',
                     color: 'var(--accent-d)'
                   }}
@@ -2349,7 +2350,7 @@ function AlertCenterModalInner({
               gap: '8px'
             }}>
               <div>
-                <div style={{ fontWeight: 700, color: notifyActive ? 'var(--down-d)' : '#d48806', fontSize: '12.5px' }}>
+                <div style={{ fontWeight: 700, color: notifyActive ? 'var(--down-d)' : 'var(--warn)', fontSize: '12.5px' }}>
                   {notifyActive ? '🟢 桌面弹窗已授权' : '🟡 桌面通知未授权'}
                 </div>
                 <div style={{ fontSize: '11px', color: 'var(--sub)' }}>仅 P0 / P1 触发桌面弹窗，P2 静默防骚扰</div>
@@ -2395,7 +2396,7 @@ function AlertCenterModalInner({
                     borderRadius: '6px',
                     border: '1px solid',
                     background: simTailAlert ? 'var(--up)' : 'var(--card)',
-                    color: simTailAlert ? '#fff' : 'var(--text)',
+                    color: simTailAlert ? 'var(--ink-inverse)' : 'var(--text)',
                     borderColor: simTailAlert ? 'var(--up)' : 'var(--line)'
                   }}
                 >
@@ -2523,7 +2524,7 @@ function AlertCenterModalInner({
                       ? { background: 'var(--down-bg)', color: 'var(--down-d)', border: '1px solid var(--down-b)' }
                       : { background: 'var(--up-bg)', color: 'var(--up-d)', border: '1px solid var(--up-b)' }
                     : prio === 'P0'
-                    ? { background: '#dc2626', color: '#ffffff', border: '1px solid #b91c1c' }
+                    ? { background: 'var(--up)', color: 'var(--ink-inverse)', border: '1px solid var(--up)' }
                     : prio === 'P1'
                     ? { background: 'var(--info-bg)', color: 'var(--info-d)', border: '1px solid var(--info-b)' }
                     : { background: 'var(--surface2)', color: 'var(--mute)', border: '1px solid var(--line2)' };
@@ -2563,7 +2564,7 @@ function AlertCenterModalInner({
           </div>
         </div>
         <div className="modal-ft" style={{ display: 'flex', justifyContent: 'flex-end', padding: '10px 14px', borderTop: '1px solid var(--line)' }}>
-          <button className="primary" onClick={onClose} style={{ padding: '6px 18px', borderRadius: '6px', background: 'var(--accent)', color: '#fff', border: 'none', fontWeight: 700, cursor: 'pointer' }}>
+          <button className="primary" onClick={onClose} style={{ padding: '6px 18px', borderRadius: '6px', background: 'var(--accent)', color: 'var(--ink-inverse)', border: 'none', fontWeight: 700, cursor: 'pointer' }}>
             知道了
           </button>
         </div>
@@ -2610,8 +2611,8 @@ export function P0EmergencyBanner({ pool = [], onJumpCard, onOpenQuickT }) {
         maxWidth: '1280px',
         padding: '9px 14px',
         borderRadius: '10px',
-        background: 'linear-gradient(90deg, #991b1b, #dc2626)',
-        color: '#ffffff',
+        background: 'var(--up)',
+        color: 'var(--ink-inverse)',
         boxShadow: '0 4px 14px rgba(220, 38, 38, 0.28)',
         display: 'flex',
         alignItems: 'center',
@@ -2675,7 +2676,7 @@ export function P0EmergencyBanner({ pool = [], onJumpCard, onOpenQuickT }) {
               borderRadius: '6px',
               border: '1px solid rgba(255,255,255,0.65)',
               background: 'rgba(255,255,255,0.14)',
-              color: '#ffffff',
+              color: 'var(--ink-inverse)',
               fontWeight: 700,
               fontSize: '11.5px',
               cursor: 'pointer',

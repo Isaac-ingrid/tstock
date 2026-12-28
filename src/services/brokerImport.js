@@ -322,7 +322,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
   const { pairSameDayT = true } = options;
   const rows = parseDelimitedTable(rawText);
   if (!rows.length) {
-    return { records: [], skippedDuplicates: 0, ignoredNonTrades: 0, warnings: ['粘贴或导入内容为空'] };
+    return { records: [], newCount: 0, upgradeCount: 0, importableCount: 0, skippedDuplicates: 0, ignoredNonTrades: 0, warnings: ['粘贴或导入内容为空'] };
   }
 
   const warnings = [];
@@ -348,7 +348,8 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
         comm: findColumnIndex(h, [/净佣金/, /手续费/, /佣金/]),
         stamp: findColumnIndex(h, [/印花税/]),
         transfer: findColumnIndex(h, [/过户费/]),
-        otherFee: findColumnIndex(h, [/其他费/, /杂费/, /交易规费/, /总费用/]),
+        otherFee: findColumnIndex(h, [/其他费/, /杂费/, /交易规费/]),
+        totalFee: findColumnIndex(h, [/总费用/]),
       };
       break;
     }
@@ -356,7 +357,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
 
   if (!colMap) {
     return {
-      records: [],
+      records: [], newCount: 0, upgradeCount: 0, importableCount: 0,
       skippedDuplicates: 0,
       ignoredNonTrades: 0,
       warnings: ['未能识别交割单表头（请包含：成交日期、证券代码、操作/买卖标志、成交均价、成交数量）'],
@@ -402,6 +403,14 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
         }
       }
     });
+    // 只有印花税、过户费不代表已提供佣金，汇总费用也不能和明细重复相加。
+    const totalFee = cleanNum(cols[colMap.totalFee]);
+    if (totalFee > 0) {
+      explicitFee = totalFee;
+      hasExplicitFee = true;
+    } else if (!(cleanNum(cols[colMap.comm]) > 0)) {
+      hasExplicitFee = false;
+    }
     const amt = Math.round(price * qty * 100) / 100;
     const fee = hasExplicitFee
       ? Math.round(explicitFee * 100) / 100
@@ -435,7 +444,17 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
   // 跨批次可能只重叠一条腿。先识别已导入的原始成交，再分组配对，避免旧买单配上新卖单。
   const seenLegs = new Map();
   const legacyLegs = new Map();
-  const existingSet = new Map();
+  const brokerSet = new Map();
+  const manualPool = new Map();
+  // 手工卖出的 buy 是持仓成本，不能把它当作第二条成交腿。
+  const manualKey = log => {
+    const code = normalizeCode6(String(log.code || '').padStart(6, '0')) ||
+      normalizeCode6(String(log.stock || '').match(/[0-9]{6}/)?.[0]);
+    if (['正T', '倒T'].includes(log.dir)) return buildTradeFingerprint({ ...log, code });
+    return buildTradeFingerprint(+log.sell > 0
+      ? { ...log, code, dir: '直接卖出', buy: 0 }
+      : { ...log, code, dir: '买入建仓', sell: 0 });
+  };
   const add = (map, key, count = 1) => map.set(key, (map.get(key) || 0) + count);
   function take(map, key) {
     const count = map.get(key) || 0;
@@ -446,7 +465,13 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
   const legacyKey = (date, code, side, price, qty) =>
     [date, code, side, Number(price), Number(qty)].join('|');
   for (const log of existingLogs || []) {
-    if (log.brokerLegs?.length) {
+    if (!log) continue;
+    // 早期无任何标识的匿名流水不能安全替换，沿用原按腿防重。
+    if (log.source !== 'broker_import' && (log.id != null || log.eventId)) {
+      const fp = manualKey(log);
+      if (!manualPool.has(fp)) manualPool.set(fp, []);
+      manualPool.get(fp).push(log);
+    } else if (log.brokerLegs?.length) {
       // A single execution can appear in several partial matches. Count its allocated shares once.
       for (const leg of log.brokerLegs) add(seenLegs, leg, +log.qty || +leg.split('|').at(-1));
     } else if ((+log.buy > 0) !== (+log.sell > 0)) {
@@ -454,7 +479,7 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
       const buy = +log.buy > 0;
       add(legacyLegs, legacyKey(log.date, code, buy ? 'BUY' : 'SELL', buy ? log.buy : log.sell, log.qty));
     } else {
-      add(existingSet, buildTradeFingerprint(log));
+      add(brokerSet, manualKey(log));
     }
   }
   for (const [leg, shares] of seenLegs) seenLegs.set(leg, Math.ceil(shares / +leg.split('|').at(-1)));
@@ -581,18 +606,41 @@ export function parseBrokerTrades(rawText, existingLogs = [], options = {}) {
 
   // 与现有台账指纹去重
   let skippedDuplicates = 0;
+  let upgradeCount = 0;
   const records = produced
     .sort((a, b) => `${b.date} ${b.rawTime}`.localeCompare(`${a.date} ${a.rawTime}`))
     .map(({ imported, ...rec }) => {
       const fp = buildTradeFingerprint(rec);
-      const isDuplicate = imported || take(existingSet, fp);
-      if (isDuplicate) skippedDuplicates += 1;
-      return { ...rec, source: 'broker_import', fingerprint: fp, isDuplicate };
+      const isDuplicate = imported || take(brokerSet, fp);
+      const row = { ...rec, source: 'broker_import', fingerprint: fp, isDuplicate };
+      if (isDuplicate) {
+        skippedDuplicates += 1;
+        return row;
+      }
+      const direct = manualPool.get(fp);
+      let matches = [];
+      if (direct?.length) matches = [direct.shift()];
+      else if (rec.brokerLegs.length === 2) {
+        // 券商部分成交按本次配对股数核销，必须同时命中买卖两条腿。
+        const buy = manualPool.get(manualKey({ ...rec, dir: '买入建仓', sell: 0 }));
+        const sell = manualPool.get(manualKey({ ...rec, dir: '直接卖出', buy: 0 }));
+        if (buy?.length && sell?.length) matches = [buy.shift(), sell.shift()];
+        else if (buy?.length || sell?.length) return { ...row, partialMatch: true };
+      }
+      if (!matches.length) return row;
+      upgradeCount += 1;
+      return { ...row, isVoucherUpgrade: true,
+        replacesManualIds: matches.map(x => x.id).filter(id => id != null),
+        replacesManualEventIds: matches.map(x => x.eventId).filter(Boolean),
+      };
     });
 
+  const importableCount = records.length - skippedDuplicates;
   return {
     records,
-    newCount: records.filter((r) => !r.isDuplicate).length,
+    newCount: importableCount - upgradeCount,
+    upgradeCount,
+    importableCount,
     skippedDuplicates,
     ignoredNonTrades,
     warnings,

@@ -43,6 +43,7 @@ import {
   loadResearch,
   loadMarket,
   fetchQuotes,
+  fetchPaperAttribution,
   tcodeFromCode,
   calc,
   addByQuery,
@@ -683,7 +684,7 @@ export default function App() {
     }
   }, []);
 
-  const { readinessAudit, readinessMeta, liveSentiment, setLiveSentiment, strategyTrustGates, setStrategyTrustGates, trustGateMeta, sentimentMeta } =
+  const { readinessAudit, readinessMeta, refreshReadiness, liveSentiment, setLiveSentiment, strategyTrustGates, setStrategyTrustGates, trustGateMeta, sentimentMeta } =
     useRiskFeeds(canEnterWorkbench, fetchContract, authState.authenticated && (currentUser?.username || false));
 
   /* 注册全局图表自愈装载器与 Toast 分发器 */
@@ -834,10 +835,40 @@ export default function App() {
     [pool, tailActives, tradeLogs, totalAssets, cash, appAllowedCapPct]
   );
 
-  const todayArchived = useMemo(
-    () => (eodArchives || []).some(a => a && a.date === todayStr()),
-    [eodArchives]
-  );
+  const tradingDate = todayStr();
+  const todayArchived = eodArchives.some(a => a?.date === tradingDate);
+  const vaultSynced = vaultStatus.ready && vaultStatus.connected && !vaultStatus.pending &&
+    !vaultStatus.syncing && !vaultStatus.conflict && !vaultStatus.guarded && !vaultStatus.error;
+  const [reconciliationTick, setReconciliationTick] = useState(0);
+  const [review, setReview] = useState(null);
+  const accountName = currentUser?.username;
+  const refreshReconciliation = useCallback(result => {
+    setReview(result ? { accountName, result } : null);
+    setReconciliationTick(t => t + 1);
+    refreshReadiness();
+  }, [accountName, refreshReadiness]);
+
+  // 自动上传、手动同步与拉取都以新的金库确认结果为准。
+  useEffect(() => {
+    if (vaultSynced) refreshReconciliation();
+  }, [vaultStatus, vaultSynced, refreshReconciliation]);
+
+  useEffect(() => {
+    if (!accountName || !vaultSynced) return;
+    let active = true;
+    fetchPaperAttribution().then(result => {
+      if (active) setReview({ accountName, result });
+    }).catch(() => { if (active) setReview(null); });
+    return () => { active = false; };
+  }, [accountName, tradingDate, vaultSynced, reconciliationTick]);
+
+  const todayReconciled = vaultSynced && review?.accountName === accountName &&
+    review?.result?.date === tradingDate && review.result.todayReconciled === true;
+  const reconciliationProps = {
+    refreshKey: `${accountName}:${tradingDate}:${reconciliationTick}`,
+    onReconciled: refreshReconciliation, vaultSynced,
+    onOpenBrokerImport: () => setBrokerImportModal({ open: true, defaultTab: 'trades' }),
+  };
 
   const nowTime = new Date();
   const currentCn = getCNClock(nowTime);
@@ -1185,7 +1216,7 @@ export default function App() {
       snapshots: snapRes.nextSnapshots,
       eodArchives: prelimArchives,
     });
-    const syncedOk = Boolean(vaultRes && vaultRes.ok);
+    const syncedOk = Boolean(vaultRes?.ok && !vaultRes.guarded);
     const finalArchive = { ...draftArchive, vaultSynced: syncedOk };
     const finalArchives = [
       finalArchive,
@@ -2337,10 +2368,52 @@ export default function App() {
   };
 
   /* 券商交割单批量导入台账（自动补齐纪律评分并按时间倒序合并） */
-  const handleApplyBrokerTrades = (records = []) => {
+  const handleApplyBrokerTrades = (records = [], onApplied) => {
     if (!Array.isArray(records) || !records.length) return;
+    const incoming = records.filter(r => !r.isDuplicate);
+    if (!incoming.length) return false;
+    const previous = tradeLogsRef.current || [];
+    const replaced = new Set();
+    const upgrades = new Map();
+    for (const r of incoming) {
+      const ids = r.replacesManualIds || [];
+      const events = r.replacesManualEventIds || [];
+      if (r.partialMatch) {
+        toastErr('仅匹配一条手工腿，请取消自动配对后逐笔核销');
+        return false;
+      }
+      if (!ids.length && !events.length && !r.isVoucherUpgrade) continue;
+      const matches = previous.filter(x => x.source !== 'broker_import' &&
+        (x.eventId ? events.includes(x.eventId) || (!events.length && ids.includes(x.id)) : ids.includes(x.id)));
+      const expectedCount = Math.max(ids.length, events.length);
+      if (!matches.length || matches.length < expectedCount || matches.length > (r.brokerLegs?.length || 1) ||
+          ids.some(id => !matches.some(x => x.id === id)) ||
+          events.some(id => !matches.some(x => x.eventId === id)) ||
+          matches.some(x => replaced.has(x) || x.date !== r.date || +x.qty !== +r.qty ||
+            riskCode(x.code || x.stock?.match(/[0-9]{6}/)?.[0]) !== riskCode(r.code) ||
+            (+x.sell > 0 && +x.sell !== +r.sell) ||
+            ((!+x.sell || ['正T', '倒T'].includes(x.dir)) && +x.buy !== +r.buy))) {
+        toastErr('待核销流水已变更或编号冲突，请重新预览交割单');
+        return false;
+      }
+      // 手工加仓和尾盘独立仓的方向影响 T+1 库存，保留其单腿分类。
+      matches.forEach(x => replaced.add(x));
+      const risk = {};
+      if (matches.length === 1 && ['买入加仓', '直接买入', '正T买入', '正T开仓', '尾盘买入', '尾盘平仓'].includes(matches[0].dir))
+        risk.dir = matches[0].dir;
+      for (const key of ['stopPrice', 'planStrategy', 'strategyVersion', 'riskStrategy', 'riskSector', 'riskReviewed',
+        'riskAuditNote', 'riskReason', 'riskSource', 'riskConfirmedAt', 'oneRAmount', 'tailActiveId', 'tp1Fill']) {
+        const value = matches.map(x => x[key]).find(v => v != null && String(v).trim() &&
+          (!['stopPrice', 'oneRAmount'].includes(key) || +v > 0));
+        if (value != null) risk[key] = value;
+      }
+      const risks = matches.map(x => x.usedRiskR).filter(v => v != null && v !== '' && Number.isFinite(+v) && +v >= 0);
+      if (risks.length) risk.usedRiskR = risks.reduce((sum, v) => sum + Number(v), 0);
+      upgrades.set(r, risk);
+    }
+    const remaining = previous.filter(x => !replaced.has(x));
     const baseId = Date.now();
-    const enriched = records.map((r, idx) => {
+    const enriched = incoming.map((r, idx) => {
       const code6 = String(r.code || '').replace(/\D/g, '').padStart(6, '0');
       const matched = (poolRef.current || []).find((s) => String(s.code || '').padStart(6, '0') === code6) || null;
       const audit = auditTradeExecution({
@@ -2353,7 +2426,7 @@ export default function App() {
         qty: r.qty || 0,
         net: r.net || 0,
         plan: '自动判定',
-        prevLogs: tradeLogsRef.current || [],
+        prevLogs: remaining,
         wbLatest,
         poolList: poolRef.current || [],
         tailActives: tailActivesRef.current || [],
@@ -2362,6 +2435,7 @@ export default function App() {
       });
       return {
         eventId: r.eventId || newEventId(), source: 'broker_import', id: baseId + idx,
+        fingerprint: r.fingerprint,
         brokerLegs: r.brokerLegs, rawTime: r.rawTime, feeEstimated: r.feeEstimated || r.fee == null,
         date: r.date,
         time: r.time || '10:00',
@@ -2384,20 +2458,23 @@ export default function App() {
         sellDevPct: audit.sellDevPct,
         disciplineScore: audit.disciplineScore,
         note: r.note || '券商交割单导入',
+        ...upgrades.get(r),
       };
     });
 
     let merged;
     try {
-      merged = uniqueEvents([...enriched, ...(tradeLogsRef.current || [])])
+      merged = uniqueEvents([...enriched, ...remaining])
         .sort((a, b) => `${b.date || ''} ${b.time || ''}`.localeCompare(`${a.date || ''} ${a.time || ''}`));
     } catch (err) {
       toastErr(err.message);
-      return;
+      return false;
     }
     tradeLogsRef.current = merged;
     setTradeLogs(merged);
-    toastOk(`📥 已成功导入 ${enriched.length} 笔券商交割单并完成四维纪律审计！`);
+    toastOk(`已导入 ${enriched.length} 笔（含核销升级 ${upgrades.size} 笔手工流水）`);
+    onApplied?.();
+    return true;
   };
 
   /* 导出与备份 */
@@ -2610,6 +2687,9 @@ export default function App() {
       <div className="app-workspace">
         <SafetyStatus {...{ vaultStatus, trustGateMeta, sentimentMeta, resolveVault }} />
         <TopNav
+          posRules={posRules}
+          readinessAudit={readinessAudit}
+          readinessMeta={readinessMeta}
           activeTab={activeTab}
           onTabChange={handleTabChange}
           pool={pool}
@@ -2633,6 +2713,7 @@ export default function App() {
           onOpenPwaModal={pwa.triggerInstall}
           isStandalone={pwa.isStandalone}
           todayArchived={todayArchived}
+          todayReconciled={todayReconciled}
           isPostMarketWindow={isPostMarketWindow}
           onCopyPlan={handleCopyPlan}
           onExport={handleExport}
@@ -2725,6 +2806,9 @@ export default function App() {
         {(activeTab === 'tabConsole' || visitedTabs.has('tabConsole')) && (
           <div className={activeTab === 'tabConsole' ? 'tab-panel-active' : undefined} style={{ display: activeTab === 'tabConsole' ? 'block' : 'none' }}>
           <TradePage
+            isAuctionWindow={isTradeDayNow && currentCn.mins >= 555 && currentCn.mins <= 575}
+            tradingDate={tradingDate}
+            entryLimit={appAllowedCapPct}
             pool={pool}
             tailActives={tailActives}
             posRules={posRules}
@@ -2863,6 +2947,7 @@ export default function App() {
         {activeTab === 'tabPerf' && (
           <div className="tab-panel-active">
           <PerfPage
+            {...reconciliationProps}
             totalAssets={totalAssets}
             tradeLogs={tradeLogs}
             pool={pool}
@@ -3051,10 +3136,15 @@ export default function App() {
         tradeLogs={tradeLogs}
         onClose={() => setBrokerImportModal((prev) => ({ ...prev, open: false }))}
         onApplyPositions={handleApplyBrokerPositions}
-        onApplyTrades={handleApplyBrokerTrades}
+        onApplyTrades={records => handleApplyBrokerTrades(records, refreshReconciliation)}
       />
 
       <PostMarketModal
+        {...reconciliationProps}
+        totalAssets={totalAssets}
+        todayReconciled={todayReconciled}
+        reconciledDays={review?.accountName === accountName ? review?.result?.reconciledDays : null}
+        onSyncVault={() => performVaultSync(false, true)}
         open={eodModalOpen}
         onClose={() => setEodModalOpen(false)}
         eodArchives={eodArchives}

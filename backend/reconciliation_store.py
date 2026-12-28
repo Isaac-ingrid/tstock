@@ -95,7 +95,10 @@ def reconciliation(account, payload, *, total_assets=None):
             data.update(totalAssets=total_assets, reports=[r for r in rows if r["date"] != today] + [report])
             count = _count(data, today)
             atomic_write_json(path, data)
-        return dict(ok=True, qualified=not problems, reasons=problems, reconciledDays=count, requiredDays=REQUIRED)
+        # A qualified preview alone is not a review. Changed fills require a fresh confirmation.
+        today_reconciled = not problems and report in data["reports"]
+        return dict(ok=True, qualified=not problems, reasons=problems, reconciledDays=count,
+                    requiredDays=REQUIRED, todayReconciled=today_reconciled)
 
     if total_assets is None:
         return evaluate()

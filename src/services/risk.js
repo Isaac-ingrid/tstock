@@ -45,6 +45,7 @@ export function evaluatePilotEligibility({ totalAssets, posRules } = {}) {
 }
 
 export const DEFAULT_POS_RULES = {
+  holidayMaxPct: 50, longHolidayMaxPct: 30,
   greenMaxPct: 80,
   yellowMaxPct: 50,
   redMaxPct: 20,
@@ -83,6 +84,8 @@ export function loadPosRules() {
     const parsed = JSON.parse(raw);
     const numOr = (val, def) => (val !== undefined && val !== null && val !== '' && Number.isFinite(Number(val)) ? Number(val) : def);
     return {
+      holidayMaxPct: Math.min(50, Math.max(1, numOr(parsed.holidayMaxPct, 50))),
+      longHolidayMaxPct: Math.min(30, Math.max(1, numOr(parsed.longHolidayMaxPct, 30))),
       greenMaxPct: Math.min(100, Math.max(10, numOr(parsed.greenMaxPct, DEFAULT_POS_RULES.greenMaxPct))),
       yellowMaxPct: Math.min(100, Math.max(0, numOr(parsed.yellowMaxPct, DEFAULT_POS_RULES.yellowMaxPct))),
       redMaxPct: Math.min(100, Math.max(0, numOr(parsed.redMaxPct, DEFAULT_POS_RULES.redMaxPct))),
@@ -149,6 +152,17 @@ export function getAllowedPosCap(sentiment, rules) {
     }
   }
   return { capPct: emotionCap, valve, label, macroPosture: mt?.posture || null };
+}
+
+// 个性化预警只能收紧交易日历的建议线。
+export function holidayReminderForRules(reminder, rules) {
+  if (!reminder?.isHighAlert) return reminder;
+  const long = reminder.closedDays >= 7;
+  const cap = long ? rules?.longHolidayMaxPct : rules?.holidayMaxPct;
+  const limit = +reminder.suggestedMaxPosPct || (long ? 30 : 50);
+  return cap > 0 && cap < limit
+    ? { ...reminder, suggestedMaxPosPct: +cap, posRangeLabel: `自设 ≤${cap}%` }
+    : reminder;
 }
 
 /**

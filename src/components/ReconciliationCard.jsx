@@ -5,24 +5,35 @@ const items = [['selection', '选股'], ['gate', '门禁'], ['execution', '执�
   ['sizingAndExits', '仓位与退出'], ['manual', '实盘与纸面差额']];
 const amount = n => Number.isFinite(n) ? n.toFixed(2) : '—';
 
-export default function ReconciliationCard({ totalAssets }) {
-  const [report, setReport] = useState(null);
+export default function ReconciliationCard({
+  totalAssets, refreshKey, onReconciled, onOpenBrokerImport, vaultSynced = true,
+}) {
+  // App 使用「账户:交易日:版本」；纯数字版本属于同一账户。
+  const account = typeof refreshKey === 'string' && refreshKey.includes(':') ? refreshKey.split(':')[0] : '';
+  const [snapshot, setSnapshot] = useState(null);
+  const report = snapshot?.account === account ? snapshot.report : null;
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   useEffect(() => {
     let active = true;
-    fetchPaperAttribution().then(r => { if (active) setReport(r); })
-      .catch(e => { if (active) setMessage(e.message); });
+    setMessage('');
+    fetchPaperAttribution().then(report => {
+      if (active) setSnapshot({ account, refreshKey, report });
+    }).catch(e => {
+      if (!active) return;
+      setSnapshot(null);
+      setMessage(e.message);
+    });
     return () => { active = false; };
-  }, []);
+  }, [account, refreshKey]);
 
   async function confirm() {
     setBusy(true);
     setMessage('');
     try {
       const result = await submitPaperReconciliation({ reviewed: true, totalAssets });
-      setReport(result);
-      if (result.qualified) setMessage('今日已归档，同日重核只计一天');
+      setSnapshot({ account, refreshKey, report: result });
+      if (result.qualified) onReconciled?.(result);
     } catch (e) {
       setMessage(e.message);
     } finally {
@@ -47,9 +58,14 @@ export default function ReconciliationCard({ totalAssets }) {
         </div>
       </>}
       <div role="status" style={{ color: 'var(--warn-d)' }}>
+        {report?.todayReconciled && <div style={{ color: 'var(--down-d)' }}>今日已归档，同日重核只计一天</div>}
         {report?.reasons?.join(' · ')} {!validAssets && '请先核实账户总资产'} {message}
       </div>
-      <button className="btn" disabled={busy || !report?.qualified || !validAssets} onClick={confirm}>
+      {!vaultSynced && <div style={{ color: 'var(--warn)' }}>待金库同步后再复核，当前显示云端账本。</div>}
+      {onOpenBrokerImport && broker && (broker.manualCount > 0 || !broker.brokerImportedCount) && (
+        <button type="button" className="btn" onClick={() => onOpenBrokerImport('trades')}>导入/核销今日券商交割单</button>
+      )}
+      <button className="btn" disabled={busy || snapshot?.refreshKey !== refreshKey || !vaultSynced || !report?.qualified || !validAssets} onClick={confirm}>
         {busy ? '归档中…' : '确认归档今日券商对账'}
       </button> · 总资产 {amount(totalAssets)} 元
     </section>

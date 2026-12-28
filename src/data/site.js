@@ -59,7 +59,7 @@ export const NAV_ROUTES = [
     iconKey: 'tail',
     group: 'core',
     badgeKey: 'tailCount',
-    desc: '尾盘 14:30~15:00 突击 T+0 机会'
+    desc: '尾盘隔夜观察（14:30~14:55 新增窗口 · 14:40 清T提醒 · 15:00 收盘）'
   },
   {
     path: '/diagnosis',

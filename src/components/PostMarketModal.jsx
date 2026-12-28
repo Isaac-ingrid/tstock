@@ -1,3 +1,5 @@
+import ModalLayer from './ModalLayer.jsx';
+import ReconciliationCard from './ReconciliationCard.jsx';
 import React, { useState, useMemo, useEffect } from 'react';
 import { f2, money, todayStr, copyPlain, toastOk } from '../services/utils.js';
 
@@ -27,6 +29,8 @@ export default function PostMarketModal({
   onOpenQuickT,
   onMarkOvernightT,
   onTabChange,
+  totalAssets, refreshKey, onReconciled, onOpenBrokerImport, onSyncVault,
+  vaultSynced, todayReconciled, reconciledDays,
 }) {
   const today = todayStr();
   const [selectedDate, setSelectedDate] = useState(today);
@@ -67,7 +71,7 @@ export default function PostMarketModal({
   };
 
   return (
-    <div className="modal-mask" onClick={onClose}>
+    <ModalLayer label="盘后归档与券商对账" onClose={onClose}>
       <div
         className="modal-box"
         onClick={(e) => e.stopPropagation()}
@@ -87,23 +91,13 @@ export default function PostMarketModal({
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <span style={{ fontSize: '20px' }}>🏁</span>
             <h3 style={{ margin: 0 }}>15:05 盘后一键收盘归档工作流</h3>
-            <span
-              style={{
-                fontSize: '11px',
-                padding: '2px 8px',
-                borderRadius: '999px',
-                fontWeight: 700,
-                background: todayArchive ? 'var(--down-bg)' : 'var(--warn-bg)',
-                color: todayArchive ? 'var(--down-d)' : 'var(--warn-d)',
-                border: `1px solid ${todayArchive ? 'var(--down-b)' : 'var(--warn-b)'}`,
-              }}
-            >
-              {todayArchive
-                ? `✅ 今日已归档 (${todayArchive.archivedAt || '已完成'})`
-                : '⏳ 今日待执行收盘归档'}
-            </span>
+            <div className="review-badges" role="status">
+              <span data-ok={!!todayArchive}>盘后简报 · {todayArchive ? '已归档' : '待执行'}</span>
+              <span data-ok={!!vaultSynced}>云金库 · {vaultSynced ? '已同步' : '异常或未同步'}</span>
+              <span data-ok={!!todayReconciled}>券商对账 · {todayReconciled ? `今日已核对 · ${reconciledDays ?? '—'} / 10 日` : '待核对或无成交'}</span>
+            </div>
           </div>
-          <button className="modal-close" onClick={onClose}>
+          <button className="modal-close" aria-label="关闭盘后归档与券商对账" onClick={onClose}>
             ×
           </button>
         </div>
@@ -171,11 +165,10 @@ export default function PostMarketModal({
                   fontSize: '13px',
                   fontWeight: 800,
                   borderRadius: '7px',
-                  background: 'linear-gradient(135deg, #0f766e 0%, #1d4ed8 100%)',
+                  background: 'var(--info)',
                   border: 'none',
-                  color: '#fff',
+                  color: 'var(--ink-inverse)',
                   cursor: isRunning ? 'not-allowed' : 'pointer',
-                  boxShadow: '0 2px 8px rgba(29, 78, 216, 0.22)',
                 }}
               >
                 {isRunning
@@ -196,7 +189,9 @@ export default function PostMarketModal({
             }}
           >
             {STEP_DEFS.map((s) => {
-              const stObj = stepStates[s.key] || (todayArchive ? { status: 'done', note: '已归档' } : { status: 'idle', note: '待启动' });
+              const stObj = stepStates[s.key] || (s.key === 'vault' && todayArchive && !vaultSynced
+                ? { status: 'warn', note: '请核对金库同步状态' }
+                : todayArchive ? { status: 'done', note: '已归档' } : { status: 'idle', note: '待启动' });
               const sty = statusStyle(stObj.status);
               return (
                 <div
@@ -225,6 +220,16 @@ export default function PostMarketModal({
               );
             })}
           </div>
+
+          <section className="review-step">
+            <strong>步骤 06 · 券商交割单核销与四本账对账归档</strong>
+            <p>简报归档与券商对账独立记录。请先核销成交并同步金库，再确认今日对账。</p>
+            <div className="terminal-actions">
+              <button type="button" onClick={() => onOpenBrokerImport('trades')}>导入/核销券商交割单</button>
+              <button type="button" onClick={onSyncVault}>同步最新金库</button>
+            </div>
+            <ReconciliationCard {...{ totalAssets, refreshKey, onReconciled, onOpenBrokerImport, vaultSynced }} />
+          </section>
 
           {/* 🚨 未平 T 仓滞留处置卡（若检测到当日买入做T未在收盘前卖出，提供一键补录或打标） */}
           {unclosedList.length > 0 && (
@@ -301,7 +306,7 @@ export default function PostMarketModal({
                 padding: '12px 14px',
                 borderRadius: '9px',
                 background: 'var(--warn-bg)',
-                border: '1.5px solid #f59e0b',
+                border: '1.5px solid var(--warn)',
                 display: 'flex',
                 flexDirection: 'column',
                 gap: '8px',
@@ -336,7 +341,7 @@ export default function PostMarketModal({
                   <button
                     type="button"
                     className="mini"
-                    style={{ marginLeft: 0, background: 'var(--card)', color: 'var(--warn-d)', borderColor: '#f59e0b', fontWeight: 700 }}
+                    style={{ marginLeft: 0, background: 'var(--card)', color: 'var(--warn-d)', borderColor: 'var(--warn)', fontWeight: 700 }}
                     onClick={() => {
                       onClose();
                       onTabChange('/trade');
@@ -424,7 +429,7 @@ export default function PostMarketModal({
                   gap: '10px',
                 }}
               >
-                <div className="card" style={{ padding: '10px 12px', background: 'var(--surface2)', borderLeft: '4px solid #0958d9' }}>
+                <div className="card" style={{ padding: '10px 12px', background: 'var(--surface2)', borderLeft: '4px solid var(--info)' }}>
                   <div style={{ fontSize: '11px', color: 'var(--mute)' }}>💰 收盘总资产 ({activeArchive.date})</div>
                   <div style={{ fontSize: '18px', fontWeight: 800, fontFamily: 'monospace', marginTop: '3px' }}>
                     ¥{money(activeArchive.snapshot?.total || 0)}
@@ -439,7 +444,7 @@ export default function PostMarketModal({
                   </div>
                 </div>
 
-                <div className="card" style={{ padding: '10px 12px', background: 'var(--surface2)', borderLeft: '4px solid #0f766e' }}>
+                <div className="card" style={{ padding: '10px 12px', background: 'var(--surface2)', borderLeft: '4px solid var(--accent)' }}>
                   <div style={{ fontSize: '11px', color: 'var(--mute)' }}>📦 收盘仓位与现金水位</div>
                   <div style={{ fontSize: '18px', fontWeight: 800, fontFamily: 'monospace', marginTop: '3px', color: 'var(--teal)' }}>
                     {activeArchive.snapshot?.rate || '0.0'}%
@@ -449,7 +454,7 @@ export default function PostMarketModal({
                   </div>
                 </div>
 
-                <div className="card" style={{ padding: '10px 12px', background: 'var(--surface2)', borderLeft: '4px solid #7c3aed' }}>
+                <div className="card" style={{ padding: '10px 12px', background: 'var(--surface2)', borderLeft: '4px solid var(--info)' }}>
                   <div style={{ fontSize: '11px', color: 'var(--mute)' }}>🛡️ 当日操盘纪律评分</div>
                   <div style={{ fontSize: '18px', fontWeight: 800, fontFamily: 'monospace', marginTop: '3px', color: 'var(--accent-d)' }}>
                     {activeArchive.disciplineScore}/100
@@ -459,8 +464,8 @@ export default function PostMarketModal({
                   </div>
                 </div>
 
-                <div className="card" style={{ padding: '10px 12px', background: 'var(--surface2)', borderLeft: `4px solid ${activeArchive.vaultSynced ? '#16a34a' : '#d97706'}` }}>
-                  <div style={{ fontSize: '11px', color: 'var(--mute)' }}>💾 金库持久化状态</div>
+                <div className="card" style={{ padding: '10px 12px', background: 'var(--surface2)', borderLeft: `4px solid ${activeArchive.vaultSynced ? 'var(--down)' : 'var(--warn)'}` }}>
+                  <div style={{ fontSize: '11px', color: 'var(--mute)' }}>💾 归档时金库状态</div>
                   <div style={{ fontSize: '15px', fontWeight: 800, marginTop: '5px', color: activeArchive.vaultSynced ? 'var(--down-d)' : 'var(--warn-d)' }}>
                     {activeArchive.vaultSynced ? '已双写本地磁盘' : '已存浏览器缓存'}
                   </div>
@@ -474,7 +479,7 @@ export default function PostMarketModal({
               {activeArchive.leadingReview && (
                 <div
                   style={{
-                    background: activeArchive.leadingReview.totalCount > 0 ? '#fffaf5' : 'var(--surface2)',
+                    background: activeArchive.leadingReview.totalCount > 0 ? 'var(--warn-bg)' : 'var(--surface2)',
                     border: `1px solid ${activeArchive.leadingReview.totalCount > 0 ? 'var(--warn-b)' : 'var(--line)'}`,
                     borderRadius: '9px',
                     padding: '12px 14px',
@@ -512,7 +517,7 @@ export default function PostMarketModal({
                             命中 {activeArchive.leadingReview.hitCount}/{activeArchive.leadingReview.totalCount} (
                             {activeArchive.leadingReview.hitRate}%)
                           </span>
-                          <span style={{ fontSize: '11.5px', color: '#7c2d12', fontWeight: 600 }}>
+                          <span style={{ fontSize: '11.5px', color: 'var(--warn-d)', fontWeight: 600 }}>
                             平均顺向空间 +{Number(activeArchive.leadingReview.avgFavorablePct || 0).toFixed(2)}%
                           </span>
                         </>
@@ -592,7 +597,7 @@ export default function PostMarketModal({
                         }}
                       >
                         <thead>
-                          <tr style={{ background: 'var(--warn-bg)', color: '#7c2d12', textAlign: 'left' }}>
+                          <tr style={{ background: 'var(--warn-bg)', color: 'var(--warn-d)', textAlign: 'left' }}>
                             <th style={{ padding: '7px 9px', borderBottom: '1px solid var(--warn-b)', whiteSpace: 'nowrap' }}>触发时刻</th>
                             <th style={{ padding: '7px 9px', borderBottom: '1px solid var(--warn-b)' }}>标的 / 共振维度</th>
                             <th style={{ padding: '7px 9px', borderBottom: '1px solid var(--warn-b)' }}>触发价 → 信号后验证</th>
@@ -620,7 +625,7 @@ export default function PostMarketModal({
                                 ? 'var(--warn-d)'
                                 : 'var(--sub)';
                             return (
-                              <tr key={it.id || idx} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                              <tr key={it.id || idx} style={{ borderBottom: '1px solid var(--line)' }}>
                                 <td style={{ padding: '7px 9px', fontFamily: 'monospace', whiteSpace: 'nowrap', color: 'var(--sub)' }}>
                                   {it.time}
                                 </td>
@@ -721,6 +726,6 @@ export default function PostMarketModal({
           )}
         </div>
       </div>
-    </div>
+    </ModalLayer>
   );
 }

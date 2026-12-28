@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { money } from '../services/utils.js';
 import { NAV_ROUTES } from '../data/site.js';
-import { syncRemoteTradeCalendar, getCNClock, isAShareTradeDay } from '../services/calendar.js';
-import { evaluateTopNavClockBadge } from '../services/risk.js';
+import { getUpcomingHolidayReminder, syncRemoteTradeCalendar, getCNClock, isAShareTradeDay } from '../services/calendar.js';
+import { holidayReminderForRules, evaluateTopNavClockBadge } from '../services/risk.js';
 import DirectMoneyInput from './DirectMoneyInput.jsx';
+import ReadinessDrawer from './ReadinessDrawer.jsx';
 import Icon from './Icons.jsx';
 
 const MOBILE_PRIMARY_TABS = ['/trade', '/board', '/diagnosis', '/ledger'];
@@ -20,6 +21,7 @@ export default function TopNav({
   marketValue,
   posRate,
   allowedCapPct = 80,
+  posRules,
   onUpdateTotalAssets = null,
   onUpdateCash = null,
   clockPhase,
@@ -31,6 +33,8 @@ export default function TopNav({
   onOpenPwaModal,
   isStandalone = false,
   todayArchived = false,
+  todayReconciled = false,
+  readinessAudit, readinessMeta,
   isPostMarketWindow = false,
   onCopyPlan,
   onExport,
@@ -92,14 +96,22 @@ export default function TopNav({
     totalMkt: marketValue,
     totalAssets,
     emotionCapPct: allowedCapPct,
+    holidayReminder: holidayReminderForRules(getUpcomingHolidayReminder(new Date()), posRules),
   });
 
-  const archiveToneCls = todayArchived
-    ? 'is-archived'
-    : isPostMarketWindow
-    ? 'is-eod-due'
-    : '';
+  const [showReadiness, setShowReadiness] = useState(false);
+  const audit = readinessMeta?.isStale || readinessMeta?.error ? null : readinessAudit;
+  const paper = audit?.overallVerdict === 'PAPER_ONLY';
+  const progress = `${audit?.forwardSampleGate?.paperVsBrokerReconciledDays ?? '—'}/10`;
+  const readinessLabel = paper ? `策略仅观察 · 对账 ${progress}`
+    : audit?.overallVerdict === 'READY_FOR_LIMITED_PILOT' ? '有限试点就绪'
+    : audit?.overallVerdict === 'BLOCKED' ? '工程阻塞' : '状态待核实';
+  const archiveLabel = todayArchived ? (todayReconciled ? '已归档' : '待对账')
+    : isPostMarketWindow ? '待归档' : '归档';
+  const archiveToneCls = todayArchived && todayReconciled ? 'is-archived'
+    : todayArchived || isPostMarketWindow ? 'is-eod-due' : '';
 
+  // 移动导航提前 10 分钟切换并保留至 15:05。新增窗口 14:30~14:55，14:40 清T提醒，15:00 收盘。
   const nowCn = getCNClock(new Date());
   const isMobileTailWindow = isAShareTradeDay(new Date()) && nowCn.mins >= 860 && nowCn.mins <= 905;
   const activeMobilePaths = isMobileTailWindow ? MOBILE_TAIL_WINDOW_TABS : MOBILE_PRIMARY_TABS;
@@ -129,6 +141,13 @@ export default function TopNav({
               </span>
             )}
           </div>
+
+          <button type="button" className="readiness-pill" data-verdict={audit?.overallVerdict}
+            onClick={() => setShowReadiness(true)} aria-haspopup="dialog" aria-expanded={showReadiness}
+            aria-label={`${readinessLabel}，查看试点准入进度`}>
+            <span className="readiness-wide">{readinessLabel}</span>
+            <span className="readiness-narrow">{paper ? `仅观察 ${progress}` : readinessLabel}</span>
+          </button>
 
           <button
             type="button"
@@ -225,12 +244,15 @@ export default function TopNav({
             {onOpenQuickSearch && (
               <button
                 type="button"
-                className="tb-icon-btn"
+                className="tb-btn tb-icon-btn"
                 onClick={onOpenQuickSearch}
                 title="全局键盘精灵搜股与快捷跳转 (Ctrl+K)"
                 aria-label="快捷搜股"
               >
-                <span style={{ fontSize: '12px', fontWeight: 700 }}>🔎 Ctrl+K</span>
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+                  <circle cx="10" cy="10" r="7" /><path d="m15 15 6 6" />
+                </svg>
+                <span className="tb-btn-txt">Ctrl+K</span>
               </button>
             )}
             {onToggleTheme && (
@@ -263,12 +285,12 @@ export default function TopNav({
                 className={`tb-btn ${archiveToneCls}`.trim()}
                 id="btnEodArchive"
                 onClick={onOpenEodModal}
-                title="15:05 盘后一键五步收盘归档（同步收盘价 · 排查未平T · 净值快照 · 复盘简报 · 本地金库落盘）"
-                aria-label="15:05 收盘归档"
+                title={todayArchived && !todayReconciled ? '简报已归档 · 券商对账尚未确认' : '15:05 盘后归档与券商对账'}
+                aria-label={`收盘归档 · ${archiveLabel}`}
               >
                 <Icon name="archive" size={14} />
                 <span className="tb-btn-txt">
-                  {todayArchived ? '已归档' : isPostMarketWindow ? '待归档' : '归档'}
+                  {archiveLabel}
                 </span>
               </button>
             )}
@@ -322,6 +344,11 @@ export default function TopNav({
                     <span>
                       {currentUser.role === 'owner' ? '账号与邀请码管理' : '个人账号与云金库'}
                     </span>
+                  </button>
+                )}
+                {onOpenClock && (
+                  <button type="button" role="menuitem" onClick={() => { closeMore(); onOpenClock(); }}>
+                    交易时钟 · {clockPhase}
                   </button>
                 )}
                 {onOpenPwaModal && (
@@ -407,6 +434,9 @@ export default function TopNav({
           </div>
         </div>
       </header>
+      {showReadiness && <ReadinessDrawer audit={audit}
+        onClose={() => setShowReadiness(false)}
+        onOpenEodModal={onOpenEodModal} onTabChange={onTabChange} />}
 
       {/* 移动端（<960px）底部安全区常驻导航栏（44px+ 触控热区） */}
       <nav className="mobile-bottom-dock" aria-label="移动端底部主导航">

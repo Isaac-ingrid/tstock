@@ -22,7 +22,7 @@ function validateResponse(res, field, validate) {
   return { value: res[field], degradationLevel: limited ? 'LIMITED_SENTIMENT' : 'NORMAL' };
 }
 
-function useFeed(enabled, fetcher, field, validate) {
+function useFeed(enabled, fetcher, field, validate, refreshKey = 0) {
   const [state, set] = useState(empty);
   const fail = useCallback(err => {
     set(prev => ({ ...prev, degradationLevel: 'BLOCKED', error: err?.message || '拉取失败' }));
@@ -69,7 +69,7 @@ function useFeed(enabled, fetcher, field, validate) {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [enabled, fetcher, accept, fail]);
+  }, [enabled, fetcher, accept, fail, refreshKey]);
   useEffect(() => {
     if (!enabled || !state.loaded || state.error || !state.value) return;
     const deadline = state.lastUpdatedAt + FEED_TTL;
@@ -92,12 +92,14 @@ export function useRiskFeeds(enabled, fetchContract, account = enabled) {
     useFeed(enabled, fetchLimitUpPool, 'sentiment', validSentiment);
   const [strategyTrustGates, setStrategyTrustGates, trustGateMeta] =
     useFeed(enabled, fetchStrategyPerf, 'trustGates', validTrust);
-  const [readinessAudit, , readinessMeta] = useFeed(enabled && account, loadAudit, 'audit', validAudit);
+  const [auditTick, setAuditTick] = useState(0);
+  const refreshReadiness = useCallback(() => setAuditTick(t => t + 1), []);
+  const [readinessAudit, , readinessMeta] = useFeed(enabled && account, loadAudit, 'audit', validAudit, auditTick);
   useEffect(() => {
     if (!enabled) return;
     fetchContract();
     const timer = setInterval(() => { if (!document.hidden) fetchContract(); }, 180000);
     return () => clearInterval(timer);
   }, [enabled, fetchContract]);
-  return { readinessAudit, readinessMeta, liveSentiment, setLiveSentiment, sentimentMeta, strategyTrustGates, setStrategyTrustGates, trustGateMeta };
+  return { readinessAudit, readinessMeta, refreshReadiness, liveSentiment, setLiveSentiment, sentimentMeta, strategyTrustGates, setStrategyTrustGates, trustGateMeta };
 }

@@ -232,7 +232,7 @@ export default function TailSection({
   const now = referenceDate ? new Date(referenceDate) : new Date();
   const cnNow = getCNClock(now);
   const isTradeToday = isAShareTradeDay(now);
-  const isTailTime = isTradeToday && cnNow.mins >= 870 && cnNow.mins < 895; // 14:30 - 14:55
+  const isTailTime = isTradeToday && cnNow.mins >= 870 && cnNow.mins < 895; // 北京时间 14:30~14:55 新增隔夜仓，14:40 清T提醒独立触发，15:00 收盘
   const isExitTime = isTradeToday && cnNow.mins >= 570 && cnNow.mins < 600; // 09:30 - 10:00
 
   const handlePriceChange = (code, val) => {
@@ -352,7 +352,7 @@ export default function TailSection({
         <div className="th-title-box">
           <h3 style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
             <span>⚡</span>
-            <span>尾盘黑马 T+0 潜伏台（14:30~14:55 隔夜战法）</span>
+            <span>尾盘隔夜观察（14:30~14:55 新增窗口 · 14:40 清T提醒 · 15:00 收盘）</span>
             {allCandidates.length > 0 && (
               <span
                 style={{

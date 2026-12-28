@@ -1,5 +1,6 @@
 'use client';
 
+import ModalLayer from './ModalLayer.jsx';
 import React, { useState, useMemo, useRef } from 'react';
 import { f2, money, toastOk, toastWarn } from '../services/utils.js';
 import {
@@ -83,20 +84,22 @@ export default function BrokerImportModal({
       return;
     }
     if (onApplyTrades) {
-      onApplyTrades(toImport);
+      if (onApplyTrades(toImport) === false) return;
     }
     setRawText('');
     setFileName('');
     onClose?.();
   };
 
+  const estimated = tradePreview?.records.some(r => r.feeEstimated && !r.isDuplicate);
+  const partial = tradePreview?.records.some(r => r.partialMatch);
   const posPlaceholder =
     '直接从同花顺 / 东方财富 / 华泰 / 通达信「资金股份/持仓」复制粘贴，或点上方导入 CSV/TXT。\n示例：\n证券代码\t证券名称\t股票余额\t可用余额\t成本价\t当前价\n600519\t贵州茅台\t200\t200\t1510.50\t1548.00';
   const tradePlaceholder =
     '直接从券商「当日成交 / 历史交割单」复制粘贴或导入 CSV/TXT（自动识别 GBK 编码 + 自动去重 + 自动配对同日正T/倒T）。\n示例：\n成交日期\t成交时间\t证券代码\t证券名称\t操作\t成交均价\t成交数量\t手续费\n2026-12-01\t09:42:10\t600519\t贵州茅台\t证券买入\t1510.00\t100\t5.15';
 
   return (
-    <div className="modal-mask" onClick={onClose}>
+    <ModalLayer label="券商持仓与交割单导入" onClose={onClose}>
       <div
         className="modal-box"
         onClick={(e) => e.stopPropagation()}
@@ -104,7 +107,7 @@ export default function BrokerImportModal({
       >
         <div className="modal-hd">
           <h3>📑 券商持仓 / 交割单一键对账导入</h3>
-          <button type="button" className="modal-close" onClick={onClose}>×</button>
+          <button type="button" className="modal-close" aria-label="关闭券商持仓与交割单导入" onClick={onClose}>×</button>
         </div>
 
         <div className="modal-bd" style={{ overflowY: 'auto', flex: 1 }}>
@@ -165,6 +168,7 @@ export default function BrokerImportModal({
           )}
 
           <textarea
+            aria-label={tab === 'positions' ? '粘贴券商持仓' : '粘贴券商交割单'}
             value={rawText}
             onChange={(e) => setRawText(e.target.value)}
             placeholder={tab === 'positions' ? posPlaceholder : tradePlaceholder}
@@ -268,8 +272,8 @@ export default function BrokerImportModal({
             <div style={{ marginTop: '12px' }}>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center', marginBottom: '8px', fontSize: '12px' }}>
                 <span>
-                  待导入 <b style={{ color: 'var(--accent)' }}>{tradePreview.newCount}</b> 笔
-                  {tradePreview.skippedDuplicates > 0 ? ` · 自动跳过重复 ${tradePreview.skippedDuplicates} 笔` : ''}
+                  纯新增 <b>{tradePreview.newCount}</b> 笔 · 核销升级手工流水 <b>{tradePreview.upgradeCount}</b> 笔
+                  {estimated ? '（含估算费）' : '（回填真实手续费）'} · 跳过已导入重复 {tradePreview.skippedDuplicates} 笔
                   {tradePreview.ignoredNonTrades > 0 ? ` · 过滤非交易流水 ${tradePreview.ignoredNonTrades} 行` : ''}
                 </span>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', cursor: 'pointer', color: 'var(--sub)' }}>
@@ -282,6 +286,8 @@ export default function BrokerImportModal({
                 </label>
               </div>
 
+              {estimated && <p role="alert" style={{ color: 'var(--warn)' }}>部分成交缺少真实手续费，估算费不能用于合格对账。建议先补齐费用再导入。</p>}
+              {partial && <p role="alert" style={{ color: 'var(--warn)' }}>仅匹配一条手工腿，请取消自动配对后逐笔核销，避免重复记账。</p>}
               {tradePreview.warnings.length > 0 && (
                 <div style={{ padding: '7px 10px', marginBottom: '8px', borderRadius: '6px', background: 'var(--warn-bg)', color: 'var(--warn-d)', fontSize: '11.5px' }}>
                   {tradePreview.warnings.slice(0, 3).join('；')}
@@ -313,7 +319,7 @@ export default function BrokerImportModal({
                             {r.buy > 0 ? f2(r.buy) : '—'} / {r.sell > 0 ? f2(r.sell) : '—'}
                           </td>
                           <td className="num-mono" style={{ textAlign: 'right' }}>{r.qty}</td>
-                          <td className="num-mono" style={{ textAlign: 'right' }}>¥{f2(r.fee)}</td>
+                          <td className="num-mono" style={{ textAlign: 'right' }}>{r.feeEstimated && '估算 '}¥{f2(r.fee)}</td>
                           <td className="num-mono" style={{ textAlign: 'right', color: r.net >= 0 ? 'var(--up)' : 'var(--down)', fontWeight: 700 }}>
                             {r.net >= 0 ? '+' : ''}¥{f2(r.net)}
                           </td>
@@ -326,7 +332,7 @@ export default function BrokerImportModal({
                               color: r.isDuplicate ? 'var(--mute)' : 'var(--info-d)',
                               fontWeight: 700,
                             }}>
-                              {r.isDuplicate ? '重复·跳过' : '将导入'}
+                              {r.isDuplicate ? '重复·跳过' : r.partialMatch ? '待拆分' : r.isVoucherUpgrade ? '核销升级' : '纯新增'}
                             </span>
                           </td>
                         </tr>
@@ -355,15 +361,15 @@ export default function BrokerImportModal({
             <button
               type="button"
               className="mini primary"
-              disabled={!tradePreview || !tradePreview.newCount}
+              disabled={!tradePreview?.importableCount || partial}
               onClick={handleConfirmTrades}
               style={{ padding: '6px 16px', fontWeight: 700 }}
             >
-              📥 确认导入台账 ({tradePreview?.newCount || 0} 笔)
+              📥 确认导入台账 ({tradePreview?.importableCount || 0} 笔)
             </button>
           )}
         </div>
       </div>
-    </div>
+    </ModalLayer>
   );
 }

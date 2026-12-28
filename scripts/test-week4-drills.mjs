@@ -1,3 +1,4 @@
+import * as riskRules from '../src/services/risk.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -328,4 +329,204 @@ test('持久化保留试运行边界，同日同票加仓不可降低止损或�
   assert.ok(ctx('600002','银行',[]).sectorOccupied);
   assert.equal(ctx('600002','银行',[],[{ ...holding, status: 'closed' }]).sectorOccupied, false);
   assert.equal(ctx('600002','尾盘黑马',[{ ...row, riskSector: '尾盘黑马' }]).sectorOccupied, false);
+});
+
+test('倒T 优先整对核销，再按手工单腿队列匹配，孤腿不被消费', () => {
+  const head = '成交日期,成交时间,证券代码,操作,成交均价,成交数量';
+  const buy = '20261222,11:00:00,600001,买入,10,100';
+  const sell = '20261222,10:00:00,600001,卖出,11,100';
+  const parse = (lines, logs) => parseBrokerTrades([head, ...lines].join('\n'), logs);
+  const single = { id: 1, date: '2026-12-22', code: '600001', dir: '买入建仓', qty: 100, buy: 10 };
+  const pair = { ...single, id: 2, dir: '倒T', sell: 11 };
+  const other = { ...single, id: 3, dir: '直接卖出', buy: 0, sell: 11 };
+  const preview = parse([buy, sell, buy, sell], [single, pair, other]);
+  assert.deepEqual(preview.records.map(r => r.replacesManualIds), [[2], [1, 3]]);
+  assert.equal(preview.upgradeCount, 2);
+  assert.ok(preview.records.every(r => !r.isDuplicate && r.feeEstimated));
+  const partial = parse([buy, sell.replace('10:00', '14:00'), buy.replace('11:00', '09:30')], [single]);
+  assert.ok(partial.records.some(r => r.partialMatch && !r.isVoucherUpgrade));
+  assert.deepEqual(partial.records.find(r => r.isVoucherUpgrade).replacesManualIds, [1]);
+});
+
+// Render the real event handlers and effects with isolated service responses.
+function elements(tree) {
+  if (Array.isArray(tree)) return tree.flatMap(elements);
+  return tree?.props ? [tree, ...elements(tree.props.children)] : [];
+}
+function content(tree) {
+  if (Array.isArray(tree)) return tree.map(content).join('');
+  if (tree?.props) return content(tree.props.children);
+  return typeof tree === 'string' || typeof tree === 'number' ? String(tree) : '';
+}
+const button = (tree, label) => elements(tree).find(el => el.type === 'button' && content(el).includes(label));
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const modalStub = { './ModalLayer.jsx': 'dialog' };
+const calendarStub = {
+  getCNClock: () => ({ mins: 600 }), isAShareTradeDay: () => true,
+  getUpcomingHolidayReminder: () => null, syncRemoteTradeCalendar: async () => {},
+};
+
+test('步骤 06 同窗核销和同步，归因随 refreshKey 刷新，复核成功回传结果', async t => {
+  const Card = () => null;
+  let opened, synced = 0, reviewed, requests = 0;
+  const post = createReactComponentHarness('src/components/PostMarketModal.jsx', {
+    ...modalStub, './ReconciliationCard.jsx': Card, '../services/utils.js': { todayStr: () => '2026-12-22' },
+  });
+  const props = { open: true, totalAssets: 50000, refreshKey: 1, vaultSynced: true,
+    onReconciled: r => { reviewed = r; }, onOpenBrokerImport: tab => { opened = tab; }, onSyncVault: () => synced++ };
+  const tree = post.render(props);
+  assert.match(content(tree), /步骤 06/);
+  assert.match(content(tree), /券商对账 · 待核对或无成交/);
+  button(tree, '导入/核销券商交割单').props.onClick();
+  assert.equal(opened, 'trades');
+  button(tree, '同步最新金库').props.onClick();
+  assert.equal(synced, 1);
+  const cardProps = elements(tree).find(el => el.type === Card).props;
+  const result = { qualified: true, todayReconciled: true, reconciledDays: 4 };
+  const card = createReactComponentHarness('src/components/ReconciliationCard.jsx', {
+    '../services/api.js': {
+      fetchPaperAttribution: async () => (++requests === 1
+        ? { qualified: false, BrokerActual: { manualCount: 1 } }
+        : { qualified: true, BrokerActual: { manualCount: 0, brokerImportedCount: 1 }, ...reviewed }),
+      submitPaperReconciliation: async body => { assert.equal(body.totalAssets, 50000); return result; },
+    },
+  });
+  t.after(() => { card.unmount(); post.unmount(); });
+  card.render(cardProps);
+  await settle();
+  opened = null;
+  button(card.render(), '导入/核销今日券商交割单').props.onClick();
+  assert.equal(opened, 'trades');
+  assert.equal(requests, 1);
+  card.render({ ...cardProps, refreshKey: 2, vaultSynced: false });
+  await settle();
+  assert.equal(requests, 2);
+  assert.ok(button(card.render(), '确认归档').props.disabled);
+  const confirm = button(card.render({ ...cardProps, refreshKey: 2 }), '确认归档');
+  assert.equal(confirm.props.disabled, false);
+  await confirm.props.onClick();
+  assert.equal(reviewed, result);
+  const success = /今日已归档，同日重核只计一天/;
+  card.render({ ...cardProps, refreshKey: 3 });
+  assert.match(content(card.render()), success, '同账户刷新期间保留归档提示');
+  await settle();
+  assert.equal(requests, 3);
+  assert.match(content(card.render()), success, '刷新完成后仍展示已核对状态');
+  assert.doesNotMatch(content(card.render({ ...cardProps, refreshKey: 'other:2026-12-22:1' })), success);
+  assert.match(content(post.render({ ...props, ...reviewed })), /今日已核对 · 4 \/ 10 日/);
+});
+
+test('顶栏独立展示归档与四种准入状态，过期或错误不沿用就绪结果', t => {
+  const nav = createReactComponentHarness('src/components/TopNav.jsx', {
+    '../services/utils.js': { money: String }, '../data/site.js': { NAV_ROUTES: [{ label: '今日作战' }] },
+    '../services/calendar.js': calendarStub, '../services/risk.js': riskRules,
+    './DirectMoneyInput.jsx': 'input', './Icons.jsx': 'svg', './ReadinessDrawer.jsx': 'drawer',
+  }, { globals: { document: { addEventListener() {}, removeEventListener() {} } } });
+  t.after(() => nav.unmount());
+  const render = changes => nav.render({ posRate: 0, onOpenEodModal() {}, readinessAudit, ...changes });
+  for (const [flags, label] of [[{}, '归档'], [{ isPostMarketWindow: true }, '待归档'],
+    [{ todayArchived: true }, '待对账'], [{ todayArchived: true, todayReconciled: true }, '已归档']]) {
+    const archive = elements(render(flags)).find(x => x.props.id === 'btnEodArchive');
+    assert.equal(content(archive).trim(), label);
+    assert.equal(archive.props.className.includes('is-archived'), label === '已归档');
+  }
+  for (const readinessMeta of [{ isStale: true }, { error: 'offline' }])
+    assert.ok(button(render({ readinessMeta }), '状态待核实'));
+  assert.ok(button(render({ readinessAudit: null }), '状态待核实'));
+  assert.ok(button(render({}), '有限试点就绪'));
+  assert.ok(button(render({ readinessAudit: { overallVerdict: 'BLOCKED' } }), '工程阻塞'));
+  const props = { readinessAudit: { overallVerdict: 'PAPER_ONLY', forwardSampleGate: { paperVsBrokerReconciledDays: 3 } } };
+  button(render(props), '策略仅观察 · 对账 3/10').props.onClick();
+  assert.ok(elements(render(props)).some(el => el.type === 'drawer'));
+});
+
+test('准入抽屉展示同一候选的五项真实进度，十日不等于准入', () => {
+  const drawer = createReactComponentHarness('src/components/ReadinessDrawer.jsx', modalStub);
+  let path;
+  const tree = drawer.render({ onClose() {}, onTabChange: p => { path = p; }, audit: {
+    overallVerdict: 'PAPER_ONLY', forwardSampleGate: { paperVsBrokerReconciledDays: 10, verifiedAssets: 49000,
+      checks: { currentData: true, reconciliation: true, slippageFloor: false, capital: false, independentSamples: false },
+      strategies: { a: { liveVersionedClosedCount: 2, liveSymbols: 8, liveSignalDays: 2 },
+        b: { liveVersionedClosedCount: 8, liveSymbols: 5, liveSignalDays: 6 } } },
+  } });
+  const gates = elements(tree).filter(el => el.type === 'li').map(content);
+  assert.equal(gates.length, 5);
+  assert.match(gates[0], /通过.*10 \/ 10 日/);
+  assert.match(gates[1], /8 \/ 20 笔.*6 \/ 15 日.*5 \/ 10 股/);
+  assert.match(gates[2], /未过线.*0.25%/);
+  assert.match(gates[3], /49,000.*50,000/);
+  assert.match(gates[4], /通过.*行情与广度/);
+  assert.match(content(tree), /仅累计 10 日对账无法解锁/);
+  button(tree, '前往策略战绩页').props.onClick();
+  assert.equal(path, '/perf');
+});
+
+test('紧凑风控条常驻超限和熔断，规则草稿取消不写入，Pilot 校验资金与参数后保存', t => {
+  const bar = createReactComponentHarness('src/components/PositionRiskBar.jsx', {
+    '../services/api.js': { posCalc: () => ({ hasPos: true, curMkt: 40000 }) },
+    '../services/utils.js': { money: String }, '../services/calendar.js': calendarStub,
+    '../services/risk.js': riskRules, './RiskRulesModal.jsx': 'rules',
+  });
+  t.after(() => bar.unmount());
+  const tree = bar.render({ pool: [stock], unclosedTCount: 1, tiltState: { isLocked: true }, sentiment });
+  assert.match(content(tree), /仓位 40.0%.*未平T 1 笔.*单票超限.*熔断锁/);
+  assert.ok(!elements(tree).some(x => x.type === 'input' || x.type === 'rules'));
+  button(tree, '规则设置').props.onClick();
+  assert.ok(elements(bar.render()).some(x => x.type === 'rules'));
+
+  const saved = [], funds = [];
+  let closed = 0;
+  const props = { totalAssets: 49000, cash: 49000, posRules: riskRules.DEFAULT_POS_RULES,
+    onUpdateCash: n => funds.push(n), onUpdateRules: value => saved.push(value), onClose: () => closed++ };
+  const mount = () => createReactComponentHarness('src/components/RiskRulesModal.jsx', {
+    ...modalStub, '../services/risk.js': riskRules,
+  });
+  const cancelled = mount();
+  elements(cancelled.render(props)).find(x => x.props.type === 'number').props.onChange({ target: { value: '90000' } });
+  button(cancelled.render(), '取消').props.onClick();
+  assert.equal(closed, 1);
+  assert.deepEqual(funds, []);
+  assert.deepEqual(saved, []);
+  const modal = mount();
+  elements(modal.render(props)).find(x => x.props.type === 'checkbox').props.onChange({ target: { checked: true } });
+  const save = () => button(modal.render(), '保存规则').props.onClick();
+  save();
+  assert.match(content(modal.render()), /至少 50000/);
+  elements(modal.render()).find(x => x.props.type === 'number').props.onChange({ target: { value: '50000' } });
+  const setMax = value => elements(modal.render()).find(x => x.props.name === 'maxOpenPositions').props.onChange({ target: { value } });
+  setMax('3');
+  save();
+  assert.match(content(modal.render()), /1 至 2 只/);
+  assert.deepEqual(funds, []);
+  setMax('2');
+  save();
+  assert.deepEqual(funds, [50000]);
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].pilotMode, true);
+  assert.equal(saved[0].riskPerTradePct, .35);
+  assert.equal(closed, 2);
+});
+
+test('仅印花税不能标记为真实券商费，费用合计与明细不可重复相加', () => {
+  const csv = suffix => parseBrokerTrades('成交日期,证券代码,操作,成交均价,成交数量,印花税' + suffix[0] +
+    '\n20261222,600001,卖出,10,100,0.5' + suffix[1]).records[0];
+  assert.equal(csv(['', '']).feeEstimated, true);
+  assert.equal(csv([',手续费,总费用', ',5,5.5']).fee, 5.5);
+});
+
+test('今日选股在竞价窗口展开，离开窗口后可手动展开并收起', () => {
+  const trade = createReactComponentHarness('src/views/TradePage.jsx', {
+    '../components/SelectionSection.jsx': 'selection', '../components/ConsoleSection.jsx': 'console',
+    '../components/MarketSentimentBar.jsx': 'sentiment', '../components/PreMarketPanel.jsx': 'premarket',
+  });
+  const props = { pool: [], wbLatest: { candidates: [1, 2], steady: [1] } };
+  const expanded = tree => elements(tree).some(x => x.type === 'selection');
+  assert.ok(expanded(trade.render({ ...props, isAuctionWindow: true })));
+  const closed = trade.render(props);
+  assert.ok(!expanded(closed));
+  assert.match(content(closed), /短线 2 只 · 稳健 1 只/);
+  button(closed, '点击展开').props.onClick();
+  assert.ok(expanded(trade.render()));
+  button(trade.render(), '收起').props.onClick();
+  assert.ok(!expanded(trade.render()));
 });

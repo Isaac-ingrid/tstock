@@ -703,6 +703,7 @@ test('Code Review Must-Fix 回归护栏：L0代理不豁免、空串现金、0R�
   // 6) 起爆标的不受短线 wbLatest.candidates.rotationStrictPass=false 跨策略污染，且需满足第 3 项条件
   const ignNotPolluted = resolvePositionRMultiplier({
     trustGates: readyGates,
+    auctionOpenPct: 1, // 固定合格竞价，隔离运行时段对跨策略断言的影响
     stock: {
       code: '600005',
       planStrategy: 'ignition',
@@ -724,6 +725,7 @@ test('Code Review Must-Fix 回归护栏：L0代理不豁免、空串现金、0R�
 
   const ignMissingStage3 = resolvePositionRMultiplier({
     trustGates: readyGates,
+    auctionOpenPct: 1,
     stock: {
       code: '600006',
       planStrategy: 'ignition',

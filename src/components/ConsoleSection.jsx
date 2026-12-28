@@ -19,12 +19,14 @@ import {
 } from '../services/utils.js';
 import { getUpcomingHolidayReminder, syncRemoteTradeCalendar } from '../services/calendar.js';
 import { resolveDailyExecutionPhase } from '../services/tradingSystem.js';
-import DirectMoneyInput from './DirectMoneyInput.jsx';
+import { holidayReminderForRules } from '../services/risk.js';
 
+const balance = amount => money(amount).replace('+', '');
 const RECLAIM_POOL_KEY = 't-reclaim-watch-v1';
 
 export default function ConsoleSection({
   pool = [],
+  entryLimit,
   tailActives = [],
   sentiment = null,
   wbLatest = null,
@@ -64,6 +66,7 @@ export default function ConsoleSection({
   fastRefresh = true,
   onToggleFastRefresh,
 }) {
+  const [rulesOpen, setRulesOpen] = useState(false);
   const [groupTab, setGroupTab] = useState('all'); // 'all' | 'holding' | 'watch'
   const [tierFilter, setTierFilter] = useState('all'); // 'all' | 'long' | 'short'
   const [expandedCode, setExpandedCode] = useState(''); // 点击卡片才展开对应完整做T详情面板
@@ -185,7 +188,7 @@ export default function ConsoleSection({
   }, []);
 
   const posRules = externalPosRules || internalPosRules;
-  const holidayReminder = useMemo(() => getUpcomingHolidayReminder(new Date()), [calTick]);
+  const holidayReminder = useMemo(() => holidayReminderForRules(getUpcomingHolidayReminder(new Date()), posRules), [calTick, posRules, clockTick]);
 
   const handleUpdatePosRules = (next) => {
     if (onUpdatePosRules) {
@@ -237,7 +240,7 @@ export default function ConsoleSection({
   }, [expandedCode]);
 
   // 资金隔离测算 (70% 长线底仓做T池 vs 30% 短线/尾盘机动池)
-  const totalAssetsNum = +totalAssets || 100000;
+  const totalAssetsNum = Number(totalAssets);
   const baseCapital = totalAssetsNum * 0.7;
   const tacticalCapital = totalAssetsNum * 0.3;
 
@@ -251,7 +254,7 @@ export default function ConsoleSection({
   );
   const tacticalMktVal = shortPoolMktVal + tailMktVal;
   const totalMktVal = baseMktVal + tacticalMktVal;
-  const { capPct: allowedCapPct } = getAllowedPosCap(sentiment, posRules);
+  const allowedCapPct = entryLimit ?? getAllowedPosCap(sentiment, posRules).capPct;
   const baseCash = Math.max(0, baseCapital - baseMktVal);
   const tacticalCash = Math.max(0, tacticalCapital - tacticalMktVal);
 
@@ -296,8 +299,6 @@ export default function ConsoleSection({
   const {
     holdingList,
     watchList,
-    holdingMkt,
-    holdingPL,
     catCounts,
     groupedByCategory,
     allFilteredPool,
@@ -307,8 +308,6 @@ export default function ConsoleSection({
     const w = [];
     const groups = { long: [], short: [], tail: [] };
     const filteredPoolItems = [];
-    let mkt = 0;
-    let pl = 0;
 
     combinedStocks.forEach((s) => {
       const cat = resolveStockCategory(s);
@@ -318,8 +317,6 @@ export default function ConsoleSection({
       const p = posCalc(s);
       if (p.hasPos) {
         h.push(s);
-        mkt += p.curMkt;
-        pl += p.floatPL;
       } else {
         w.push(s);
       }
@@ -339,8 +336,6 @@ export default function ConsoleSection({
     return {
       holdingList: h,
       watchList: w,
-      holdingMkt: mkt,
-      holdingPL: pl,
       catCounts: counts,
       groupedByCategory: groups,
       allFilteredPool: filteredPoolItems,
@@ -393,81 +388,29 @@ export default function ConsoleSection({
     [pool, tailActives, tradeLogs, totalAssetsNum, cash, posRules, calTick, clockTick]
   );
 
+  const todayPL = tiltState?.todayFloatingPL;
   return (
     <section id="secPlan" className="console-v2">
-      {/* 顶排 4 格等高资金隔离 Bento 指标卡（总资产/现金直输 + 70%底仓/30%机动一键筛选 + 实时总浮盈） */}
-      <div className="funding-strip">
-        <div className="fund-pill asset-edit" title="点击数字即可直接输入账户总资产或可用现金">
-          <span className="fp-title"><i className="fp-dot is-neutral" />账户总账</span>
-          <span className="fp-meta num-mono" style={{ display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
-            <span>
-              总资产{' '}
-              {onUpdateTotalAssets ? (
-                <DirectMoneyInput
-                  value={totalAssetsNum}
-                  onCommit={onUpdateTotalAssets}
-                  min={0}
-                  allowZero={true}
-                  size="sm"
-                  ariaLabel="作战台总资产输入"
-                  title="点击直接输入账户总资产（支持如 200000 或 20w，回车保存）"
-                />
-              ) : (
-                <b>¥{money(totalAssetsNum)}</b>
-              )}
-            </span>
-            <span>
-              现金{' '}
-              {onUpdateCash ? (
-                <DirectMoneyInput
-                  value={cash}
-                  onCommit={onUpdateCash}
-                  min={0}
-                  allowZero={true}
-                  size="sm"
-                  tone="cash"
-                  ariaLabel="作战台可用现金输入"
-                  title="点击直接输入可用现金（回车或失焦自动保存）"
-                />
-              ) : (
-                <b>¥{money(cash)}</b>
-              )}
-            </span>
-          </span>
-        </div>
-
-        <div
-          className={`fund-pill long ${tierFilter === 'long' ? 'active' : ''}`}
-          onClick={() => setTierFilter((f) => (f === 'long' ? 'all' : 'long'))}
-          title="点击仅看长线底仓标的（再次点击恢复全部）"
-        >
-          <span className="fp-title"><i className="fp-dot is-info" />长线底仓池 (70%)</span>
-          <span className="fp-meta num-mono">
-            {baseStocks.length}只 · 已用 <b>¥{money(baseMktVal)}</b> · 备用 <b>¥{money(baseCash)}</b>
-          </span>
-        </div>
-
-        <div
-          className={`fund-pill short ${tierFilter === 'short' ? 'active' : ''}`}
-          onClick={() => setTierFilter((f) => (f === 'short' ? 'all' : 'short'))}
-          title="点击仅看短线机动标的（再次点击恢复全部）"
-        >
-          <span className="fp-title"><i className="fp-dot is-warn" />短线/尾盘池 (30%)</span>
-          <span className="fp-meta num-mono">
-            {tacticalStocks.length}只{tailMktVal > 0 ? '+尾盘' : ''} · 持仓 <b>¥{money(tacticalMktVal)}</b> · 可用 <b>¥{money(tacticalCash)}</b>
-          </span>
-        </div>
-
-        <div className="fund-pill pnl">
-          <span className="fp-title"><i className="fp-dot is-accent" />持仓总盈亏</span>
-          <span className={`fp-meta num-mono ${holdingPL >= 0 ? 'up' : 'down'}`}>
-            市值 <b>¥{money(holdingMkt)}</b> · 浮盈 <b>{holdingPL >= 0 ? '+' : ''}¥{money(holdingPL)}</b>
-          </span>
-        </div>
+      <div className="account-strip">
+        <button type="button" aria-pressed={tierFilter === 'long'}
+          title={`已用 ¥${balance(baseMktVal)} · 备用 ¥${balance(baseCash)}`}
+          onClick={() => setTierFilter(f => f === 'long' ? 'all' : 'long')}>长线底仓(70%)</button>
+        <button type="button" aria-pressed={tierFilter === 'short'}
+          title={`含尾盘持仓 ¥${balance(tacticalMktVal)} · 可用 ¥${balance(tacticalCash)}`}
+          onClick={() => setTierFilter(f => f === 'short' ? 'all' : 'short')}>短线机动(30%)</button>
+        <span>持仓市值 <b>¥{balance(totalMktVal)}</b></span>
+        <span>今日总浮盈 <b className={todayPL > 0 ? 'up' : todayPL < 0 ? 'down' : ''}>
+          {Number.isFinite(todayPL) ? `¥${money(todayPL)}` : '—'}
+        </b></span>
+        <button type="button" onClick={() => setRulesOpen(true)}>校准资金</button>
       </div>
 
       {/* ⚖️ 动态仓位风控条 & 单日防上头熔断锁 */}
       <PositionRiskBar
+        rulesOpen={rulesOpen}
+        onRulesOpenChange={setRulesOpen}
+        entryLimit={allowedCapPct}
+        unclosedTCount={execPhase.unclosedTCount}
         pool={pool}
         tailActives={tailActives}
         totalAssets={totalAssetsNum}

@@ -1,3 +1,4 @@
+import { parseBrokerTrades } from '../src/services/brokerImport.js';
 import { applyLogUpdate } from '../src/services/buyRiskReview.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -437,4 +438,42 @@ test('没有显式止损的老持仓也保留原有计划止损', () => {
   assert.match(h.errors.pop(), /止损/);
   assert.equal(h.handleBuyStock(buy), true);
   assert.equal(h.poolRef.current[0].stopPrice, 9.3);
+});
+
+test('盘中成交核销保留风险审计和资金仓位，二次导入及过期预览均不能重复记账', () => {
+  const header = '成交日期,成交时间,证券代码,操作,成交均价,成交数量,手续费';
+  const buy = '20261222,09:40:12,600123,买入,10,100,5.01';
+  const sell = '20261222,10:01:12,600123,卖出,11,100,5.57';
+  for (const pair of [false, true]) {
+    const h = executionHarness();
+    let refreshed = 0;
+    const refresh = () => refreshed++;
+    const risk = { usedRiskR: 0.25, stopPrice: 9.5, riskSector: '银行', riskStrategy: 'steady',
+      riskReviewed: true, planStrategy: 'steady', strategyVersion: 'v2', riskAuditNote: '复核通过' };
+    const logs = [{ ...log('买入加仓'), ...risk, id: 1, eventId: 'm1', buy: 10, fee: 5 }];
+    if (pair) logs.unshift({ ...log('清仓卖出'), id: 2, eventId: 'm2', buy: 9, sell: 11,
+      usedRiskR: 0.125, stopPrice: 0, riskSector: '' });
+    h.tradeLogsRef.current = logs;
+    const parse = () => parseBrokerTrades([header, buy, ...(pair ? [sell] : [])].join('\n'), h.tradeLogsRef.current);
+    const preview = parse();
+    assert.equal(preview.upgradeCount, 1);
+    assert.equal(preview.newCount, 0);
+    assert.equal(preview.importableCount, 1);
+    assert.deepEqual(preview.records[0].replacesManualEventIds, pair ? ['m1', 'm2'] : ['m1']);
+    h.handleApplyBrokerTrades(preview.records, refresh);
+    assert.equal(h.tradeLogsRef.current.length, 1);
+    const [actual] = h.tradeLogsRef.current;
+    assert.equal(actual.source, 'broker_import');
+    assert.equal(actual.fee, pair ? 10.58 : 5.01);
+    assert.equal(actual.feeEstimated, false);
+    assert.equal(actual.fingerprint, preview.records[0].fingerprint);
+    if (pair) assert.equal(actual.dir, '正T');
+    for (const [k, v] of Object.entries(risk)) assert.equal(actual[k], pair && k === 'usedRiskR' ? .375 : v, k);
+    assert.equal(parse().skippedDuplicates, 1);
+    assert.equal(h.handleApplyBrokerTrades(preview.records, refresh), false);
+    assert.equal(h.tradeLogsRef.current.length, 1);
+    assert.equal(refreshed, 1);
+    assert.equal(h.cashRef.current, 20000);
+    assert.equal(h.poolRef.current[0].shares, 300);
+  }
 });

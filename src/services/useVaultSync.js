@@ -68,7 +68,7 @@ export function useVaultSync({ read, apply, reset, expire, refresh, signature, u
       s.revision = revisionOf(res);
       persist(s, acknowledge(s.pending, sent, s.revision));
       cacheRevision(s);
-      setStatus({ ready: true, connected: true, syncing: false, updatedAt: res.updatedAt,
+      setStatus({ ready: true, connected: true, syncing: false, pending: Boolean(s.pending), updatedAt: res.updatedAt,
         backupCount: res.backupCount, remoteSummary: res.summary, conflict: false, guarded: false });
       if (notify) toastOk('云金库同步完成');
       if (s.pending) queueMicrotask(() => { if (session.current === s) sync(); });
@@ -165,6 +165,7 @@ export function useVaultSync({ read, apply, reset, expire, refresh, signature, u
         if (raw !== null) localStorage.setItem(key(s.user) + ':corrupt:' + newEventId(), raw);
       }
       stage(s, read());
+      setStatus(prev => prev.pending ? prev : { ...prev, pending: true });
     }
     catch (err) { fail(s, err); return; }
     if (s.conflict || s.offline) return;

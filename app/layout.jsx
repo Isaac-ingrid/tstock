@@ -1,6 +1,7 @@
 import '../css/style.css';
 import '../css/nav.css';
 import '../css/anim.css';
+import '../css/terminal.css';
 
 export const viewport = {
   width: 'device-width',
