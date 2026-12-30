@@ -49,7 +49,7 @@ export function buildActionSignal(stock, { sentiment = null, noticeRisk = null, 
   const distBuyPct = px > 0 && c.inA > 0 ? ((px - c.inA) / px) * 100 : null;
   const distSellPct = px > 0 && c.outA > 0 ? ((c.outA - px) / px) * 100 : null;
 
-  let kind = 'wait'; // 'buy' | 'sell' | 'stop' | 'warn' | 'wait'
+  let kind = 'wait'; // 'buy' | 'sell' | 'hold' | 'stop' | 'warn' | 'wait'
   let badge = '⏳ 暂观望';
   let headline = '信号未明，先看戏不动';
   let triggerText = c.inA > 0 ? `参考低吸 ¥${f2(c.inA)} · 压力 ¥${f2(c.outA)}` : '等待行情同步';
@@ -57,22 +57,22 @@ export function buildActionSignal(stock, { sentiment = null, noticeRisk = null, 
   if (!hasPos) {
     if (hasRedNotice) {
       kind = 'stop';
-      badge = `🚨 非买点 · 公告雷(${redNoticeTag})`;
+      badge = `🚫 非买点 · 公告雷(${redNoticeTag})`;
       headline = `近35天检出高危利空【${redNoticeTag}】，一票否决买入`;
       triggerText = '点击下方「🩺 诊股」核查公告明细，排除前严禁建仓';
     } else if (activeAnomaly?.type === 'limit_broken' || activeAnomaly?.type === 'waterfall_down') {
       kind = 'stop';
-      badge = activeAnomaly.type === 'limit_broken' ? '💥 非买点 · 冲板炸板' : '🌊 非买点 · 分时跳水';
+      badge = activeAnomaly.type === 'limit_broken' ? '🚫 非买点 · 冲板炸板' : '🚫 非买点 · 分时跳水';
       headline = activeAnomaly.summary;
       triggerText = `等分时缩量走平后再评估低吸位 ¥${f2(c.inA)}`;
     } else if (isTiltLocked) {
       kind = 'stop';
-      badge = '🔒 熔断期 · 暂停新开仓';
+      badge = '🚫 熔断期 · 暂停新开仓';
       headline = '已触发单日防上头熔断锁，禁止情绪化追单换股，管住手保本金';
       triggerText = `参考观察位 ¥${f2(c.inA)} · 今日仅复盘不新买`;
     } else if (c.brokenLock || c.bear || c.intradayDistLock) {
       kind = 'stop';
-      badge = c.intradayDistLock && !c.brokenLock ? '🚨 非买点 · 均线反压派发' : '🚫 非买点 · 禁接飞刀';
+      badge = c.intradayDistLock && !c.brokenLock ? '🚫 非买点 · 均线反压派发' : '🚫 非买点 · 禁接飞刀';
       headline = c.brokenLock
         ? `形态破位（${c.breakDesc || '失守支撑'}），严禁抄底`
         : c.intradayDistLock
@@ -81,51 +81,44 @@ export function buildActionSignal(stock, { sentiment = null, noticeRisk = null, 
       triggerText = c.intradayDistLock
         ? `观望等放量收回分时均线，上方反压 ¥${f2(+stock.avg || c.outA)}`
         : `观望等重新站稳均线，上方压力 ¥${f2(c.outA)}`;
+    } else if (c.sellGate?.confirmed || c.causalState?.sellPullbackActive) {
+      kind = 'warn';
+      badge = '⚠️ 冲高回落 · 切勿追高';
+      headline = c.sellGate?.desc || '当前处于高位冲高回落保护期，自选股严禁半山腰追买';
+      triggerText = `耐心等回落企稳至低吸位 ¥${f2(c.inA)} 再评估`;
     } else if (isRedSentiment || c.mktLevel === 'BAD') {
       kind = 'warn';
-      badge = isRedSentiment ? '🔴 非买点 · 情绪红灯熔断' : '⛔ 非买点 · 大盘否决';
+      badge = isRedSentiment ? '🚫 非买点 · 情绪红灯熔断' : '🚫 非买点 · 大盘否决';
       headline = isRedSentiment
         ? `全市场红灯退潮（炸板率 ${sentiment.brokenRate ?? '—'}%），暂停新开仓`
         : '指数破位日暂停新开仓，管住手';
       triggerText = `等情绪转黄/绿灯或指数收回 MA20 后再看 ¥${f2(c.inA)}`;
     } else if (activeAnomaly?.type === 'rocket_up' && chg >= 4.0) {
       kind = 'warn';
-      badge = '🚀 放量急拉 · 切忌半路追高';
+      badge = '⚠️ 放量急拉 · 切忌半路追高';
       headline = `分时5分钟爆量急拉 +${activeAnomaly.deltaPct}%，追高易吃日内回落面`;
       triggerText = `等回踩分时均线 ¥${f2(+stock.avg || c.inA)} 不破再接`;
-    } else if (c.ignitionActive) {
-      if (c.buyGate?.stage === 'FALLING_HOLD') {
-        kind = 'warn';
-        badge = '🟡 到买区急跌 · 等止跌确认';
-        headline = c.buyGate.desc;
-        triggerText = `买区 ¥${f2(c.inA)} 等缩量走平再接 · 止损 ¥${f2(c.slA)}`;
-      } else {
-        kind = 'buy';
-        badge = c.buyGate?.confirmed ? '🔴 右侧确认买点 · 主升跟随' : '🚀 爆发买点 · 挂单等回踩';
-        headline = c.buyGate?.confirmed ? `${c.buyGate.desc}（站稳 MA20 主升拐点确立）` : '放量站稳 MA20 突破均线，主升拐点确立';
-        triggerText = `回踩 ¥${f2(c.inA)} 低吸 · 扣费有效止盈 ¥${f2(c.tp1)} · 止损 ¥${f2(c.slA)}`;
-      }
     } else if (c.mode === 'BUY') {
       const bgStage = c.buyGate?.stage || 'IDLE';
       if (bgStage === 'FALLING_HOLD') {
         kind = 'warn';
-        badge = '🟡 到买区未止跌 · 禁接飞刀';
+        badge = '⚠️ 到买区未止跌 · 禁接飞刀';
         headline = c.buyGate.desc;
         triggerText = `观察位 ¥${f2(c.inA)} 等分时缩量拐头再挂单 · 止损 ¥${f2(c.slA)}`;
       } else if (bgStage === 'CONFIRMED_BUY') {
         kind = 'buy';
-        badge = '🔴 右侧确认买点 · 可执行';
+        badge = c.ignitionActive ? '▲ B 右侧确认买点 · 主升趋势' : '▲ B 右侧确认买点 · 可执行';
         headline = `${c.buyGate.desc}${c.channelShiftTag ? `（${c.channelShiftTag}）` : ''}`;
         triggerText = `一买 ¥${f2(c.inA)} / 二买 ¥${f2(c.inB)} → 净利止盈 ¥${f2(c.tp1)} · 止损 ¥${f2(c.slA)}`;
       } else if (bgStage === 'AT_ZONE_WATCH') {
         kind = 'wait';
-        badge = '🟡 已入买区 · 待拐头确认';
+        badge = '⏳ 已入买区 · 待拐头确认';
         headline = c.buyGate.desc;
         triggerText = `买区 ¥${f2(c.inA)}~${f2(c.inB)} · 确认企稳后再入场`;
       } else {
         const isNearBuy = distBuyPct != null && distBuyPct <= 1.2;
         kind = 'buy';
-        badge = isNearBuy ? '🎯 临近买区 · 预备盯盘' : '🎯 偏买趋势 · 挂单等回踩';
+        badge = isNearBuy ? '▲ 临近买区 · 预备盯盘' : '▲ 偏买趋势 · 挂单等回踩';
         headline = isNearBuy
           ? `缩量回踩接近低吸带（距 ¥${f2(c.inA)} 差 ${Math.abs(distBuyPct || 0).toFixed(2)}%），等到位止跌确认`
           : `缩量回踩趋势良好，关注回踩第一买点 ¥${f2(c.inA)}${c.channelShiftTag ? `（${c.channelShiftTag}）` : ''}`;
@@ -143,8 +136,10 @@ export function buildActionSignal(stock, { sentiment = null, noticeRisk = null, 
       triggerText = `等回落至 ¥${f2(c.inA)} 缩量企稳再看`;
     } else {
       kind = 'wait';
-      badge = '⏳ 非买点 · 空间不足';
-      headline = c.grid < 3
+      badge = c.ignitionActive ? '⏳ 强势背景 · 等回踩买区' : '⏳ 非买点 · 空间不足';
+      headline = c.ignitionActive
+        ? '日线放量多头背景，切忌半路追高，耐心等回踩均线或低吸区确认'
+        : c.grid < 3
         ? `日内振幅仅 ${c.amp.toFixed(1)}%（不足3格），缺乏博弈空间`
         : '量价方向未明，继续观察等待明确低吸点';
       triggerText = `关注低吸位 ¥${f2(c.inA)} · 止损 ¥${f2(c.slA)}`;
@@ -153,7 +148,7 @@ export function buildActionSignal(stock, { sentiment = null, noticeRisk = null, 
     const hitStop = c.slA > 0 && px > 0 && px <= c.slA && (c.customStopPx > 0 || (pos.floatPct != null && pos.floatPct <= -3.5));
     if (hitStop || (c.brokenLock && pos.floatPct != null && pos.floatPct < 0)) {
       kind = 'stop';
-      badge = c.customStopPx > 0 && px <= c.slA ? '🚨 跌破硬止损线 · 果断离场' : '🚨 卖点 · 破位减仓/止损';
+      badge = c.customStopPx > 0 && px <= c.slA ? '⛔ 跌破硬止损线 · 果断离场' : '⛔ 卖点 · 破位减仓/止损';
       headline = c.customStopPx > 0 && px <= c.slA
         ? `现价已跌破预设止损线 ¥${f2(c.slA)}，严格执行第四步纪律果断离场，等重站关键位再纳回观察`
         : c.brokenLock
@@ -162,21 +157,16 @@ export function buildActionSignal(stock, { sentiment = null, noticeRisk = null, 
       triggerText = `跌破 ¥${f2(c.slA)} 不死扛离场 · 可点下方「👁️ 破位观察」移入收复观察池`;
     } else if (activeAnomaly?.type === 'limit_broken') {
       kind = 'sell';
-      badge = '💥 卖点 · 炸板回落锁盈';
+      badge = '▼ S 卖点 · 炸板回落锁盈';
       headline = activeAnomaly.summary;
       triggerText = `优先减仓锁住利润，严禁在炸板回落途中补仓`;
-    } else if (c.sellGate?.stage === 'STRONG_HOLD_RUN' && channelDisc?.channelMode === 'UP') {
-      kind = 'buy';
-      badge = '🟣 越卖区强攻 · 延后止盈防卖飞';
-      headline = c.sellGate.desc;
-      triggerText = `底仓格局拿稳，若跌破分时均线 ¥${f2(+stock.avg || c.outA)} 再锁盈`;
     } else if (c.sellGate?.confirmed || c.mode === 'CUT' || c.sellFlyTriggered || (activeAnomaly?.type === 'rocket_up' && px >= c.outA * 0.995)) {
       kind = 'sell';
       badge = c.sellGate?.confirmed
-        ? '🟢 右侧确认卖点 · 果断高抛'
+        ? '▼ S 确认卖点 · 果断高抛'
         : activeAnomaly?.type === 'rocket_up'
-        ? '🚀 急拉卖区 · 分批高抛'
-        : '🟠 已入卖区 · 盯紧滞涨兑现';
+        ? '▼ S 急拉卖区 · 分批高抛'
+        : '▼ S 已入卖区 · 盯紧滞涨兑现';
       headline = c.sellGate?.confirmed
         ? c.sellGate.desc
         : activeAnomaly?.type === 'rocket_up'
@@ -185,16 +175,22 @@ export function buildActionSignal(stock, { sentiment = null, noticeRisk = null, 
         ? '已逼近/越过卖飞线，冲高滞涨分批锁盈（不追回）'
         : `进入 6 格以上亢奋区（${chg >= 0 ? '+' : ''}${chg.toFixed(1)}%），逢滞涨只减不接`;
       triggerText = `第一卖点 ¥${f2(c.outA)} / 第二卖点 ¥${f2(c.outB)}${c.tValidOutPx > 0 ? ` · 净赚0.8%线 ¥${f2(c.tValidOutPx)}` : ''}`;
+    } else if (c.sellGate?.stage === 'STRONG_HOLD_RUN') {
+      // 严禁把强势持有映射成 kind='buy' 红色买点！使用独立紫色 HOLD 态并明确标示回撤保护线
+      kind = 'hold';
+      badge = '◆ 强势持有观察 · 守回撤防回吐';
+      headline = c.sellGate.desc;
+      triggerText = `峰值 ¥${f2(c.sellGate.peakPx || px)} · 回撤防线 ¥${f2(c.sellGate.protectPx || +stock.avg || c.outA)}（暂不新增买入）`;
     } else if (c.mode === 'REV') {
       const isNearSell = distSellPct != null && distSellPct <= 1.2;
       kind = 'sell';
       badge = c.sellGate?.confirmed
-        ? '🟢 右侧确认卖点 · 倒T高抛'
+        ? '▼ S 确认卖点 · 倒T高抛'
         : c.intradayDistLock
-        ? '🚨 均线反压 · 逢反抽减仓'
+        ? '▼ S 均线反压 · 逢反抽减仓'
         : isNearSell
-        ? '🟠 已入卖区 · 等滞涨高抛'
-        : '🟠 偏卖点 · 反弹先卖';
+        ? '▼ 已入卖区 · 等滞涨高抛'
+        : '▼ 偏卖点 · 反弹先卖';
       headline = c.intradayDistLock
         ? '分时均线破位反压（主力派发），严禁正T补仓，逢反抽均线/压力区果断倒T减仓'
         : c.bear
@@ -205,48 +201,48 @@ export function buildActionSignal(stock, { sentiment = null, noticeRisk = null, 
         : `高抛 ¥${f2(c.outA)} / ¥${f2(c.outB)} → 接回 ¥${f2(c.bkA)}`;
     } else if (activeAnomaly?.type === 'waterfall_down') {
       kind = 'warn';
-      badge = '🌊 分时跳水 · 暂禁接飞刀';
+      badge = '⚠️ 分时跳水 · 暂禁接飞刀';
       headline = activeAnomaly.summary;
       triggerText = `严禁急跌中补仓，等5分钟缩量止跌后再看 ¥${f2(c.inA)}`;
     } else if (channelDisc?.isFirstYinAfterStreak) {
       kind = 'sell';
-      badge = `⚡ 卖点 · 连红${channelDisc.prevRedStreak}天首阴清仓`;
+      badge = `▼ S 卖点 · 连红${channelDisc.prevRedStreak}天首阴清仓`;
       headline = `下跌通道前 ${channelDisc.prevRedStreak} 日连红后今日转阴（首阴），严防盈利大幅回撤，收盘果断清仓`;
       triggerText = `优先市价/反抽 ¥${f2(c.outA)} 锁润清仓 · 严禁补仓`;
     } else if (channelDisc?.warn3Red) {
       kind = 'sell';
-      badge = `🔥 卖点 · 连红${channelDisc.redStreak}天必减仓`;
+      badge = `▼ S 卖点 · 连红${channelDisc.redStreak}天必减仓`;
       headline = `弱势通道已连红 ${channelDisc.redStreak} 天进入高潮衰竭区，主动减仓 50%+ 防第4天闷杀跌停`;
       triggerText = `分批止盈 ¥${f2(c.outA)} / ¥${f2(c.outB)} · 禁追高加仓`;
     } else if (channelDisc?.isT1Day && channelDisc.liveChg <= -0.25 && channelDisc.isNearOrAfterClose) {
       kind = 'stop';
-      badge = '✂️ 卖点 · T+1收绿果断砍仓';
+      badge = '⛔ 卖点 · T+1收绿果断砍仓';
       headline = '下跌通道建仓次日收盘仍下跌，拒绝幻想第 3 天反包，果断止损换票（下跌无踏空）';
       triggerText = `尾盘/收盘纪律离场 · 严禁向下补仓摊平`;
-    } else if (c.mode === 'BUY' || c.ignitionActive) {
+    } else if (c.mode === 'BUY') {
       if (hasRedNotice) {
         kind = 'stop';
-        badge = `🚨 公告雷(${redNoticeTag}) · 禁正T补仓`;
+        badge = `🚫 公告雷(${redNoticeTag}) · 禁正T补仓`;
         headline = `近35天有【${redNoticeTag}】利空，锁定正T买入，逢反抽优先减仓`;
         triggerText = `反抽 ¥${f2(c.outA)} 减仓避险 · 勿向下补仓`;
       } else if (isTiltLocked) {
         kind = 'warn';
-        badge = '🛑 熔断期 · 禁正T仅可减仓';
+        badge = '🚫 熔断期 · 禁正T仅可减仓';
         headline = '已触发单日防上头熔断锁，锁定正T低吸加仓，仅允许减仓或倒T高抛';
         triggerText = `反抽压力 ¥${f2(c.outA)} · 止损防守 ¥${f2(c.slA)}`;
       } else if (channelDisc?.forbidAddPosition) {
         kind = 'warn';
-        badge = '🩸 浮亏禁补 · 严防深套';
+        badge = '🚫 浮亏禁补 · 严防深套';
         headline = `弱势通道当前浮亏 ${channelDisc.floatPct.toFixed(1)}%，严禁逆势向下补仓摊平（防一路跌一路补）`;
         triggerText = `反抽 ¥${f2(c.outA)} 先倒T降仓 · 跌破 ¥${f2(c.slA)} 止损`;
       } else if (isRedSentiment) {
         kind = 'warn';
-        badge = '🔴 情绪红灯 · 禁正T仅倒T';
+        badge = '🚫 情绪红灯 · 禁正T仅倒T';
         headline = `全市场红灯退潮（炸板率 ${sentiment.brokenRate ?? '—'}%），暂停正T低吸`;
         triggerText = `逢反抽 ¥${f2(c.outA)} 先倒T降仓`;
       } else if (c.buyGate?.stage === 'FALLING_HOLD') {
         kind = 'warn';
-        badge = '🟡 到买区未止跌 · 暂缓正T';
+        badge = '⚠️ 到买区未止跌 · 暂缓正T';
         headline = c.buyGate.desc;
         triggerText = `等分时缩量止跌拐头再挂 ¥${f2(c.inA)} · 止损 ¥${f2(c.slA)}`;
       } else {
@@ -254,35 +250,31 @@ export function buildActionSignal(stock, { sentiment = null, noticeRisk = null, 
         const isAtZone = c.buyGate?.stage === 'AT_ZONE_WATCH';
         kind = isAtZone ? 'wait' : 'buy';
         badge = isConfirmed
-          ? (channelDisc?.channelMode === 'UP' ? '🔴 上升通道 · 右侧确认加仓/正T' : '🔴 右侧确认买点 · 执行正T')
+          ? (channelDisc?.channelMode === 'UP' ? '▲ B 上升通道 · 确认加仓/正T' : '▲ B 右侧确认买点 · 执行正T')
           : isAtZone
-          ? '🟡 已入买区 · 待拐头确认'
-          : c.ignitionActive
-          ? '🚀 强攻买点 · 顺势正T'
+          ? '⏳ 已入买区 · 待拐头确认'
           : channelDisc?.channelMode === 'UP'
-          ? '📈 上升通道 · 挂单等回踩'
-          : '🟢 偏买点 · 挂单等回踩';
+          ? '▲ 上升通道 · 挂单等回踩'
+          : '▲ 偏买点 · 挂单等回踩';
         headline = isConfirmed
           ? `${c.buyGate.desc}${c.channelShiftTag ? `（${c.channelShiftTag}）` : ''}`
           : isAtZone
           ? c.buyGate.desc
-          : c.ignitionActive
-          ? '放量站稳 MA20 突破，底仓拿稳并顺势做正T'
           : channelDisc?.channelMode === 'UP'
           ? '大盘上升通道趋势完好，逢缩量回踩顺势加仓或正T，拉长格局扩大战果'
           : '缩量回踩支撑，可轻仓低吸做日内正T（14:50前必平，勿变隔夜加仓）';
         triggerText = `低吸 ¥${f2(c.inA)} → 净利止盈 ¥${f2(c.tp1)} · 止损 ¥${f2(c.slA)}`;
       }
     } else {
-      kind = hasRedNotice || isTiltLocked || channelDisc?.forbidAddPosition ? 'warn' : 'wait';
+      kind = hasRedNotice || isTiltLocked || channelDisc?.forbidAddPosition ? 'warn' : (channelDisc?.channelMode === 'UP' ? 'hold' : 'wait');
       badge = hasRedNotice
         ? `⚠️ 持仓预警 · 公告(${redNoticeTag})`
         : isTiltLocked
-        ? '🔒 熔断观察 · 禁买可卖'
+        ? '🚫 熔断观察 · 禁买可卖'
         : channelDisc?.forbidAddPosition
-        ? '🩸 弱势浮亏 · 禁补等反抽'
+        ? '🚫 弱势浮亏 · 禁补等反抽'
         : channelDisc?.channelMode === 'UP'
-        ? '🦁 上升通道 · 锁仓格局'
+        ? '◆ 上升通道 · 持仓格局'
         : '⏳ 持股观望 · 区间震荡';
       headline = hasRedNotice
         ? `近35天检出【${redNoticeTag}】，切勿加仓，反抽择机减仓`
@@ -291,7 +283,7 @@ export function buildActionSignal(stock, { sentiment = null, noticeRisk = null, 
         : channelDisc?.forbidAddPosition
         ? `弱势通道浮亏 ${channelDisc.floatPct.toFixed(1)}%，严禁补仓摊平，反抽压力位优先减仓`
         : channelDisc?.channelMode === 'UP'
-        ? '大盘上升通道沿 MA5/MA10 拿稳底仓让利润奔跑，勿轻易下车卖飞'
+        ? '大盘上升通道沿 MA5/MA10 拿稳底仓，冲高入卖区按回撤防线锁盈'
         : (c.grid < 3
           ? `振幅仅 ${c.amp.toFixed(1)}%，差价难覆盖税费，底仓不动`
           : '未触发买卖阈值，持仓等待触及上下格位');
@@ -824,11 +816,11 @@ function BattleCardItem({
             </div>
             <div className="bc-mk-item">
               <span className="k">{isVirtualTail ? '目标一' : '低吸买点'}</span>
-              <b className="v">¥{f2(isVirtualTail ? s.tp1 || c.outA : c.inA)}</b>
+              <b className="v" style={{ color: isVirtualTail ? 'var(--sig-sell-d)' : 'var(--sig-buy-d)' }}>¥{f2(isVirtualTail ? s.tp1 || c.outA : c.inA)}</b>
             </div>
             <div className="bc-mk-item">
               <span className="k">{isVirtualTail ? '目标二' : '高抛卖点'}</span>
-              <b className="v up">¥{f2(isVirtualTail ? s.tp2 || c.outB : c.outA)}</b>
+              <b className="v" style={{ color: 'var(--sig-sell-d)' }}>¥{f2(isVirtualTail ? s.tp2 || c.outB : c.outA)}</b>
             </div>
             <div className="bc-mk-item">
               <span className="k">{c.customStopPx > 0 ? '硬止损' : '止损位'}</span>
@@ -839,11 +831,11 @@ function BattleCardItem({
           <>
             <div className="bc-mk-item">
               <span className="k">低吸买点</span>
-              <b className="v">¥{f2(c.inA)}</b>
+              <b className="v" style={{ color: 'var(--sig-buy-d)' }}>¥{f2(c.inA)}</b>
             </div>
             <div className="bc-mk-item">
               <span className="k">压力止盈</span>
-              <b className="v up">¥{f2(c.tp1)}</b>
+              <b className="v" style={{ color: 'var(--sig-sell-d)' }}>¥{f2(c.tp1)}</b>
             </div>
             <div className="bc-mk-item">
               <span className="k">{c.customStopPx > 0 ? '已划止损' : '止损位'}</span>
@@ -883,7 +875,7 @@ function BattleCardItem({
                 </div>
                 <div className="bc-m">
                   <span className="k">次日止盈目标</span>
-                  <span className="v up">¥{f2(s.tp1 || c.tp1)}</span>
+                  <span className="v" style={{ color: 'var(--sig-sell-d)' }}>¥{f2(s.tp1 || c.tp1)}</span>
                   <span className="d">二标 ¥{f2(s.tp2 || c.outB)}</span>
                 </div>
                 <div className="bc-m">
@@ -1056,7 +1048,7 @@ function BattleCardItem({
                   </div>
                   <div className="bc-m">
                     <span className="k">高抛 / 二卖</span>
-                    <span className="v up">¥{f2(c.outA)}</span>
+                    <span className="v" style={{ color: 'var(--sig-sell-d)' }}>¥{f2(c.outA)}</span>
                     <span className="d">二卖 ¥{f2(c.outB)}</span>
                   </div>
                   <div className="bc-m">
@@ -1089,7 +1081,7 @@ function BattleCardItem({
                         title="点击设定或修改硬止损线（填 0 恢复系统自动止损）"
                       >
                         <span className="k">{c.customStopPx > 0 ? '🛡️ 硬止损 ✎' : '低吸 / 划止损 ✎'}</span>
-                        <span className="v down">¥{f2(c.inA)}</span>
+                        <span className="v" style={{ color: 'var(--sig-buy-d)' }}>¥{f2(c.inA)}</span>
                       </button>
                     )}
                     <span className="d" style={c.customStopPx > 0 ? { color: 'var(--up)', fontWeight: 700 } : undefined}>
@@ -1101,12 +1093,12 @@ function BattleCardItem({
                 <div className="bc-metrics">
                   <div className="bc-m">
                     <span className="k">低吸 / 二买</span>
-                    <span className="v down">¥{f2(c.inA)}</span>
+                    <span className="v" style={{ color: 'var(--sig-buy-d)' }}>¥{f2(c.inA)}</span>
                     <span className="d">二买 ¥{f2(c.inB)}</span>
                   </div>
                   <div className="bc-m">
                     <span className="k">压力 / 止盈</span>
-                    <span className="v up">¥{f2(c.tp1)}</span>
+                    <span className="v" style={{ color: 'var(--sig-sell-d)' }}>¥{f2(c.tp1)}</span>
                     <span className="d">{c.bollInfo?.up ? `BOLL压 ¥${f2(c.bollInfo.up)}` : `上沿 ¥${f2(c.outA)}`}</span>
                   </div>
                   <div className="bc-m">

@@ -88,6 +88,7 @@ spacing:
 ## Colors
 
 - Reserve `up` and `down` strictly for A-share directional values (rising prices, gains, and bull bars in red; falling prices, losses, and bear bars in green). Never use directional colors for generic brand decoration.
+- Use dedicated trade-action signal tokens (`--sig-buy` / `--sig-buy-fill` red `▲ B` for confirmed buy/正T, `--sig-sell` / `--sig-sell-fill` deep blue `▼ S` for confirmed sell/倒T, `--sig-hold` solid purple `◆` for strong-hold observation without gradients, and `--sig-probe` neutral gray dashed `△/▽ 待` for unconfirmed non-clickable live probes) to keep buy/sell actions unambiguous from market price direction.
 - Use `warn` amber exclusively for system risk gates, stop-loss alerts, pre-holiday position yellow cards, and stale-data warnings.
 - Limit interactive view accents to `info` and `accent` cool cyan-blue; keep headings and structural borders neutral (`text`, `sub`, `line`).
 - Consume semantic CSS custom properties (`var(--bg)`, `var(--card)`, `var(--surface)`, `var(--line)`) across all components rather than hard-coded hex literals.

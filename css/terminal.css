@@ -69,10 +69,40 @@ body:has(.terminal-layer[open]) { overflow: hidden; }
   background: var(--primary-fill);
   border-color: var(--primary-fill);
 }
+.qt-dir-tabs .m-dir-btn.active[data-dir="正T"],
+.qt-dir-tabs .m-dir-btn.active[data-dir="直接买入"],
+.terminal-actions button.primary[data-dir="正T"],
+.terminal-actions button.primary[data-dir="直接买入"] {
+  color: var(--on-primary);
+  background: var(--sig-buy-fill);
+  border-color: var(--sig-buy-fill);
+}
+.qt-dir-tabs .m-dir-btn.active[data-dir="倒T"],
+.qt-dir-tabs .m-dir-btn.active[data-dir="直接卖出"],
+.terminal-actions button.primary[data-dir="倒T"],
+.terminal-actions button.primary[data-dir="直接卖出"] {
+  color: var(--on-primary);
+  background: var(--sig-sell-fill);
+  border-color: var(--sig-sell-fill);
+}
 .terminal-actions button.primary:hover:not(:disabled), .qt-dir-tabs .m-dir-btn.active:hover:not(:disabled) {
   color: var(--on-primary);
   background: var(--primary-fill-hover);
   border-color: var(--primary-fill-hover);
+}
+.qt-dir-tabs .m-dir-btn.active[data-dir="正T"]:hover:not(:disabled),
+.qt-dir-tabs .m-dir-btn.active[data-dir="直接买入"]:hover:not(:disabled),
+.terminal-actions button.primary[data-dir="正T"]:hover:not(:disabled),
+.terminal-actions button.primary[data-dir="直接买入"]:hover:not(:disabled) {
+  background: var(--sig-buy-fill-hover);
+  border-color: var(--sig-buy-fill-hover);
+}
+.qt-dir-tabs .m-dir-btn.active[data-dir="倒T"]:hover:not(:disabled),
+.qt-dir-tabs .m-dir-btn.active[data-dir="直接卖出"]:hover:not(:disabled),
+.terminal-actions button.primary[data-dir="倒T"]:hover:not(:disabled),
+.terminal-actions button.primary[data-dir="直接卖出"]:hover:not(:disabled) {
+  background: var(--sig-sell-fill-hover);
+  border-color: var(--sig-sell-fill-hover);
 }
 .terminal-actions button:disabled { cursor: not-allowed; }
 .terminal-layer :is(.modal-hd,.modal-ft) { background: var(--card); gap: 10px; }

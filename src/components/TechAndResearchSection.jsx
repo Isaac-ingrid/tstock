@@ -83,7 +83,7 @@ export default function TechAndResearchSection({ stock, poolIndex, pool = [] }) 
     }
   }, [stock, stock._ks]);
 
-  const ta = stock._ta || computeTA(stock);
+  const ta = computeTA(stock);
   const rs = rsCalc(stock);
   const v = stock._val;
   const bd = stock._bd;

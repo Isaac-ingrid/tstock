@@ -20,6 +20,13 @@
     --safe: #10b981;   --safe-d: #6ee7b7; --safe-b: rgba(16, 185, 129, 0.32); --safe-bg: rgba(16, 185, 129, 0.12);
     --ok: #34d399;
     --warn: #f59e0b;   --warn-d: #fbbf24; --warn-b: rgba(245, 158, 11, 0.35); --warn-bg: rgba(245, 158, 11, 0.12);
+    /* ②b 全站统一交易动作语义色（红买蓝卖 · 紫持 · 灰待确认，严禁混用 --up/--down） */
+    --sig-buy: #ef4444;    --sig-buy-d: #fca5a5;   --sig-buy-b: rgba(239, 68, 68, 0.38);    --sig-buy-bg: rgba(239, 68, 68, 0.14);
+    --sig-buy-fill: #dc2626; --sig-buy-fill-hover: #b91c1c;
+    --sig-sell: #2563eb;   --sig-sell-d: #93c5fd;  --sig-sell-b: rgba(59, 130, 246, 0.44);  --sig-sell-bg: rgba(37, 99, 235, 0.16);
+    --sig-sell-fill: #1d4ed8; --sig-sell-fill-hover: #1e40af;
+    --sig-hold: #8b5cf6;   --sig-hold-d: #c4b5fd;  --sig-hold-b: rgba(139, 92, 246, 0.40);  --sig-hold-bg: rgba(139, 92, 246, 0.15);
+    --sig-probe: #94a3b8;  --sig-probe-d: #cbd5e1; --sig-probe-b: rgba(148, 163, 184, 0.35); --sig-probe-bg: rgba(148, 163, 184, 0.12);
     /* ③ 唯一视图交互主色（冷青蓝：焦点 / 选中态 / 进度 / 链接） */
     --info: #3b82f6;   --info-d: #60a5fa; --info-b: rgba(59, 130, 246, 0.35); --info-bg: rgba(59, 130, 246, 0.13);
     --primary-fill: #2563eb; --primary-fill-hover: #1d4ed8;
@@ -63,6 +70,12 @@
     --safe: #15803d;   --safe-d: #166534; --safe-b: #bbf7d0; --safe-bg: #f0fdf4;
     --ok: #15803d;
     --warn: #9a6700;   --warn-d: #7a5100; --warn-b: #f5d99a; --warn-bg: #fffaf0;
+    --sig-buy: #dc2626;    --sig-buy-d: #991b1b;   --sig-buy-b: #fca5a5;   --sig-buy-bg: #fef2f2;
+    --sig-buy-fill: #dc2626; --sig-buy-fill-hover: #b91c1c;
+    --sig-sell: #1d4ed8;   --sig-sell-d: #1e3a8a;  --sig-sell-b: #93c5fd;  --sig-sell-bg: #eff6ff;
+    --sig-sell-fill: #1d4ed8; --sig-sell-fill-hover: #1e40af;
+    --sig-hold: #7c3aed;   --sig-hold-d: #5b21b6;  --sig-hold-b: #c4b5fd;  --sig-hold-bg: #f5f3ff;
+    --sig-probe: #64748b;  --sig-probe-d: #475569; --sig-probe-b: #cbd5e1; --sig-probe-bg: #f1f5f9;
     --info: #2563eb;   --info-d: #1d4ed8; --info-b: #bfdbfe; --info-bg: #eff6ff;
     --primary-fill: #2563eb; --primary-fill-hover: #1d4ed8;
     --accent: #0284c7; --accent-d: #0369a1; --accent-b: #bae6fd; --accent-bg: #f0f9ff;
@@ -199,13 +212,11 @@
   .pool-tab .pz,.pool-tab .pc{font-family:ui-monospace,Consolas,monospace;font-weight:700}
   .pool-tab .pz.up,.pool-tab .pc.up{color:var(--up)}
   .pool-tab .pz.down,.pool-tab .pc.down{color:var(--down)}
-  /* 模式徽章：切换条与卡片头共用一套（原来只挂在切换条上，卡片里反而看不到结论）。
-     规矩是「徽章管判定、数字管方向」：绿底徽章只表示"今天可以买"，
-     不会和"跌"混 —— 徽章有色块+边框，数字只有字色。 */
+  /* 全站统一交易动作语义：红买(--sig-buy) / 深蓝卖(--sig-sell) / 紫持(--sig-hold) / 灰观望 */
   .mg{font-size:11.5px;font-weight:700;padding:1px 8px;border-radius:999px;border:1px solid;white-space:nowrap}
-  .mg.buy {color:var(--down-d);border-color:var(--down-b);background:var(--down-bg)}
-  .mg.rev {color:var(--up-d);border-color:var(--up-b);background:var(--up-bg)}
-  .mg.cut {color:var(--warn-d);border-color:var(--warn-b);background:var(--warn-bg)}
+  .mg.buy {color:var(--sig-buy-d);border-color:var(--sig-buy-b);background:var(--sig-buy-bg)}
+  .mg.rev {color:var(--sig-sell-d);border-color:var(--sig-sell-b);background:var(--sig-sell-bg)}
+  .mg.cut {color:var(--sig-sell-d);border-color:var(--sig-sell-b);background:var(--sig-sell-bg)}
   .mg.wait{color:var(--mute);border-color:var(--line);background:var(--surface2)}
   .pool-tab.all{border-style:dashed;color:var(--sub)}
   .pool-tab.all.cur{border-style:solid;color:var(--text)}
@@ -215,13 +226,10 @@
   #pool[data-view="one"] > .card.is-cur{display:block}
 
   .card{border:1px solid var(--line);border-radius:12px;margin-bottom:16px;overflow:hidden}
-  /* ===== 卡片状态色条 =====
-     切到「全部」时横着扫一眼，靠左缘这条 4px 就知道哪几只今天能动：
-     正T 绿（买）/ 倒T 红（卖）/ 只减 金（风险）/ 观望 灰（不动）。
-     观察档刻意不给彩 —— 全页都喊就等于没喊。 */
-  .card.m-buy {border-left:4px solid var(--down)}
-  .card.m-rev {border-left:4px solid var(--up)}
-  .card.m-cut {border-left:4px solid var(--warn)}
+  /* ===== 卡片状态色条：红买 / 深蓝卖 / 灰观望 ===== */
+  .card.m-buy {border-left:4px solid var(--sig-buy)}
+  .card.m-rev {border-left:4px solid var(--sig-sell)}
+  .card.m-cut {border-left:4px solid var(--sig-sell)}
   .card.m-wait{border-left:4px solid var(--line2)}
   .card-hd .mg{margin-left:2px}
   .card-hd{display:flex;align-items:center;gap:8px;padding:8px 14px;background:var(--surface);border-bottom:1px solid var(--line);flex-wrap:wrap}
@@ -253,8 +261,8 @@
   .verdict .dot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;margin-top:5px}
   .verdict .txt{font-size:13px;line-height:1.5}
   .verdict .txt b{font-size:13.5px}
-  .v-go{background:var(--up-bg);border-color:var(--up-b)} .v-go .dot{background:var(--up)}
-  .v-buy{background:var(--down-bg);border-color:var(--down-b)} .v-buy .dot{background:var(--down)}
+  .v-go,.v-rev,.v-cut{background:var(--sig-sell-bg);border-color:var(--sig-sell-b)} .v-go .dot,.v-rev .dot,.v-cut .dot{background:var(--sig-sell)}
+  .v-buy{background:var(--sig-buy-bg);border-color:var(--sig-buy-b)} .v-buy .dot{background:var(--sig-buy)}
   .v-wait{background:var(--surface2);border-color:var(--line)} .v-wait .dot{background:var(--mute)}
   .v-warn{background:var(--warn-bg);border-color:var(--warn-b)} .v-warn .dot{background:var(--warn)}
 
@@ -263,10 +271,10 @@
   th{font-size:11.5px;color:var(--sub);font-weight:600;background:var(--surface)}
   td.num{font-family:ui-monospace,Consolas,monospace;text-align:right;white-space:nowrap}
   tbody tr:hover{background:var(--surface2)}
-  tr.act-buy{background:var(--down-bg)} tr.act-sell{background:var(--up-bg)}
+  tr.act-buy{background:var(--sig-buy-bg)} tr.act-sell{background:var(--sig-sell-bg)}
   .pill{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid}
-  .p-buy{color:var(--down);border-color:var(--down-b);background:var(--down-bg)}
-  .p-sell{color:var(--up);border-color:var(--up-b);background:var(--up-bg)}
+  .p-buy{color:var(--sig-buy-d);border-color:var(--sig-buy-b);background:var(--sig-buy-bg)}
+  .p-sell{color:var(--sig-sell-d);border-color:var(--sig-sell-b);background:var(--sig-sell-bg)}
   .p-stop{color:var(--warn);border-color:var(--warn-b);background:var(--warn-bg)}
   .p-none{color:var(--mute);border-color:var(--line);background:var(--surface2)}
 
@@ -275,8 +283,8 @@
   .lv .k{font-size:11px;color:var(--sub);display:flex;justify-content:space-between;gap:6px}
   .lv .v{font-size:16px;font-weight:700;font-family:ui-monospace,Consolas,monospace;margin-top:1px}
   .lv .d{font-size:11px;color:var(--mute);margin-top:1px}
-  .lv.buy{border-color:var(--down-b);background:var(--down-bg)} .lv.buy .v{color:var(--down)}
-  .lv.sell{border-color:var(--up-b);background:var(--up-bg)} .lv.sell .v{color:var(--up)}
+  .lv.buy{border-color:var(--sig-buy-b);background:var(--sig-buy-bg)} .lv.buy .v{color:var(--sig-buy-d)}
+  .lv.sell{border-color:var(--sig-sell-b);background:var(--sig-sell-bg)} .lv.sell .v{color:var(--sig-sell-d)}
   .lv.stop{border-color:var(--warn-b);background:var(--warn-bg)} .lv.stop .v{color:var(--warn)}
   .lv.off{opacity:.38;filter:grayscale(.75)}
   .lv.off .k span::after{content:"（今日不适用）";font-size:11px;color:var(--mute)}
@@ -430,7 +438,7 @@
   .pb .d{font-size:11.5px;color:var(--mute);display:block}
   .pb.up .v{color:var(--up)} .pb.dn .v{color:var(--down)}
   .pb.hl{border-color:var(--accent-b);background:var(--accent-bg)} .pb.hl .v{color:var(--accent)}
-  .pb.buy{border-color:var(--down-b);background:var(--down-bg)} .pb.buy .v{color:var(--down)}
+  .pb.buy{border-color:var(--sig-buy-b);background:var(--sig-buy-bg)} .pb.buy .v{color:var(--sig-buy-d)}
   /* 列宽从 166px 提到 210px：BOLL 三轨 / MA 三值这类长串数字在 201px 卡里会挤到折行 */
   .ta-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:9px;margin:13px 0}
   .ta{border:1px solid var(--line);border-radius:9px;padding:9px 11px;background:var(--card);font-size:12px}
@@ -781,8 +789,8 @@
   .m-dir-btns{display:flex;gap:8px}
   .m-dir-btn{flex:1;min-height:36px;border:1px solid var(--line);background:var(--surface);border-radius:var(--radius-inner);font-size:13px;font-weight:700;cursor:pointer;color:var(--sub)}
   .m-dir-btn:hover{background:var(--surface2)}
-  .m-dir-btn.cur[data-dir="正T"]{background:var(--down-bg);border-color:var(--down-b);color:var(--down)}
-  .m-dir-btn.cur[data-dir="倒T"]{background:var(--up-bg);border-color:var(--up-b);color:var(--up)}
+  .m-dir-btn.cur[data-dir="正T"]{background:var(--sig-buy-bg);border-color:var(--sig-buy-b);color:var(--sig-buy-d)}
+  .m-dir-btn.cur[data-dir="倒T"]{background:var(--sig-sell-bg);border-color:var(--sig-sell-b);color:var(--sig-sell-d)}
   .m-grid-2{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px}
   .m-fld{margin-bottom:12px}
   .m-fld input,.m-fld select{width:100%;min-height:35px;padding:6px 10px;border:1px solid var(--line);border-radius:var(--radius-inner);font-size:14px;font-family:var(--font-mono);background:var(--surface);color:var(--text)}
@@ -988,8 +996,8 @@
   transition: background-color 0.15s ease-out, border-color 0.15s ease-out, color 0.15s ease-out, box-shadow 0.15s ease-out, transform 0.15s ease-out;
 }
 .live-trade-strip.buy-strip.empty-pos {
-  background: var(--down-bg);
-  border-color: var(--down-b);
+  background: var(--sig-buy-bg);
+  border-color: var(--sig-buy-b);
 }
 .lts-header {
   display: flex;
@@ -1037,14 +1045,14 @@
   border-radius: 4px;
 }
 .lts-badge.sell {
-  background: var(--up-bg);
-  color: var(--up-d);
-  border: 1px solid var(--up-b);
+  background: var(--sig-sell-bg);
+  color: var(--sig-sell-d);
+  border: 1px solid var(--sig-sell-b);
 }
 .lts-badge.buy {
-  background: var(--down-bg);
-  color: var(--down-d);
-  border: 1px solid var(--down-b);
+  background: var(--sig-buy-bg);
+  color: var(--sig-buy-d);
+  border: 1px solid var(--sig-buy-b);
 }
 .lts-sub {
   font-size: 11.5px;
@@ -1163,20 +1171,20 @@
   box-shadow: 0 1px 3px rgba(0,0,0,.1);
 }
 .btn-lts-exec.sell {
-  background: var(--up);
-  color: #fff;
+  background: var(--sig-sell-fill);
+  color: var(--on-primary);
 }
 .btn-lts-exec.sell:hover {
-  background: var(--up-d);
-  box-shadow: 0 2px 6px rgba(211, 47, 47, .3);
+  background: var(--sig-sell-fill-hover);
+  box-shadow: 0 2px 6px rgba(37, 99, 235, .3);
 }
 .btn-lts-exec.buy {
-  background: var(--down);
-  color: #fff;
+  background: var(--sig-buy-fill);
+  color: var(--on-primary);
 }
 .btn-lts-exec.buy:hover {
-  background: var(--down-d);
-  box-shadow: 0 2px 6px rgba(10, 127, 66, .3);
+  background: var(--sig-buy-fill-hover);
+  box-shadow: 0 2px 6px rgba(220, 38, 38, .3);
 }
 .lts-preview {
   margin-top: 8px;
@@ -1822,15 +1830,15 @@
   background: var(--info-bg);
 }
 .qt-chip.buy {
-  background: var(--down-bg);
-  border-color: var(--down-b);
-  color: var(--down-d);
+  background: var(--sig-buy-bg);
+  border-color: var(--sig-buy-b);
+  color: var(--sig-buy-d);
   font-weight: 600;
 }
 .qt-chip.sell {
-  background: var(--up-bg);
-  border-color: var(--up-b);
-  color: var(--up-d);
+  background: var(--sig-sell-bg);
+  border-color: var(--sig-sell-b);
+  color: var(--sig-sell-d);
   font-weight: 600;
 }
 .qt-chip.accent {

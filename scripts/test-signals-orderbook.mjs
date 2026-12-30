@@ -1,7 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { computeRtTradeOverlays, clearRtSignalLedger, analyzeIntradayDistribution } from '../src/services/chart.js';
+import {
+  normalizeMinutePts,
+  mergeMinuteSnapshot,
+  evaluateDailyAnchorReadiness,
+  isRtSessionLive,
+  loadRtSignalLedger,
+  resolveCausalHysteresisChannel,
+} from '../src/services/rtSignalEngine.js';
 import {
   calc,
   resetCalcGridHysteresis,
@@ -13,6 +24,9 @@ import {
   computeTA,
 } from '../src/services/api.js';
 import { isAShareTradingNow, isAShareAuctionNow, isAShareLiveWatchNow } from '../src/services/calendar.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.resolve(__dirname, '..');
 
 function makeDailyKs(days = 40, basePrice = 10) {
   const ks = [];
@@ -582,11 +596,11 @@ test('对抗边界2：高开+4.5%砸破均线(仍在红盘+2%)与早盘15分钟�
   assert.equal(ovSlow.points.filter((p) => p.type === 'BUY').length, 0, '早盘持续破均线缓跌且OBV为负时，无力微弹不应触发假买点');
 });
 
-test('对抗边界3：日K异步加载竞态不污染账本，日K到达后立即切回真实ATR锚点', () => {
+test('对抗边界3：日K历史不足21根时严格Fail-Closed不发假信号，日K到达后切回真实ATR锚点', () => {
   clearRtSignalLedger();
   resetCalcGridHysteresis();
 
-  // 先在 _ks 未到达时调用（默认步长 1.33%，staticBuyHi = 9.87），9.86 处若按默认步长会触发买点
+  // 先在 _ks 未到达时调用：按 Fail-Closed 纪律，历史日K不足 21 根时绝不发默认步长假买卖点
   const prices = [10.00, 9.98, 9.96, 9.94, 9.92, 9.90, 9.89, 9.88, 9.87, 9.86, 9.89, 9.90];
   const vols   = [ 1200, 1100, 1000, 1000,  950,  900,  850,  800,  700,  450,  600,  750];
   const pts = makeMinutePts(prices, vols);
@@ -602,7 +616,17 @@ test('对抗边界3：日K异步加载竞态不污染账本，日K到达后立�
     _ks: [],
   };
   const resBefore = computeRtTradeOverlays(stockNoKs, pts, 10.0, [], { sessionDate: '2026-12-03', isLive: false });
-  assert.equal(resBefore.staticAnchors.buyHi, 9.87);
+  assert.equal(resBefore.anchorReady, false, '历史日K不足21根时 anchorReady 必须为 false');
+  assert.equal(resBefore.staticAnchors.buyHi, 0, '未就绪时不得伪造默认 1.33% 静态买区');
+  assert.equal(resBefore.points.length, 0, '未就绪时必须 Fail-Closed 输出 0 个买卖信号');
+  assert.equal(resBefore.zones?.anchorReady, false);
+
+  // 即使只有 20 根已完成历史日K + 1 根今日 _live K线，仍不足 21 根历史样本，必须继续 Fail-Closed
+  const ks20PlusLive = makeDailyKs(20, 10);
+  ks20PlusLive.push({ date: '2026-12-03', open: 10.0, close: 9.90, high: 10.0, low: 9.86, vol: 50000, _live: true });
+  const readiness20 = evaluateDailyAnchorReadiness({ ...stockNoKs, _ks: ks20PlusLive }, '2026-12-03');
+  assert.equal(readiness20.ready, false, '20根历史+1根今日实时K线必须排除今日后判定未就绪');
+  assert.equal(readiness20.histCount, 20);
 
   // 随后高波动日K（日均振幅 ~8%，真实 ATR 步长 2.60%，staticBuyHi = 9.74）加载完成
   const highVolKs = [];
@@ -620,6 +644,390 @@ test('对抗边界3：日K异步加载竞态不污染账本，日K到达后立�
   }
   const stockWithKs = { ...stockNoKs, _ks: highVolKs };
   const resAfter = computeRtTradeOverlays(stockWithKs, pts, 10.0, [], { sessionDate: '2026-12-03', isLive: false });
+  assert.equal(resAfter.anchorReady, true, '日K达到40根后 anchorReady 应为 true');
   assert.equal(resAfter.staticAnchors.buyHi, 9.74, '日K加载完成后应切换至真实 ATR 静态买区 9.74');
-  assert.equal(resAfter.points.filter((p) => p.type === 'BUY').length, 0, '不应沿用日K到达前由 1.33% 脏账本锁定的 9.89 假买点');
+  assert.equal(resAfter.points.filter((p) => p.type === 'BUY').length, 0, '日K到达后不应存在未就绪阶段的脏买点');
+});
+
+test('P0-1 同账本缺行防翻面：已确认 BUY 在数据源临时缺失/恢复分钟时永不消失、永不反转为 SELL', () => {
+  clearRtSignalLedger();
+  resetCalcGridHysteresis();
+
+  const ks = makeDailyKs(40, 10);
+  // 构造 09:30..09:41（12 根）序列：温和回踩买区 9.83 后缩量企稳反弹并在 09:40 确认买点 @ 9.87
+  const prices = [10.00, 9.98, 9.96, 9.94, 9.92, 9.90, 9.88, 9.86, 9.84, 9.83, 9.87, 9.89];
+  const vols   = [ 1200, 1100, 1000, 1000,  950,  900,  850,  800,  700,  450,  600,  750];
+  const fullPts = makeMinutePts(prices, vols);
+  const stock = {
+    code: '600895',
+    prevClose: 10.0,
+    open: 10.0,
+    high: 10.0,
+    low: 9.83,
+    price: 9.89,
+    avg: fullPts[fullPts.length - 1].avg,
+    vr: 1.0,
+    _ks: ks,
+  };
+
+  // 第 1 次：完整数据确认出买点
+  const ov1 = computeRtTradeOverlays(stock, fullPts, 10.0, [], { sessionDate: '2026-12-05', isLive: true });
+  const buys1 = ov1.points.filter((p) => p.type === 'BUY' && p.confirmed);
+  assert.ok(buys1.length >= 1, '完整序列应至少确认 1 个 BUY 买点');
+  const lockedBuy = buys1[0];
+
+  // 第 2 次：模拟行情源突发缺行（删除 09:32, 09:33 及锁定时点前一根与锁定时点本身）
+  const dropSet = new Set(['0932', '0933', lockedBuy.t]);
+  const prevIdx = fullPts.findIndex((p) => p.t === lockedBuy.t) - 1;
+  if (prevIdx > 0) dropSet.add(fullPts[prevIdx].t);
+  const gappedPts = fullPts.filter((p) => !dropSet.has(p.t));
+  const ov2 = computeRtTradeOverlays(stock, gappedPts, 10.0, [], { sessionDate: '2026-12-05', isLive: true });
+  const sameAt2 = ov2.points.find((p) => p.t === lockedBuy.t);
+  assert.ok(sameAt2, `即使数据源临时丢失 ${lockedBuy.t}，不可变账本也必须保留已确认事件`);
+  assert.equal(sameAt2.type, 'BUY', '缺行期间已确认 BUY 绝不允许反转为 SELL');
+
+  // 第 3 次：数据源只恢复了 lockedBuy.t 但前一根仍缺失，且当前价剧烈跳高（过去会触发同分钟 SELL 覆写）
+  const partialPts = fullPts
+    .filter((p) => !dropSet.has(p.t) || p.t === lockedBuy.t)
+    .map((p) => (p.t === lockedBuy.t ? { ...p, price: 10.35, avg: 9.95 } : p));
+  const ov3 = computeRtTradeOverlays(stock, partialPts, 10.0, [], { sessionDate: '2026-12-05', isLive: true });
+  const sameAt3 = ov3.points.find((p) => p.t === lockedBuy.t);
+  assert.ok(sameAt3, '部分恢复时已确认事件必须继续存在');
+  assert.equal(sameAt3.type, 'BUY', '同分钟即使局部重算算出反向信号，永久只追加账本也必须锁死为 BUY');
+  assert.equal(sameAt3.px, lockedBuy.px, '已确认事件的成交锚价不得被后续包改写');
+
+  // 第 4 次：完整数据恢复后，账本中该分钟仍唯一且保持 BUY
+  const ov4 = computeRtTradeOverlays(stock, fullPts, 10.0, [], { sessionDate: '2026-12-05', isLive: true });
+  const matches4 = ov4.points.filter((p) => p.t === lockedBuy.t);
+  assert.equal(matches4.length, 1);
+  assert.equal(matches4[0].type, 'BUY');
+  const ledger = loadRtSignalLedger('2026-12-05', '600895');
+  assert.ok(ledger.events.some((e) => e.t === lockedBuy.t && e.type === 'BUY'));
+});
+
+test('P0-2 分时快照单调合并：拒绝旧交易日/回退短包，并从缓存自动修补丢失分钟', () => {
+  const fullPts = makeMinutePts([10.00, 10.02, 10.05, 10.08, 10.10, 10.12]);
+  const snap1 = mergeMinuteSnapshot(null, { date: '20261206', pts: fullPts, prev: 10.0 });
+  assert.equal(snap1.pts.length, 6);
+  assert.equal(snap1._snapVersion, 1);
+
+  // 1) 更旧交易日包必须被拒绝
+  const snapOldDate = mergeMinuteSnapshot(snap1, { date: '20261205', pts: fullPts.slice(0, 2), prev: 10.0 });
+  assert.equal(snapOldDate.date, '20261206');
+  assert.equal(snapOldDate.pts.length, 6);
+
+  // 2) 同日但末尾时间回退的短包必须被忽略，不丢已收分钟
+  const snapStale = mergeMinuteSnapshot(snap1, { date: '20261206', pts: fullPts.slice(0, 3), prev: 10.0 });
+  assert.equal(snapStale.pts.length, 6);
+  assert.equal(snapStale.pts[snapStale.pts.length - 1].t, '0935');
+
+  // 3) 新推进到 09:36 但中间丢了 09:32/09:33 且带重复 09:36：应自动补齐 09:32/09:33 并去重
+  const nextPts = [
+    fullPts[0],
+    fullPts[1],
+    fullPts[4],
+    fullPts[5],
+    { t: '0936', price: 10.14, vol: 900, amt: 912600, avg: 10.07 },
+    { t: '0936', price: 10.15, vol: 1100, amt: 1116500, avg: 10.08 },
+  ];
+  const snapRepaired = mergeMinuteSnapshot(snap1, { date: '20261206', pts: nextPts, prev: 10.0 });
+  assert.equal(snapRepaired.pts.length, 7, '丢失的 09:32/09:33 应从前序缓存修补保留');
+  assert.deepEqual(
+    snapRepaired.pts.map((p) => p.t),
+    ['0930', '0931', '0932', '0933', '0934', '0935', '0936']
+  );
+  assert.equal(snapRepaired.pts[6].price, 10.15, '同分钟重复应保留最新更完整样本');
+  assert.equal(snapRepaired.repairedFromCache, true);
+  assert.equal(snapRepaired._snapVersion, 2);
+});
+
+test('P0-3 s._ta 缓存失效与 ignition 降级：冲高后回落时绝不残留过时 ignition 或强制 BUY', () => {
+  clearRtSignalLedger();
+  resetCalcGridHysteresis();
+
+  // 构造满足 ta.ignition 条件的日K序列（前期缩量横盘，今日放量长阳站上 MA5/MA10/MA20）
+  const ks = [];
+  for (let i = 0; i < 30; i++) {
+    const d = new Date(Date.UTC(2026, 9, 1 + i));
+    const c = +(10.0 - (i % 3) * 0.04).toFixed(2);
+    ks.push({
+      date: d.toISOString().slice(0, 10),
+      open: +(c + 0.05).toFixed(2),
+      close: c,
+      high: +(c + 0.12).toFixed(2),
+      low: +(c - 0.10).toFixed(2),
+      vol: 80000,
+    });
+  }
+  // 压低前一日收盘与量能，再追加当日放量冲高 _live 日K
+  ks[ks.length - 1] = { ...ks[ks.length - 1], open: 10.02, close: 9.96, high: 10.05, low: 9.92, vol: 60000 };
+  const liveBarUp = { date: '2026-12-10', open: 10.00, close: 10.62, high: 10.66, low: 9.98, vol: 260000, _live: true };
+  ks.push(liveBarUp);
+
+  const surgePrices = [10.00, 10.18, 10.40, 10.62, 10.66, 10.52, 10.46];
+  const surgePts = makeMinutePts(surgePrices, [2200, 2600, 3000, 3500, 3200, 2800, 2600]);
+  const stock = {
+    code: '601361',
+    name: '爆发降级测试',
+    prevClose: 10.0,
+    open: 10.0,
+    high: 10.66,
+    low: 9.98,
+    price: 10.46,
+    avg: surgePts[surgePts.length - 1].avg,
+    vr: 2.2,
+    shares: 1000,
+    cost: 10.1,
+    _ks: ks,
+    _rtPts: surgePts,
+    _k: { rt: { type: 'line', min: { date: '20261210', pts: surgePts, prev: 10.0 } } },
+  };
+
+  // 先显式计算并写入 _ta，模拟页面首次处于冲高态
+  const taUp = computeTA(stock);
+  assert.equal(Boolean(taUp?.ignition), true, '前置条件：放量长阳应触发日线 ignition 背景');
+  const cUp = calc(stock);
+  assert.notEqual(cUp.mode, 'BUY', 'ignition 仅作为趋势背景，高位冲高回落时绝不得把 mode 强行改写为 BUY');
+
+  // 随后当日股价大幅回落到 10.05（跌破均线，live 日K 收盘同步变低），且故意不手动清空 stock._ta
+  ks[ks.length - 1] = { date: '2026-12-10', open: 10.00, close: 10.05, high: 10.66, low: 9.98, vol: 260000, _live: true };
+  const dropPrices = [...surgePrices, 10.30, 10.18, 10.10, 10.05];
+  const dropPts = makeMinutePts(dropPrices, [2200, 2600, 3000, 3500, 3200, 2800, 2600, 2400, 2200, 2000, 1900]);
+  stock.price = 10.05;
+  stock.avg = dropPts[dropPts.length - 1].avg;
+  stock._rtPts = dropPts;
+  stock._k = { rt: { type: 'line', min: { date: '20261210', pts: dropPts, prev: 10.0 } } };
+
+  const cDown = calc(stock);
+  assert.equal(cDown.ignitionActive, false, 'calc(s) 必须走 computeTA(s) 校验 taKey，禁止沿用过期 s._ta.ignition');
+  assert.notEqual(cDown.mode, 'BUY', '冲高回落跌破均线后 mode 绝不能停留在 BUY');
+});
+
+test('P0-4 午休 11:30-12:59 视为收口态且 1130/1300 不碰撞、不误标缺行', () => {
+  const ptsMorning = makeMinutePts([10.0, 10.02, 10.05]);
+  // 午休时段（11:30, 12:15, 12:59）即使当日是交易日，也必须返回 false（非盘中实时探测）
+  assert.equal(isRtSessionLive('2026-12-10', ptsMorning, { dateStr: '2026-12-10', mins: 690 }, true), false, '11:30 午盘收盘不应视为未收盘探测态');
+  assert.equal(isRtSessionLive('2026-12-10', ptsMorning, { dateStr: '2026-12-10', mins: 735 }, true), false, '12:15 午休时段不应视为未收盘探测态');
+  assert.equal(isRtSessionLive('2026-12-10', ptsMorning, { dateStr: '2026-12-10', mins: 779 }, true), false, '12:59 午休末分不应视为未收盘探测态');
+  // 正常连续竞价时段返回 true（午后时段须已有下午分钟到达）
+  const ptsAfternoon = [{ t: '1130', price: 10.05 }, { t: '1300', price: 10.06 }, { t: '1315', price: 10.08 }];
+  assert.equal(isRtSessionLive('2026-12-10', ptsMorning, { dateStr: '2026-12-10', mins: 615 }, true), true, '10:15 盘中应为实时态');
+  assert.equal(isRtSessionLive('2026-12-10', ptsAfternoon, { dateStr: '2026-12-10', mins: 795 }, true), true, '13:15 午后盘中应为实时态');
+
+  // 1130 与 1300 同在序列中：都应保留，且不产生缺口告警
+  const crossLunch = normalizeMinutePts([
+    { t: '1129', price: 10.10, vol: 500, amt: 505000, avg: 10.08 },
+    { t: '1130', price: 10.12, vol: 600, amt: 607200, avg: 10.09 },
+    { t: '1300', price: 10.15, vol: 700, amt: 710500, avg: 10.10 },
+    { t: '1301', price: 10.16, vol: 650, amt: 660400, avg: 10.11 },
+  ]);
+  assert.deepEqual(crossLunch.pts.map((p) => p.t), ['1129', '1130', '1300', '1301']);
+  assert.equal(crossLunch.missingCount, 0, '11:30 -> 13:00 属于正常午休衔接，不应标记为缺行');
+});
+
+test('P0-5 确定性通道与 SELL_ARMED 无路径依赖：全程盯盘 vs 中途首次打开结果完全一致', () => {
+  clearRtSignalLedger();
+  resetCalcGridHysteresis();
+
+  const ks = makeDailyKs(40, 10);
+  const prices = [
+    10.00, 10.08, 10.22, 10.42, 10.66, 10.46, 10.35, 10.24, 10.32, 10.45,
+    10.62, 10.51, 10.40, 10.27, 10.15, 10.05,
+  ];
+  const vols = [
+    2200, 2600, 3200, 3800, 4200, 3500, 2400, 2000, 1800, 2200,
+    2900, 2500, 2300, 2200, 2100, 2000,
+  ];
+  const fullPts = makeMinutePts(prices, vols);
+
+  // 路径 A：从第 1 分钟起逐分钟调用 calc(s)
+  let calcContinuous = null;
+  for (let i = 1; i <= fullPts.length; i++) {
+    const slice = fullPts.slice(0, i);
+    const last = slice[slice.length - 1];
+    calcContinuous = calc({
+      code: '601362',
+      prevClose: 10.0,
+      open: 10.0,
+      high: Math.max(...slice.map((p) => p.price)),
+      low: Math.min(...slice.map((p) => p.price)),
+      price: last.price,
+      avg: last.avg,
+      vr: 1.8,
+      shares: 1000,
+      cost: 10.0,
+      _ks: ks,
+      _rtPts: slice,
+      _k: { rt: { type: 'line', min: { date: '20261211', pts: slice, prev: 10.0 } } },
+    });
+  }
+
+  // 路径 B：清空内存迟滞状态后，中途首次在最后 1 分钟打开页面
+  resetCalcGridHysteresis();
+  const lastFull = fullPts[fullPts.length - 1];
+  const calcFreshOpen = calc({
+    code: '601362',
+    prevClose: 10.0,
+    open: 10.0,
+    high: Math.max(...fullPts.map((p) => p.price)),
+    low: Math.min(...fullPts.map((p) => p.price)),
+    price: lastFull.price,
+    avg: lastFull.avg,
+    vr: 1.8,
+    shares: 1000,
+    cost: 10.0,
+    _ks: ks,
+    _rtPts: fullPts,
+    _k: { rt: { type: 'line', min: { date: '20261211', pts: fullPts, prev: 10.0 } } },
+  });
+
+  assert.equal(calcFreshOpen.inA, calcContinuous.inA, 'inA 必须无路径依赖');
+  assert.equal(calcFreshOpen.outA, calcContinuous.outA, 'outA 必须无路径依赖');
+  assert.equal(calcFreshOpen.mode, calcContinuous.mode, 'mode 必须无路径依赖');
+  assert.equal(calcFreshOpen.sellGate.stage, calcContinuous.sellGate.stage, 'sellGate.stage 必须无路径依赖');
+  assert.equal(calcFreshOpen.causalState.sellArmed, calcContinuous.causalState.sellArmed, 'sellArmed 必须无路径依赖');
+
+  // 直接校验纯因果通道函数（百分数步长 1.5 表示 1.5%）：验证具体通道落位与确定性
+  const ch1 = resolveCausalHysteresisChannel(fullPts, 10.0, 1.5, 10.0);
+  const ch2 = resolveCausalHysteresisChannel(fullPts, 10.0, 1.5, 10.0);
+  assert.deepEqual(ch1, ch2);
+  assert.equal(ch1.kUp1 - ch1.kDn1, 1, '冲高至 +6.6% 再回落后通道应收敛为单格宽');
+  assert.ok(ch1.kDn1 >= 0 && ch1.kUp1 <= 2, `10.05 收尾对应 1.5% 网格应在 [0, 2] 附近，实际 ${JSON.stringify(ch1)}`);
+});
+
+test('P0-6 三六零形态回放：早盘脉冲回落 + 二浪次高回落均报卖、0假买点、跌出卖区仍保持保护锁且持仓无关', () => {
+  clearRtSignalLedger();
+  resetCalcGridHysteresis();
+
+  const ks = makeDailyKs(40, 10);
+  // 还原 601360 早盘冲高 -> 09:34 急回落 -> 缩量企稳 -> 09:58 次高冲顶 -> 09:59 回落 -> 跌回开盘附近
+  const prices = [
+    10.00, 10.18, 10.42, 10.66, 10.46, 10.35, 10.28, 10.24, 10.29, 10.36,
+    10.44, 10.52, 10.59, 10.62, 10.51, 10.40, 10.27, 10.16, 10.09, 10.05,
+  ];
+  const vols = [
+    3000, 3800, 4500, 5200, 4100, 2600, 2100, 1800, 1700, 1900,
+    2200, 2500, 2700, 2800, 2600, 2400, 2300, 2200, 2000, 1900,
+  ];
+  const pts = makeMinutePts(prices, vols);
+  const baseStock = {
+    code: '601360',
+    name: '三六零样本',
+    prevClose: 10.0,
+    open: 10.0,
+    high: 10.66,
+    low: 10.00,
+    price: 10.05,
+    avg: pts[pts.length - 1].avg,
+    vr: 1.9,
+    _ks: ks,
+    _rtPts: pts,
+    _k: { rt: { type: 'line', min: { date: '20261230', pts, prev: 10.0 } } },
+  };
+
+  // 持仓 vs 空仓（持仓无关一致信号）
+  const ovHeld = computeRtTradeOverlays({ ...baseStock, shares: 2000, cost: 10.0 }, pts, 10.0, [], { sessionDate: '2026-12-30', isLive: false });
+  clearRtSignalLedger();
+  const ovFlat = computeRtTradeOverlays({ ...baseStock, shares: 0, cost: 0 }, pts, 10.0, [], { sessionDate: '2026-12-30', isLive: false });
+
+  assert.deepEqual(
+    ovHeld.points.map((p) => ({ t: p.t, type: p.type, kind: p.kind })),
+    ovFlat.points.map((p) => ({ t: p.t, type: p.type, kind: p.kind })),
+    '图上客观分时买卖点必须与当前账户持仓状态无关'
+  );
+
+  const buys = ovHeld.points.filter((p) => p.type === 'BUY');
+  const sells = ovHeld.points.filter((p) => p.type === 'SELL');
+  assert.equal(buys.length, 0, '三六零早盘冲高回落日必须输出 0 个假买点');
+  assert.ok(sells.some((p) => p.kind === 'pulse_pullback_sell'), '早盘 09:34 急拉回落必须捕捉 pulse_pullback_sell');
+  assert.ok(sells.some((p) => p.kind === 'wave2_fail_sell'), '二浪次高不破前高回落必须捕捉 wave2_fail_sell');
+
+  // 跌回 10.05（已跌出高位卖区 outA 之下）时，SELL_ARMED 跨分钟保护不得失忆回退 IDLE
+  const cAfterDrop = calc({ ...baseStock, shares: 2000, cost: 10.0 });
+  assert.equal(cAfterDrop.causalState.sellArmed, true, '曾触发高点冲高后跌回，sellArmed 必须保持 true');
+  assert.equal(cAfterDrop.sellGate.confirmed, true, '跌出卖区后仍应维持 CONFIRMED_SELL 回落保护');
+  assert.equal(cAfterDrop.sellGate.stage, 'CONFIRMED_SELL');
+  assert.equal(cAfterDrop.buyGate.confirmed, false, '卖出保护激活期间绝不能同时出现已确认买点');
+  assert.equal(cAfterDrop.buyGate.stage, 'SELL_PROTECT_LOCK');
+});
+
+test('P0-7 负向对照：健康单边慢牛新高不误刷卖点，且不伪装成已确认买点', () => {
+  clearRtSignalLedger();
+  resetCalcGridHysteresis();
+
+  // 构造无日线顶背离的稳健横盘转多头日K基底（避免合成正弦波恰好在最后一天制造日线 MACD 顶背离）
+  const ks = [];
+  for (let i = 0; i < 40; i++) {
+    const d = new Date(Date.UTC(2026, 9, 1 + i));
+    const c = +(9.80 + i * 0.005).toFixed(2);
+    ks.push({
+      date: d.toISOString().slice(0, 10),
+      open: +(c - 0.02).toFixed(2),
+      close: c,
+      high: +(c * 1.018).toFixed(2),
+      low: +(c * 0.985).toFixed(2),
+      vol: 100000 + i * 1200,
+    });
+  }
+  // 稳健单边推升，微幅停顿均 < 0.25%，且持续位于均价线上方
+  const prices = [
+    10.00, 10.04, 10.08, 10.12, 10.15, 10.14, 10.19, 10.24, 10.28, 10.27,
+    10.32, 10.36, 10.40, 10.39, 10.45, 10.50, 10.54, 10.53, 10.58, 10.62,
+  ];
+  const vols = new Array(prices.length).fill(2200);
+  const pts = makeMinutePts(prices, vols);
+  const stock = {
+    code: '601363',
+    name: '慢牛负向对照',
+    prevClose: 10.0,
+    open: 10.0,
+    high: 10.62,
+    low: 10.00,
+    price: 10.62,
+    avg: pts[pts.length - 1].avg,
+    vr: 1.6,
+    shares: 1000,
+    cost: 10.0,
+    _ks: ks,
+    _rtPts: pts,
+    _k: { rt: { type: 'line', min: { date: '20261231', pts, prev: 10.0 } } },
+  };
+
+  const ov = computeRtTradeOverlays(stock, pts, 10.0, [], { sessionDate: '2026-12-31', isLive: false });
+  assert.equal(ov.points.filter((p) => p.type === 'SELL').length, 0, '单边稳步新高且回撤极小时不应误刷卖点');
+  const c = calc(stock);
+  assert.equal(c.sellGate.stage, 'STRONG_HOLD_RUN', '单边主升不破均线且未深度回撤应维持 STRONG_HOLD_RUN 持仓观察');
+  assert.equal(c.buyGate.confirmed, false, '高位主升持仓观察绝不能同时标为已确认买点');
+});
+
+test('P0-8 红买蓝卖语义、未收盘探测禁点与零 _ta 脏缓存静态契约', () => {
+  const styleCss = fs.readFileSync(path.join(ROOT_DIR, 'css', 'style.css'), 'utf8');
+  assert.match(styleCss, /--sig-buy:\s*#/, 'style.css 必须定义 --sig-buy 红色买点语义变量');
+  assert.match(styleCss, /--sig-sell:\s*#/, 'style.css 必须定义 --sig-sell 深蓝卖点语义变量');
+  assert.match(styleCss, /--sig-hold:\s*#/, 'style.css 必须定义 --sig-hold 紫色持有语义变量');
+  assert.match(styleCss, /--sig-probe:\s*#/, 'style.css 必须定义 --sig-probe 中性灰探测语义变量');
+
+  const chartCanvas = fs.readFileSync(path.join(ROOT_DIR, 'src', 'components', 'ChartCanvas.jsx'), 'utf8');
+  assert.match(chartCanvas, /sig\.confirmed\s*===\s*true/, 'ChartCanvas 点击快捷记T 必须拦截未确认 live 探测点');
+  assert.match(chartCanvas, /g\.showSignal\s*===\s*false/, 'ChartCanvas 点击命中必须服从 showSignal 开关');
+
+  const battleCard = fs.readFileSync(path.join(ROOT_DIR, 'src', 'components', 'BattleCardGrid.jsx'), 'utf8');
+  assert.match(battleCard, /STRONG_HOLD_RUN[\s\S]{0,120}kind\s*=\s*'hold'/, 'BattleCardGrid 必须将 STRONG_HOLD_RUN 映射为紫色 kind="hold" 而非红色 buy');
+  assert.equal(battleCard.includes('🟢 偏买点'), false, 'BattleCardGrid 不得残留绿灯偏买点矛盾文案');
+  assert.equal(battleCard.includes('🔴 非买点'), false, 'BattleCardGrid 不得残留红灯非买点矛盾文案');
+
+  const taCheckFiles = [
+    path.join('src', 'services', 'api.js'),
+    path.join('src', 'services', 'chart.js'),
+    path.join('src', 'components', 'StockCard.jsx'),
+    path.join('src', 'components', 'TechAndResearchSection.jsx'),
+    path.join('src', 'views', 'DiagnosisPage.jsx'),
+  ];
+  for (const rel of taCheckFiles) {
+    const content = fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8');
+    const codeOnly = content
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/.*$/gm, '');
+    assert.equal(/\b(?:s|stock)\._ta\s*\|\|\s*computeTA\(/.test(codeOnly), false, `${rel} 不得存在绕过 taKey 校验的 _ta || computeTA() 写法`);
+  }
 });

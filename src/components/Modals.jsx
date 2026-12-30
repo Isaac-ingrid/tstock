@@ -588,6 +588,7 @@ function QuickTModalInner({
             <button
               type="button"
               disabled={isVirtualTailOnly}
+              data-dir="正T"
               className={`m-dir-btn ${dir === '正T' ? 'active' : ''}`}
               aria-pressed={dir === '正T'}
               onClick={() => {
@@ -602,6 +603,7 @@ function QuickTModalInner({
             <button
               type="button"
               disabled={isVirtualTailOnly}
+              data-dir="倒T"
               className={`m-dir-btn ${dir === '倒T' ? 'active' : ''}`}
               aria-pressed={dir === '倒T'}
               onClick={() => {
@@ -616,6 +618,7 @@ function QuickTModalInner({
             <button
               type="button"
               disabled={isVirtualTailOnly}
+              data-dir="直接买入"
               className={`m-dir-btn ${isDirectBuy ? 'active' : ''}`}
               aria-pressed={isDirectBuy}
               onClick={() => {
@@ -641,6 +644,7 @@ function QuickTModalInner({
             </button>
             <button
               type="button"
+              data-dir="直接卖出"
               className={`m-dir-btn ${isDirectSell ? 'active' : ''}`}
               aria-pressed={isDirectSell}
               onClick={() => {
@@ -743,7 +747,7 @@ function QuickTModalInner({
                 <span>
                   <b style={{ color: 'var(--text)' }}>{tradePlan.sourceLabel}</b>
                   <span style={{ color: 'var(--sub)', marginLeft: '6px' }}>
-                    T1目标 <b className="num-mono" style={{ color: 'var(--safe-d)' }}>¥{f2(qtyRisk.tp1)}</b>
+                    T1目标 <b className="num-mono" style={{ color: 'var(--sig-sell-d)' }}>¥{f2(qtyRisk.tp1)}</b>
                     {tradePlan.maxHoldDays ? ` · 观察期 ≤${tradePlan.maxHoldDays}日` : ''}
                   </span>
                 </span>
@@ -1036,7 +1040,7 @@ function QuickTModalInner({
         </div>
         <div className="modal-ft terminal-actions">
           <button type="button" className="btn-cancel" onClick={onClose}>取消</button>
-          <button type="button" className="primary" onClick={handleConfirm} disabled={isLockedAction}>
+          <button type="button" className="primary" data-dir={dir} onClick={handleConfirm} disabled={isLockedAction}>
             {isLockedAction
               ? '🔒 熔断期已锁定买单'
               : isDirectBuy

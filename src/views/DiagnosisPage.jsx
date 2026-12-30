@@ -1459,7 +1459,7 @@ export default function DiagnosisPage({
                 padding: '16px 18px',
                 marginBottom: '14px',
                 border: '1.5px solid',
-                borderColor: dec.canBuyLevel === 'STRONG_BUY' ? 'var(--down-b)' : dec.canBuyLevel === 'BUY_DIP' ? '#7dd3fc' : dec.canBuyLevel === 'WAIT' ? 'var(--warn-b)' : 'var(--up-b)',
+                borderColor: dec.canBuyLevel === 'STRONG_BUY' ? 'var(--sig-buy-b)' : dec.canBuyLevel === 'BUY_DIP' ? 'var(--accent-b)' : dec.canBuyLevel === 'WAIT' ? 'var(--warn-b)' : 'var(--risk-b)',
                 background: 'var(--surface)',
                 boxShadow: '0 4px 16px rgba(0, 0, 0, 0.05)'
               }}
@@ -1497,7 +1497,7 @@ export default function DiagnosisPage({
                           style={{
                             fontSize: '16px',
                             fontWeight: 800,
-                            color: dec.canBuyLevel === 'STRONG_BUY' ? 'var(--down-d)' : dec.canBuyLevel === 'BUY_DIP' ? 'var(--accent-d)' : dec.canBuyLevel === 'WAIT' ? 'var(--warn-d)' : 'var(--up)'
+                            color: dec.canBuyLevel === 'STRONG_BUY' ? 'var(--sig-buy-d)' : dec.canBuyLevel === 'BUY_DIP' ? 'var(--accent-d)' : dec.canBuyLevel === 'WAIT' ? 'var(--warn-d)' : 'var(--risk-d)'
                           }}
                         >
                           {dec.canBuyVerdict}
@@ -1568,12 +1568,12 @@ export default function DiagnosisPage({
                     style={{
                       padding: '10px 13px',
                       borderRadius: '8px',
-                      background: dec.isBuyPointNow ? 'var(--down-bg)' : 'var(--warn-bg)',
-                      border: `1px solid ${dec.isBuyPointNow ? 'var(--down-b)' : 'var(--warn-b)'}`,
+                      background: dec.isBuyPointNow ? 'var(--sig-buy-bg)' : 'var(--warn-bg)',
+                      border: `1px solid ${dec.isBuyPointNow ? 'var(--sig-buy-b)' : 'var(--warn-b)'}`,
                       marginBottom: '12px'
                     }}
                   >
-                    <div style={{ fontSize: '13.5px', fontWeight: 800, color: dec.isBuyPointNow ? 'var(--down-d)' : 'var(--warn-d)', marginBottom: '4px' }}>
+                    <div style={{ fontSize: '13.5px', fontWeight: 800, color: dec.isBuyPointNow ? 'var(--sig-buy-d)' : 'var(--warn-d)', marginBottom: '4px' }}>
                       ⏱️ 【时点判定】{dec.timingHeadline}
                     </div>
                     <div style={{ fontSize: '12.5px', color: 'var(--sub)', lineHeight: 1.55 }}>
@@ -1594,21 +1594,21 @@ export default function DiagnosisPage({
                             {dec.tradePlan.suggestedPosition}
                           </div>
                         </div>
-                        <div style={{ padding: '8px 10px', background: 'var(--down-bg)', borderRadius: '6px', border: '1px solid var(--down-b)', minWidth: 0 }}>
-                          <div style={{ fontSize: '11px', color: 'var(--down-d)' }}>理想低吸区间</div>
-                          <div style={{ fontSize: '12.5px', fontWeight: 800, fontFamily: 'monospace', color: 'var(--down-d)', marginTop: '2px', overflowWrap: 'anywhere' }}>
+                        <div style={{ padding: '8px 10px', background: 'var(--sig-buy-bg)', borderRadius: '6px', border: '1px solid var(--sig-buy-b)', minWidth: 0 }}>
+                          <div style={{ fontSize: '11px', color: 'var(--sig-buy-d)' }}>▲ 理想低吸区间</div>
+                          <div style={{ fontSize: '12.5px', fontWeight: 800, fontFamily: 'monospace', color: 'var(--sig-buy-d)', marginTop: '2px', overflowWrap: 'anywhere' }}>
                             ¥{f2(dec.tradePlan.idealBuyLow)}~¥{f2(dec.tradePlan.idealBuyHigh)}
                           </div>
                         </div>
-                        <div style={{ padding: '8px 10px', background: 'var(--up-bg)', borderRadius: '6px', border: '1px solid var(--up-b)', minWidth: 0 }}>
-                          <div style={{ fontSize: '11px', color: '#dc2626' }}>破位防套止损线</div>
-                          <div style={{ fontSize: '12.5px', fontWeight: 800, fontFamily: 'monospace', color: '#dc2626', marginTop: '2px' }}>
+                        <div style={{ padding: '8px 10px', background: 'var(--risk-bg)', borderRadius: '6px', border: '1px solid var(--risk-b)', minWidth: 0 }}>
+                          <div style={{ fontSize: '11px', color: 'var(--risk-d)' }}>⛔ 破位防套止损线</div>
+                          <div style={{ fontSize: '12.5px', fontWeight: 800, fontFamily: 'monospace', color: 'var(--risk-d)', marginTop: '2px' }}>
                             ¥{f2(dec.tradePlan.stopLossPrice)}
                           </div>
                         </div>
-                        <div style={{ padding: '8px 10px', background: 'var(--info-bg)', borderRadius: '6px', border: '1px solid var(--info-b)', minWidth: 0 }}>
-                          <div style={{ fontSize: '11px', color: 'var(--info-d)' }}>上方压力/目标位</div>
-                          <div style={{ fontSize: '12.5px', fontWeight: 800, fontFamily: 'monospace', color: 'var(--info-d)', marginTop: '2px' }}>
+                        <div style={{ padding: '8px 10px', background: 'var(--sig-sell-bg)', borderRadius: '6px', border: '1px solid var(--sig-sell-b)', minWidth: 0 }}>
+                          <div style={{ fontSize: '11px', color: 'var(--sig-sell-d)' }}>▼ 上方压力/目标位</div>
+                          <div style={{ fontSize: '12.5px', fontWeight: 800, fontFamily: 'monospace', color: 'var(--sig-sell-d)', marginTop: '2px' }}>
                             ¥{f2(dec.tradePlan.targetPrice1)}
                           </div>
                         </div>
@@ -1653,7 +1653,7 @@ export default function DiagnosisPage({
 
               {/* 第二层：支撑买入依据 vs 风险隐患提示 双栏明细（窄屏自动单列） */}
               <div className="diag-grid-2" style={{ marginTop: '14px', paddingTop: '12px', borderTop: '1px dashed var(--line)' }}>
-                <div style={{ padding: '10px 12px', background: 'var(--down-bg)', borderRadius: '6px', border: '1px solid #dcfce7' }}>
+                <div style={{ padding: '10px 12px', background: 'var(--safe-bg)', borderRadius: '6px', border: '1px solid var(--safe-b)' }}>
                   <div style={{ fontSize: '12px', fontWeight: 700, color: 'var(--down-d)', marginBottom: '6px' }}>
                     ✅ 积极加分与买入依据 ({dec.positivePoints?.length || 0})
                   </div>
@@ -1666,7 +1666,7 @@ export default function DiagnosisPage({
                   )}
                 </div>
 
-                <div style={{ padding: '10px 12px', background: 'var(--up-bg)', borderRadius: '6px', border: '1px solid #fee2e2' }}>
+                <div style={{ padding: '10px 12px', background: 'var(--risk-bg)', borderRadius: '6px', border: '1px solid var(--risk-b)' }}>
                   <div style={{ fontSize: '12px', fontWeight: 700, color: 'var(--up)', marginBottom: '6px' }}>
                     ⚠️ 核心隐患与风险排查 ({dec.riskPoints?.length || 0})
                   </div>

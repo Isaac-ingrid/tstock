@@ -805,9 +805,10 @@ html[data-theme="light"] .tb-btn-refresh {
   flex-shrink: 0;
 }
 
-.tb-sig-dot.kind-buy { background: var(--down); }
-.tb-sig-dot.kind-sell { background: var(--up); }
-.tb-sig-dot.kind-stop { background: var(--up); }
+.tb-sig-dot.kind-buy { background: var(--sig-buy); }
+.tb-sig-dot.kind-sell { background: var(--sig-sell); }
+.tb-sig-dot.kind-hold { background: var(--sig-hold); }
+.tb-sig-dot.kind-stop { background: var(--risk); }
 .tb-sig-dot.kind-warn { background: var(--warn); }
 .tb-sig-dot.kind-wait { background: var(--line2); }
 
@@ -1328,13 +1329,18 @@ html[data-theme="light"] .tb-btn-refresh {
 }
 
 .bc-verdict.kind-buy {
-  background: var(--up-bg);
-  border-color: var(--up-b);
+  background: var(--sig-buy-bg);
+  border-color: var(--sig-buy-b);
 }
 
 .bc-verdict.kind-sell {
-  background: var(--down-bg);
-  border-color: var(--down-b);
+  background: var(--sig-sell-bg);
+  border-color: var(--sig-sell-b);
+}
+
+.bc-verdict.kind-hold {
+  background: var(--sig-hold-bg);
+  border-color: var(--sig-hold-b);
 }
 
 .bc-verdict.kind-stop {
@@ -1361,8 +1367,9 @@ html[data-theme="light"] .tb-btn-refresh {
   color: var(--text);
 }
 
-.bc-verdict.kind-buy .bc-v-badge { color: var(--up-d); }
-.bc-verdict.kind-sell .bc-v-badge { color: var(--down-d); }
+.bc-verdict.kind-buy .bc-v-badge { color: var(--sig-buy-d); }
+.bc-verdict.kind-sell .bc-v-badge { color: var(--sig-sell-d); }
+.bc-verdict.kind-hold .bc-v-badge { color: var(--sig-hold-d); }
 .bc-verdict.kind-stop .bc-v-badge { color: var(--risk-d); }
 .bc-verdict.kind-warn .bc-v-badge { color: var(--warn-d); }
 
@@ -2712,15 +2719,15 @@ html[data-theme="light"] .tb-btn-refresh {
   color: var(--accent);
 }
 .bc-act-btn.primary-t.is-watch-buy {
-  background: var(--down-bg);
-  border-color: var(--down-b);
-  color: var(--down-d);
+  background: var(--sig-buy-bg);
+  border-color: var(--sig-buy-b);
+  color: var(--sig-buy-d);
   font-weight: 700;
 }
 .bc-act-btn.primary-t.is-watch-buy:hover {
-  background: var(--down-bg);
-  border-color: var(--down);
-  color: var(--down);
+  background: var(--sig-buy-bg);
+  border-color: var(--sig-buy);
+  color: var(--sig-buy);
 }
 .bc-act-btn.primary-t.is-holiday-warn {
   background: var(--warn-bg);

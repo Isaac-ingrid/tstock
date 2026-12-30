@@ -64,7 +64,7 @@ export default function StockCard({
   const c = calc(stock);
   const cls = c.chg >= 0 ? 'up' : 'down';
   const pos = posCalc(stock);
-  const ta = stock._ta || computeTA(stock);
+  const ta = computeTA(stock);
   const mbd = MODE_BADGE[c.mode] || MODE_BADGE.WAIT;
   const stockCategory = resolveStockCategory(stock);
   const isShortTier = stockCategory !== 'long';
@@ -409,7 +409,7 @@ export default function StockCard({
     return (
       <tr key={k} className={effAct === 'buy' ? 'act-buy' : effAct === 'sell' ? 'act-sell' : ''}>
         <td style={{ color: 'var(--sub)' }}>{k > 0 ? '+' : ''}{(k * GRID).toFixed(2)}%</td>
-        <td style={{ fontFamily: 'ui-monospace,Consolas,monospace', color: effAct === 'buy' ? 'var(--down)' : effAct === 'sell' ? 'var(--up)' : 'var(--text)' }}>
+        <td style={{ fontFamily: 'ui-monospace,Consolas,monospace', color: effAct === 'buy' ? 'var(--sig-buy-d)' : effAct === 'sell' ? 'var(--sig-sell-d)' : 'var(--text)' }}>
           {f2(p)}
         </td>
         <td style={{ textAlign: 'right', fontFamily: 'ui-monospace,Consolas,monospace', color: dNow == null ? 'var(--sub)' : dNow > 0 ? 'var(--up)' : dNow < 0 ? 'var(--down)' : 'var(--text)' }}>
@@ -500,10 +500,10 @@ export default function StockCard({
         {c.ignitionActive && (
           <span
             className="snap-tag"
-            style={{ background: 'var(--down-bg)', borderColor: 'var(--down-b)', color: 'var(--down-d)', fontWeight: 700 }}
-            title="放量突破爆发点已确立，转入主升进攻"
+            style={{ background: 'var(--sig-hold-bg)', borderColor: 'var(--sig-hold-b)', color: 'var(--sig-hold-d)', fontWeight: 700 }}
+            title="日线放量突破背景，仅供参考，不自动跳过分时买区与卖出保护"
           >
-            🚀 爆发点启动
+            ◆ 放量突破背景
           </span>
         )}
         {c.reversalActive && !c.brokenLock && !c.ignitionActive && (
@@ -638,9 +638,9 @@ export default function StockCard({
             type="button"
             className="mini"
             style={{
-              color: channelDisc?.forbidAddPosition ? 'var(--up-d)' : '#1677ff',
-              borderColor: channelDisc?.forbidAddPosition ? 'var(--up-b)' : 'var(--info-b)',
-              background: channelDisc?.forbidAddPosition ? 'var(--up-bg)' : 'var(--info-bg)',
+              color: channelDisc?.forbidAddPosition ? 'var(--up-d)' : 'var(--sig-buy-d)',
+              borderColor: channelDisc?.forbidAddPosition ? 'var(--up-b)' : 'var(--sig-buy-b)',
+              background: channelDisc?.forbidAddPosition ? 'var(--up-bg)' : 'var(--sig-buy-bg)',
               fontWeight: 700,
             }}
             onClick={() => onOpenQuickT(stock, '直接买入', f2(stock.price), hasHoldings ? 500 : 1000)}
@@ -653,7 +653,7 @@ export default function StockCard({
               <button
                 type="button"
                 className="mini"
-                style={{ color: 'var(--up)', borderColor: 'var(--up-b)', background: 'var(--up-bg)', fontWeight: 700 }}
+                style={{ color: 'var(--sig-sell-d)', borderColor: 'var(--sig-sell-b)', background: 'var(--sig-sell-bg)', fontWeight: 700 }}
                 onClick={() => onOpenQuickT(stock, '直接卖出', f2(stock.price), todayT.sellableShares)}
                 title={`今日可用可卖 ${todayT.sellableShares} 股（已自动扣除今日新买 T+1 冻结股份）`}
               >
@@ -784,7 +784,7 @@ export default function StockCard({
               <button
                 type="button"
                 style={{
-                  background: '#cf1322',
+                  background: 'var(--sig-sell)',
                   color: '#fff',
                   border: 'none',
                   borderRadius: '6px',
@@ -792,7 +792,7 @@ export default function StockCard({
                   fontSize: '12.5px',
                   fontWeight: 700,
                   cursor: 'pointer',
-                  boxShadow: '0 2px 8px rgba(207, 19, 34, 0.3)'
+                  boxShadow: '0 2px 8px rgba(37, 99, 235, 0.3)'
                 }}
                 onClick={() => onOpenQuickT(stock, '直接卖出', f2(pxNow), todayT.unclosedShares)}
                 title={`一键挂单卖出昨日可用底仓 ${todayT.unclosedShares} 股以平T`}
@@ -914,7 +914,7 @@ export default function StockCard({
                   type="button"
                   className="mini"
                   style={{
-                    background: '#cf1322',
+                    background: 'var(--sig-sell)',
                     color: '#fff',
                     border: 'none',
                     fontWeight: 700,
@@ -980,9 +980,9 @@ export default function StockCard({
           <div style={{
             padding: '9px 14px',
             borderRadius: '8px',
-            background: 'var(--down-bg)',
-            border: '1px solid var(--down-b)',
-            color: 'var(--down-d)',
+            background: 'var(--sig-hold-bg)',
+            border: '1px solid var(--sig-hold-b)',
+            color: 'var(--sig-hold-d)',
             fontSize: '12.5px',
             fontWeight: 600,
             display: 'flex',
@@ -990,10 +990,10 @@ export default function StockCard({
             gap: '8px',
             marginBottom: '12px'
           }}>
-            <span style={{ fontSize: '15px' }}>🚀</span>
+            <span style={{ fontSize: '15px' }}>◆</span>
             <div>
-              <span>【放量主升爆发点确立】缩量洗盘后首根放量长阳突破关键均线！</span>
-              <span style={{ fontWeight: 400, color: 'var(--text)', marginLeft: '6px' }}>主力做多确立，解除一切空头防守锁，顺势执行正T进攻！</span>
+              <span>【放量突破趋势背景】日线出现放量突破关键均线特征！</span>
+              <span style={{ fontWeight: 400, color: 'var(--text)', marginLeft: '6px' }}>仅作趋势强弱背景参考，仍须严格服从分时买区、回落保护与风控门控，不自动强制看买。</span>
             </div>
           </div>
         )}
@@ -1463,15 +1463,15 @@ export default function StockCard({
                   ⚡ 现价 {f2(pxNow)}
                 </button>
 
-                {c && c.buy1 && (
+                {c && c.inA > 0 && (
                   <button
                     type="button"
                     className="mini"
-                    onClick={() => setBuyPxStr(f2(c.buy1))}
-                    title={`将正T买入低吸价 ¥${f2(c.buy1)} 填入`}
-                    style={{ padding: '3px 7px', fontSize: '11px', cursor: 'pointer', color: 'var(--down)' }}
+                    onClick={() => setBuyPxStr(f2(c.inA))}
+                    title={`将正T买入低吸价 ¥${f2(c.inA)} 填入`}
+                    style={{ padding: '3px 7px', fontSize: '11px', cursor: 'pointer', color: 'var(--sig-buy-d)', borderColor: 'var(--sig-buy-b)', background: 'var(--sig-buy-bg)' }}
                   >
-                    低吸位 {f2(c.buy1)}
+                    低吸位 {f2(c.inA)}
                   </button>
                 )}
 
@@ -1489,8 +1489,9 @@ export default function StockCard({
                     fontSize: '12px',
                     fontWeight: 700,
                     cursor: isTiltLocked ? 'not-allowed' : 'pointer',
-                    background: isTiltLocked ? '#94a3b8' : '#1677ff',
-                    borderColor: isTiltLocked ? '#94a3b8' : '#1677ff',
+                    background: isTiltLocked ? 'var(--mute)' : 'var(--sig-buy-fill)',
+                    borderColor: isTiltLocked ? 'var(--mute)' : 'var(--sig-buy-fill)',
+                    color: 'var(--on-primary)',
                     opacity: isTiltLocked ? 0.75 : 1
                   }}
                 >
@@ -1514,9 +1515,9 @@ export default function StockCard({
                         fontSize: '11.5px',
                         fontWeight: 700,
                         cursor: 'pointer',
-                        background: 'var(--up-bg)',
-                        color: 'var(--up)',
-                        borderColor: 'var(--up-b)'
+                        background: 'var(--sig-sell-bg)',
+                        color: 'var(--sig-sell-d)',
+                        borderColor: 'var(--sig-sell-b)'
                       }}
                     >
                       📤 卖出 / 减仓
@@ -1557,11 +1558,11 @@ export default function StockCard({
                 <div style={{
                   marginTop: '8px',
                   padding: '5px 10px',
-                  background: 'var(--down-bg)',
-                  border: '1px solid var(--down-b)',
+                  background: 'var(--sig-buy-bg)',
+                  border: '1px solid var(--sig-buy-b)',
                   borderRadius: '6px',
                   fontSize: '11.5px',
-                  color: 'var(--down-d)',
+                  color: 'var(--sig-buy-d)',
                   display: 'flex',
                   alignItems: 'center',
                   gap: '8px',
@@ -1665,7 +1666,7 @@ export default function StockCard({
                         type="button"
                         className="mini"
                         onClick={() => onOpenQuickT(stock, '直接卖出', f2(pxNow), todayT.unclosedShares)}
-                        style={{ color: 'var(--up)', borderColor: 'var(--up-b)', background: 'var(--up-bg)', fontWeight: 700, padding: '1px 7px', fontSize: '11px', cursor: 'pointer' }}
+                        style={{ color: 'var(--sig-sell-d)', borderColor: 'var(--sig-sell-b)', background: 'var(--sig-sell-bg)', fontWeight: 700, padding: '1px 7px', fontSize: '11px', cursor: 'pointer' }}
                         title={`立即卖出昨日可用底仓 ${todayT.unclosedShares} 股以平T`}
                       >
                         ⚡ 立即平仓
@@ -1718,7 +1719,7 @@ export default function StockCard({
         </div>
 
         {/* 判定条与买卖点指令（融合到价预备与分时右侧拐头确认双门禁） */}
-        <div className={`verdict v-${mbd[0]}`}>
+        <div className={`verdict ${c.vcls || `v-${mbd[0]}`}`}>
           <div className="dot"></div>
           <div className="txt" style={{ flex: 1 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '3px' }}>
@@ -1734,9 +1735,21 @@ export default function StockCard({
                   padding: '1px 7px',
                   borderRadius: '4px',
                   fontWeight: 700,
-                  background: c.buyGate.confirmed ? 'var(--up-bg)' : 'var(--warn-bg)',
-                  color: c.buyGate.confirmed ? '#dc2626' : 'var(--warn-d)',
-                  border: `1px solid ${c.buyGate.confirmed ? 'var(--up-b)' : 'var(--warn-b)'}`,
+                  background: c.buyGate.confirmed
+                    ? 'var(--sig-buy-bg)'
+                    : (c.buyGate.stage === 'DIST_LOCKED' || c.buyGate.stage === 'SELL_PROTECT_LOCK')
+                    ? 'var(--risk-bg)'
+                    : 'var(--warn-bg)',
+                  color: c.buyGate.confirmed
+                    ? 'var(--sig-buy-d)'
+                    : (c.buyGate.stage === 'DIST_LOCKED' || c.buyGate.stage === 'SELL_PROTECT_LOCK')
+                    ? 'var(--risk-d)'
+                    : 'var(--warn-d)',
+                  border: `1px solid ${c.buyGate.confirmed
+                    ? 'var(--sig-buy-b)'
+                    : (c.buyGate.stage === 'DIST_LOCKED' || c.buyGate.stage === 'SELL_PROTECT_LOCK')
+                    ? 'var(--risk-b)'
+                    : 'var(--warn-b)'}`,
                 }}>
                   {c.buyGate.label}
                 </span>
@@ -1747,9 +1760,9 @@ export default function StockCard({
                   padding: '1px 7px',
                   borderRadius: '4px',
                   fontWeight: 700,
-                  background: c.sellGate.confirmed ? 'var(--down-bg)' : c.sellGate.stage === 'STRONG_HOLD_RUN' ? 'var(--accent-bg)' : 'var(--warn-bg)',
-                  color: c.sellGate.confirmed ? 'var(--down-d)' : c.sellGate.stage === 'STRONG_HOLD_RUN' ? 'var(--accent-d)' : 'var(--warn-d)',
-                  border: `1px solid ${c.sellGate.confirmed ? 'var(--down-b)' : c.sellGate.stage === 'STRONG_HOLD_RUN' ? 'var(--accent-b)' : 'var(--warn-b)'}`,
+                  background: c.sellGate.confirmed ? 'var(--sig-sell-bg)' : c.sellGate.stage === 'STRONG_HOLD_RUN' ? 'var(--sig-hold-bg)' : 'var(--warn-bg)',
+                  color: c.sellGate.confirmed ? 'var(--sig-sell-d)' : c.sellGate.stage === 'STRONG_HOLD_RUN' ? 'var(--sig-hold-d)' : 'var(--warn-d)',
+                  border: `1px solid ${c.sellGate.confirmed ? 'var(--sig-sell-b)' : c.sellGate.stage === 'STRONG_HOLD_RUN' ? 'var(--sig-hold-b)' : 'var(--warn-b)'}`,
                 }}>
                   {c.sellGate.label}
                 </span>
@@ -1808,7 +1821,7 @@ export default function StockCard({
             <div className="v">{f2(c.slA)} / {f2(c.slB)}</div>
             <div className="d">对应上面两个买点</div>
           </div>
-          <div className={`lv sell ${(c.mode === 'REV' || c.mode === 'CUT') ? '' : 'off'}`}>
+          <div className={`lv sell ${(c.mode === 'REV' || c.mode === 'CUT' || c.sellGate?.confirmed || c.causalState?.sellArmed || hasHoldings) ? '' : 'off'}`}>
             <div className="k">
               <span>{buyLockedNow ? '反抽减仓/卖区' : '倒T 卖出区'}（{c.sellGate?.confirmed ? '滞涨确认兑现' : '反抽遇阻先卖'}）</span>
               <button className="pill-act" onClick={() => onOpenQuickT(stock, '倒T', f2(c.outA))}>⚡ 记卖</button>
@@ -1891,15 +1904,15 @@ export default function StockCard({
                     {atrExp.adaptiveGrid.toFixed(2)}% <span style={{ color: 'var(--mute)', fontWeight: 400 }}>/ {atrExp.standardGrid.toFixed(2)}%</span>
                   </div>
                 </div>
-                <div style={{ padding: '6px 8px', background: 'var(--down-bg)', borderRadius: '6px', border: '1px solid var(--down-b)' }}>
-                  <div style={{ fontSize: '10.5px', color: 'var(--down-d)' }}>ATR 实验低吸格位</div>
-                  <div style={{ fontSize: '12.5px', fontWeight: 700, fontFamily: 'monospace', color: 'var(--down-d)' }}>
+                <div style={{ padding: '6px 8px', background: 'var(--sig-buy-bg)', borderRadius: '6px', border: '1px solid var(--sig-buy-b)' }}>
+                  <div style={{ fontSize: '10.5px', color: 'var(--sig-buy-d)' }}>▲ ATR 实验低吸格位</div>
+                  <div style={{ fontSize: '12.5px', fontWeight: 700, fontFamily: 'monospace', color: 'var(--sig-buy-d)' }}>
                     ¥{f2(atrExp.expIn1)} — ¥{f2(atrExp.expIn2)}
                   </div>
                 </div>
-                <div style={{ padding: '6px 8px', background: 'var(--up-bg)', borderRadius: '6px', border: '1px solid var(--up-b)' }}>
-                  <div style={{ fontSize: '10.5px', color: '#dc2626' }}>ATR 实验高抛格位</div>
-                  <div style={{ fontSize: '12.5px', fontWeight: 700, fontFamily: 'monospace', color: '#dc2626' }}>
+                <div style={{ padding: '6px 8px', background: 'var(--sig-sell-bg)', borderRadius: '6px', border: '1px solid var(--sig-sell-b)' }}>
+                  <div style={{ fontSize: '10.5px', color: 'var(--sig-sell-d)' }}>▼ ATR 实验高抛格位</div>
+                  <div style={{ fontSize: '12.5px', fontWeight: 700, fontFamily: 'monospace', color: 'var(--sig-sell-d)' }}>
                     ¥{f2(atrExp.expOut1)} — ¥{f2(atrExp.expOut2)}
                   </div>
                 </div>
@@ -2003,15 +2016,15 @@ export default function StockCard({
                   fontSize: '11px',
                   padding: '2px 7px',
                   borderRadius: '4px',
-                  background: beMode === 'BUY' ? 'var(--down-bg)' : 'var(--up-bg)',
-                  color: beMode === 'BUY' ? 'var(--down)' : 'var(--up)',
+                  background: beMode === 'BUY' ? 'var(--sig-buy-bg)' : 'var(--sig-sell-bg)',
+                  color: beMode === 'BUY' ? 'var(--sig-buy-d)' : 'var(--sig-sell-d)',
                   fontWeight: 700
                 }}
               >
                 {beMode === 'BUY' ? '正T (先买后卖)' : '倒T (先卖后买)'}
               </span>
               <span style={{ fontSize: '12px', color: 'var(--sub)' }}>
-                开仓: <b style={{ fontFamily: 'monospace' }}>¥{f2(beResult.entryPx)}</b> ➔ 保本{beMode === 'BUY' ? '卖出' : '接回'}: <b style={{ color: beMode === 'BUY' ? 'var(--up)' : 'var(--down)', fontFamily: 'monospace' }}>¥{f2(beResult.targetPx)}</b>
+                开仓: <b style={{ fontFamily: 'monospace' }}>¥{f2(beResult.entryPx)}</b> ➔ 保本{beMode === 'BUY' ? '卖出' : '接回'}: <b style={{ color: beMode === 'BUY' ? 'var(--sig-sell-d)' : 'var(--sig-buy-d)', fontFamily: 'monospace' }}>¥{f2(beResult.targetPx)}</b>
                 （需点差 <b style={{ fontFamily: 'monospace' }}>{beMode === 'BUY' ? '+' : '-'}{f2(beResult.spread)}元 / {beMode === 'BUY' ? '+' : '-'}{beResult.pctDiff.toFixed(2)}%</b>）
               </span>
             </div>
@@ -2047,8 +2060,8 @@ export default function StockCard({
                       fontWeight: 700,
                       cursor: 'pointer',
                       border: 'none',
-                      background: beMode === 'BUY' ? 'var(--down)' : 'var(--surface2)',
-                      color: beMode === 'BUY' ? '#fff' : 'var(--sub)'
+                      background: beMode === 'BUY' ? 'var(--sig-buy-fill)' : 'var(--surface2)',
+                      color: beMode === 'BUY' ? 'var(--on-primary)' : 'var(--sub)'
                     }}
                   >
                     正T (先买后卖)
@@ -2067,8 +2080,8 @@ export default function StockCard({
                       fontWeight: 700,
                       cursor: 'pointer',
                       border: 'none',
-                      background: beMode === 'REV' ? 'var(--up)' : 'var(--surface2)',
-                      color: beMode === 'REV' ? '#fff' : 'var(--sub)'
+                      background: beMode === 'REV' ? 'var(--sig-sell-fill)' : 'var(--surface2)',
+                      color: beMode === 'REV' ? 'var(--on-primary)' : 'var(--sub)'
                     }}
                   >
                     倒T (先卖后买)
@@ -2112,7 +2125,7 @@ export default function StockCard({
                           className="mini"
                           onClick={() => setBeEntryPxStr(f2(c.inA))}
                           title={`填入正T买点A ¥${f2(c.inA)}`}
-                          style={{ fontSize: '10.5px', padding: '2px 5px', color: 'var(--down)' }}
+                          style={{ fontSize: '10.5px', padding: '2px 5px', color: 'var(--sig-buy-d)' }}
                         >
                           买点A
                         </button>
@@ -2126,7 +2139,7 @@ export default function StockCard({
                           className="mini"
                           onClick={() => setBeEntryPxStr(f2(c.outA))}
                           title={`填入倒T卖点A ¥${f2(c.outA)}`}
-                          style={{ fontSize: '10.5px', padding: '2px 5px', color: 'var(--up)' }}
+                          style={{ fontSize: '10.5px', padding: '2px 5px', color: 'var(--sig-sell-d)' }}
                         >
                           卖点A
                         </button>
@@ -2211,7 +2224,7 @@ export default function StockCard({
               }}>
                 <div style={{ padding: '8px 10px', background: 'var(--surface2)', borderRadius: '6px', border: '1px solid var(--line)' }}>
                   <div style={{ fontSize: '11px', color: 'var(--sub)' }}>保本目标价</div>
-                  <div style={{ fontSize: '15px', fontWeight: 800, fontFamily: 'monospace', color: beMode === 'BUY' ? 'var(--up)' : 'var(--down)', marginTop: '2px' }}>
+                  <div className="num-mono" style={{ fontSize: '15px', fontWeight: 800, fontFamily: 'monospace', color: beMode === 'BUY' ? 'var(--sig-sell-d)' : 'var(--sig-buy-d)', marginTop: '2px' }}>
                     ¥{f2(beResult.targetPx)}
                   </div>
                   <div style={{ fontSize: '10.5px', color: 'var(--mute)' }}>{beMode === 'BUY' ? '必须高于此价卖出' : '必须低于此价接回'}</div>
